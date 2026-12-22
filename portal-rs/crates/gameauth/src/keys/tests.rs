@@ -126,6 +126,34 @@ fn rotation_overlap_resigns_old_and_signs_new_then_destroys_retired_seed() -> Te
     reopened.generate_next("third")?;
     Ok(())
 }
+/// Unknown fields are refused, so a new field would lock an older build out.
+#[test]
+fn custody_format_stays_readable_by_older_builds() -> TestResult {
+    let mut ring = ring()?;
+    let mut trust = Trust::default();
+    trust.publish(&ring.generate_next("key")?, 100)?;
+    ring.activate("key", 107, &trust)?;
+    ring.sign(b"header.payload", 137, 107, &trust)?;
+    let bytes = ring.storage.load()?.ok_or("custody missing")?;
+    let stored: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let fields = |value: &serde_json::Value| -> Option<Vec<String>> {
+        let mut names: Vec<_> = value.as_object()?.keys().cloned().collect();
+        names.sort();
+        Some(names)
+    };
+    assert_eq!(
+        fields(&stored).ok_or("root object")?,
+        ["purpose", "records", "version"]
+    );
+    let record = &stored["records"][0];
+    assert_eq!(
+        fields(record).ok_or("record object")?,
+        ["kid", "last_expiry", "public_key", "seed", "state"]
+    );
+    assert_eq!(stored["version"], 1);
+    assert_eq!(record["last_expiry"], 137);
+    Ok(())
+}
 #[test]
 fn disabled_bad_input_and_unknown_state_deny() -> TestResult {
     assert!(matches!(
@@ -250,7 +278,7 @@ fn corrupt_snapshot_denies_and_debug_redacts_seed() -> TestResult {
     ring.generate_next("key")?;
     let seed = ring.record("key")?.seed.as_ref().ok_or("seed")?;
     assert!(!format!("{ring:?}").contains(&format!("{:?}", seed.0)));
-    let mut corrupt = ring.state.clone();
+    let mut corrupt = ring.live.state.clone();
     corrupt.records[0].state = KeyState::Retired;
     let storage = Memory::default();
     storage.save(&serde_json::to_vec(&corrupt)?)?;
@@ -557,7 +585,13 @@ async fn release_readiness_requires_writable_custody(scope: Scope) -> TestResult
     readiness.release_ready().await?;
     signer.prepare().await?;
     let now = db.now().await?;
-    let previous = signer.sign_async(b"{}", now + 15, now).await?;
+    let previous = signer
+        .sign_async(
+            format!(r#"{{"exp":{}}}"#, now + 15).as_bytes(),
+            now + 15,
+            now,
+        )
+        .await?;
     let (previous_input, _) = previous.rsplit_once('.').ok_or("missing signature")?;
     let persisted = fs::read(&path)?;
 
@@ -569,9 +603,10 @@ async fn release_readiness_requires_writable_custody(scope: Scope) -> TestResult
 
     // Readiness retries on the running signer. A concurrent grant must retain
     // its newer expiry across either ordering of the two custody writes.
+    let payload = format!(r#"{{"new":true,"exp":{}}}"#, now + 30);
     let (ready, token) = tokio::join!(
         readiness.release_ready(),
-        signer.sign_async(br#"{"new":true}"#, now + 30, now),
+        signer.sign_async(payload.as_bytes(), now + 30, now),
     );
     ready?;
     let token = token?;
@@ -592,6 +627,7 @@ async fn release_readiness_requires_writable_custody(scope: Scope) -> TestResult
         restarted.resign_async(input, now + 30, replayed_at).await?,
         token
     );
+    // The reserved custody bound is higher, but this grant ends at `now + 30`.
     assert!(matches!(
         restarted.resign_async(input, now + 31, replayed_at).await,
         Err(Error::ReconciliationRequired)

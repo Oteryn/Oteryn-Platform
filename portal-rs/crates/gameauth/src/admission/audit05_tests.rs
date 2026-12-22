@@ -1080,14 +1080,16 @@ async fn wave2_05_stalled_custody_preserves_timer_and_request_deadline() -> Test
             .prepare()
             .await
             .map_err(|error| error.to_string())?;
+        // Valid now, so only its undurable expiry can hold this request back.
+        let now = runtime::now().map_err(|error| format!("{error:?}"))? as u64;
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(250),
-                concurrent.sign_async(b"{}", 20, 0)
+                concurrent.sign_async(b"{}", now + 20, now)
             )
             .await
             .is_err(),
-            "concurrent signing must await the custody permit"
+            "signing past the durable expiry must await the custody write"
         );
         Ok::<_, String>(entered.elapsed())
     });

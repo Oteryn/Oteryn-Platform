@@ -7,6 +7,10 @@
 //! a substitute for ReadFreshSigningTrustV1 or its retained revision witnesses.
 //! File custody enforces one writer. Other storage implementations must provide
 //! the same exclusion. Never restore an older custody snapshot.
+//!
+//! `Record::last_expiry` is an upper bound of every expiry a key has signed. It
+//! is durable before a signature leaves. An issuer may reserve it ahead, so that
+//! signatures inside the reserved range need no write and run in parallel.
 mod storage;
 mod trust;
 pub use storage::{EncryptedFileStorage, KeyStorage};
@@ -15,7 +19,11 @@ pub use trust::{AdmissionKeyAction, PublicTrustRegistry, TrustSnapshot};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::{fmt, io, panic::Location};
+use std::{
+    fmt, io,
+    panic::Location,
+    sync::{Arc, RwLock},
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const ISSUER: &str = "urn:oteryn:platform:game-admission";
@@ -204,6 +212,9 @@ impl fmt::Debug for CauseKind {
     }
 }
 
+/// Longest life a grant may have when it is signed (contract §8.2).
+pub(crate) const MAX_GRANT_SECONDS: u64 = 30;
+
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub enabled: bool,
@@ -257,6 +268,7 @@ struct Record {
     public_key: [u8; 32],
     seed: Option<Seed>,
     state: KeyState,
+    /// Never below the expiry of a grant this key signed; it may be higher.
     last_expiry: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,117 +311,33 @@ impl SignedInput {
     }
 }
 
-#[derive(Debug)]
-pub struct Keyring<S> {
+/// The last durable key state. It is replaced as a whole, never changed in place.
+#[derive(Debug, Clone)]
+pub(crate) struct Live {
     settings: Settings,
     scope: Scope,
-    storage: S,
     state: State,
+    /// This process completed a write. An opened file alone does not prove that
+    /// its bytes survive a crash: an earlier writer may have failed late.
+    confirmed: bool,
     poisoned: bool,
 }
-impl<S: KeyStorage> Keyring<S> {
-    /// Explicit first-time provisioning. Never use this to recover lost custody.
-    pub fn create(settings: Settings, storage: S) -> Result<Self, KeyError> {
-        Self::create_scoped(settings, Scope::Fresh, storage)
-    }
-    /// `create` for a key pair of `scope` (§19.5).
-    pub fn create_scoped(settings: Settings, scope: Scope, storage: S) -> Result<Self, KeyError> {
-        check_settings(&settings)?;
-        scope.check(&settings)?;
-        if storage.load()?.is_some() {
-            return Err(KeyError::InvalidState);
+impl Live {
+    fn enabled(&self) -> Result<(), KeyError> {
+        if self.poisoned {
+            return Err(unavailable(CauseKind::Poisoned));
         }
-        let state = State {
-            version: 1,
-            purpose: settings.key_purpose.clone(),
-            records: vec![],
-        };
-        let mut ring = Self {
-            settings,
-            scope,
-            storage,
-            state,
-            poisoned: false,
-        };
-        ring.commit(ring.state.clone())?;
-        Ok(ring)
+        check_settings(&self.settings)
     }
-    /// Existing custody must be present, authenticated and internally consistent.
-    pub fn open(settings: Settings, storage: S) -> Result<Self, KeyError> {
-        Self::open_scoped(settings, Scope::Fresh, storage)
+    fn overlap(&self) -> u64 {
+        5 + u64::from(self.settings.clock_uncertainty_seconds)
     }
-    /// `open` for a key pair of `scope` (§19.5).
-    pub fn open_scoped(settings: Settings, scope: Scope, storage: S) -> Result<Self, KeyError> {
-        check_settings(&settings)?;
-        scope.check(&settings)?;
-        let bytes = storage.load()?.ok_or(KeyError::InvalidState)?;
-        let state = serde_json::from_slice(&bytes).map_err(|_| KeyError::InvalidState)?;
-        validate(&state, &settings)?;
-        Ok(Self {
-            settings,
-            scope,
-            storage,
-            state,
-            poisoned: false,
-        })
-    }
-    /// Generate inside issuer custody. Persist before revealing public material.
-    /// A never-used id remains reserved even after emergency retirement.
-    pub fn generate_next(&mut self, kid: &str) -> Result<PublicKey, KeyError> {
-        self.enabled()?;
-        if !valid_id(kid) {
-            return Err(KeyError::BadInput);
-        }
-        if self.state.records.iter().any(|r| r.kid == kid)
-            || self
-                .state
-                .records
-                .iter()
-                .any(|r| matches!(r.state, KeyState::Next | KeyState::Retiring))
-            || self
-                .state
-                .records
-                .iter()
-                .filter(|r| r.state != KeyState::Retired)
-                .count()
-                >= 2
-        {
-            return Err(KeyError::InvalidState);
-        }
-        let mut seed = Seed([0; 32]);
-        getrandom::fill(&mut seed.0).map_err(|_| unavailable(CauseKind::Entropy))?;
-        let public_key = SigningKey::from_bytes(&seed.0).verifying_key().to_bytes();
-        let mut next = self.state.clone();
-        next.records.push(Record {
-            kid: kid.into(),
-            public_key,
-            seed: Some(seed),
-            state: KeyState::Next,
-            last_expiry: 0,
-        });
-        self.commit(next)?;
-        Ok(PublicKey {
-            key_id: kid.into(),
-            public_key: URL_SAFE_NO_PAD.encode(public_key),
-        })
-    }
-    /// Includes Next for publication. Never includes retired ids or private bytes.
-    pub fn publication_keys(&self) -> Result<Vec<PublicKey>, KeyError> {
-        self.enabled()?;
-        Ok(self
-            .state
+    fn record(&self, kid: &str) -> Result<&Record, KeyError> {
+        self.state
             .records
             .iter()
-            .filter(|r| r.state != KeyState::Retired)
-            .map(|r| PublicKey {
-                key_id: r.kid.clone(),
-                public_key: URL_SAFE_NO_PAD.encode(r.public_key),
-            })
-            .collect())
-    }
-    /// Key id of the current signing key, placed in the grant header before signing.
-    pub fn active_key_id(&self) -> Option<&str> {
-        self.active_record().map(|record| record.kid.as_str())
+            .find(|r| r.kid == kid)
+            .ok_or(KeyError::InvalidState)
     }
     fn active_record(&self) -> Option<&Record> {
         self.state
@@ -417,73 +345,27 @@ impl<S: KeyStorage> Keyring<S> {
             .iter()
             .find(|r| r.state == KeyState::Active)
     }
-    pub(crate) fn check_signing_ready(
+    pub(crate) fn active_key_id(&self) -> Option<&str> {
+        self.active_record().map(|record| record.kid.as_str())
+    }
+    /// Whether the active key may sign up to `expires_at` without a write.
+    pub(crate) fn covers(&self, expires_at: u64) -> Result<bool, KeyError> {
+        self.enabled()?;
+        let record = self.active_record().ok_or(KeyError::InvalidState)?;
+        Ok(self.confirmed && record.last_expiry >= expires_at)
+    }
+    /// See `Keyring::sign`. `None` means that the request is valid but its expiry
+    /// is not durable yet; nothing was signed.
+    pub(crate) fn sign(
         &self,
-        now: u64,
-        trust: &dyn SigningTrust,
-    ) -> Result<(), KeyError> {
-        self.enabled()?;
-        self.trusted_active(now, trust)?;
-        // Exercise the same atomic write as issuance with the existing custody
-        // bytes. A failed rewrite cannot leave a different key state or expiry.
-        let bytes = self.storage.load()?.ok_or(KeyError::InvalidState)?;
-        self.storage.save(&bytes)
-    }
-    pub fn state(&self, kid: &str) -> Option<KeyState> {
-        self.state
-            .records
-            .iter()
-            .find(|r| r.kid == kid)
-            .map(|r| r.state)
-    }
-    /// Publish separately through the trust authority before calling this method.
-    pub fn activate(
-        &mut self,
-        kid: &str,
-        now: u64,
-        trust: &dyn SigningTrust,
-    ) -> Result<(), KeyError> {
-        self.enabled()?;
-        let record = self.record(kid)?;
-        if record.state != KeyState::Next {
-            return Err(KeyError::InvalidState);
-        }
-        let published = self.check_trust(record, now, trust)?;
-        if now.saturating_sub(published.trusted_since) < self.overlap() {
-            return Err(KeyError::TooEarly);
-        }
-        // A rotation cannot hide an already revoked or ambiguous current key.
-        for active in self
-            .state
-            .records
-            .iter()
-            .filter(|r| r.state == KeyState::Active)
-        {
-            self.check_trust(active, now, trust)?;
-        }
-        let mut next = self.state.clone();
-        for r in &mut next.records {
-            if r.state == KeyState::Active {
-                r.state = KeyState::Retiring;
-            }
-            if r.kid == kid {
-                r.state = KeyState::Active;
-            }
-        }
-        self.commit(next)
-    }
-    /// Low-level pure Ed25519 over the exact validated JWS signing input. The
-    /// admission authority owns canonical header/claim validation and commit order.
-    pub fn sign(
-        &mut self,
         input: &[u8],
         expires_at: u64,
         now: u64,
         trust: &dyn SigningTrust,
-    ) -> Result<SignedInput, KeyError> {
+    ) -> Result<Option<SignedInput>, KeyError> {
         self.enabled()?;
         let ttl = expires_at.checked_sub(now).ok_or(KeyError::BadInput)?;
-        if !(5..=30).contains(&ttl)
+        if !(5..=MAX_GRANT_SECONDS).contains(&ttl)
             || input.is_empty()
             || input.len() + 87 > 4096
             || !input.is_ascii()
@@ -491,29 +373,19 @@ impl<S: KeyStorage> Keyring<S> {
             return Err(KeyError::BadInput);
         }
         let record = self.trusted_active(now, trust)?;
-        let signature = sign(record, input)?;
-        let result = SignedInput {
+        // Durable expiry tracking is required before returning a usable signature.
+        if !self.covers(expires_at)? {
+            return Ok(None);
+        }
+        Ok(Some(SignedInput {
             key_id: record.kid.clone(),
             input: input.into(),
-            signature: signature.to_vec(),
+            signature: sign(record, input)?.to_vec(),
             expires_at,
-        };
-        let mut next = self.state.clone();
-        let r = next
-            .records
-            .iter_mut()
-            .find(|r| r.kid == result.key_id)
-            .ok_or(KeyError::InvalidState)?;
-        r.last_expiry = r.last_expiry.max(expires_at);
-        // Durable expiry tracking is required before returning a usable signature.
-        self.commit(next)?;
-        Ok(result)
+        }))
     }
-    /// Re-sign exact bytes from a committed admission attempt. Before calling,
-    /// the admission authority must revalidate canonical claims, expiry, ticket,
-    /// account and route bindings (§6.2); this low-level key service does not
-    /// authorize admission. No stored signature or complete token is required.
-    pub fn resign(
+    /// See `Keyring::resign`.
+    pub(crate) fn resign(
         &self,
         key_id: &str,
         input: &[u8],
@@ -523,8 +395,11 @@ impl<S: KeyStorage> Keyring<S> {
     ) -> Result<Vec<u8>, KeyError> {
         self.enabled()?;
         let record = self.record(key_id)?;
+        // `last_expiry` may lie past every signed grant, so a re-signature also
+        // never lives longer than a first signature made now could.
         if !matches!(record.state, KeyState::Active | KeyState::Retiring)
             || expires_at <= now
+            || expires_at - now > MAX_GRANT_SECONDS
             || expires_at > record.last_expiry
         {
             return Err(KeyError::InvalidState);
@@ -534,84 +409,6 @@ impl<S: KeyStorage> Keyring<S> {
         }
         self.check_trust(record, now, trust)?;
         Ok(sign(record, input)?.to_vec())
-    }
-    /// Earliest safe public revocation time for a normal rotation.
-    pub fn retire_after(&self, kid: &str) -> Result<u64, KeyError> {
-        self.enabled()?;
-        let record = self.record(kid)?;
-        if record.state != KeyState::Retiring {
-            return Err(KeyError::InvalidState);
-        }
-        record
-            .last_expiry
-            .checked_add(self.overlap())
-            .ok_or(KeyError::InvalidState)
-    }
-    /// Normal retirement is permitted only after every tracked grant has retired.
-    /// The caller must revoke public trust before this method destroys the seed.
-    pub fn retire(
-        &mut self,
-        kid: &str,
-        now: u64,
-        trust: &dyn SigningTrust,
-        emergency: bool,
-    ) -> Result<(), KeyError> {
-        self.enabled()?;
-        let record = self.record(kid)?;
-        if record.state == KeyState::Retired {
-            return Err(KeyError::InvalidState);
-        }
-        if !emergency
-            && (record.state != KeyState::Retiring
-                || now
-                    < record
-                        .last_expiry
-                        .checked_add(self.overlap())
-                        .ok_or(KeyError::InvalidState)?)
-        {
-            return Err(KeyError::TooEarly);
-        }
-        if trust
-            .trusted_key(
-                self.scope.issuer(),
-                self.scope.profile(),
-                &self.settings.key_purpose,
-                kid,
-                now,
-            )?
-            .is_some()
-        {
-            return Err(KeyError::Untrusted);
-        }
-        let mut next = self.state.clone();
-        let r = next
-            .records
-            .iter_mut()
-            .find(|r| r.kid == kid)
-            .ok_or(KeyError::InvalidState)?;
-        r.state = KeyState::Retired;
-        r.seed = None;
-        self.commit(next)
-    }
-    fn overlap(&self) -> u64 {
-        5 + u64::from(self.settings.clock_uncertainty_seconds)
-    }
-    fn enabled(&self) -> Result<(), KeyError> {
-        if self.poisoned {
-            return Err(unavailable(CauseKind::Poisoned));
-        }
-        check_settings(&self.settings)
-    }
-    fn record(&self, kid: &str) -> Result<&Record, KeyError> {
-        self.state
-            .records
-            .iter()
-            .find(|r| r.kid == kid)
-            .ok_or(KeyError::InvalidState)
-    }
-    /// Check whether custody holds an active key trusted by the current snapshot.
-    pub(crate) fn check_active(&self, trust: &TrustSnapshot) -> Result<(), KeyError> {
-        self.check_signing_ready(trust.observed_at(), trust)
     }
     fn trusted_active(&self, now: u64, trust: &dyn SigningTrust) -> Result<&Record, KeyError> {
         let record = self.active_record().ok_or(KeyError::InvalidState)?;
@@ -638,19 +435,346 @@ impl<S: KeyStorage> Keyring<S> {
         }
         Ok(t)
     }
+}
+
+/// Shares a keyring's last durable state with signatures. Readers run at the
+/// same time and never wait for storage; `Keyring` alone replaces the state.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveKeys(Arc<RwLock<Arc<Live>>>);
+impl LiveKeys {
+    /// A state change waits for the readers in progress, so no signature made
+    /// from the old state is still running once the change returns.
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&Live) -> T) -> Result<T, KeyError> {
+        let live = self
+            .0
+            .read()
+            .map_err(|_| unavailable(CauseKind::Poisoned))?;
+        Ok(f(&live))
+    }
+}
+
+#[derive(Debug)]
+pub struct Keyring<S> {
+    storage: S,
+    live: Arc<Live>,
+    shared: LiveKeys,
+}
+impl<S: KeyStorage> Keyring<S> {
+    /// Explicit first-time provisioning. Never use this to recover lost custody.
+    pub fn create(settings: Settings, storage: S) -> Result<Self, KeyError> {
+        Self::create_scoped(settings, Scope::Fresh, storage)
+    }
+    /// `create` for a key pair of `scope` (§19.5).
+    pub fn create_scoped(settings: Settings, scope: Scope, storage: S) -> Result<Self, KeyError> {
+        check_settings(&settings)?;
+        scope.check(&settings)?;
+        if storage.load()?.is_some() {
+            return Err(KeyError::InvalidState);
+        }
+        let state = State {
+            version: 1,
+            purpose: settings.key_purpose.clone(),
+            records: vec![],
+        };
+        let mut ring = Self::assemble(settings, scope, storage, state);
+        ring.commit(ring.live.state.clone())?;
+        Ok(ring)
+    }
+    /// Existing custody must be present, authenticated and internally consistent.
+    pub fn open(settings: Settings, storage: S) -> Result<Self, KeyError> {
+        Self::open_scoped(settings, Scope::Fresh, storage)
+    }
+    /// `open` for a key pair of `scope` (§19.5).
+    pub fn open_scoped(settings: Settings, scope: Scope, storage: S) -> Result<Self, KeyError> {
+        check_settings(&settings)?;
+        scope.check(&settings)?;
+        let bytes = storage.load()?.ok_or(KeyError::InvalidState)?;
+        let state = serde_json::from_slice(&bytes).map_err(|_| KeyError::InvalidState)?;
+        validate(&state, &settings)?;
+        Ok(Self::assemble(settings, scope, storage, state))
+    }
+    fn assemble(settings: Settings, scope: Scope, storage: S, state: State) -> Self {
+        let live = Arc::new(Live {
+            settings,
+            scope,
+            state,
+            confirmed: false,
+            poisoned: false,
+        });
+        Self {
+            storage,
+            shared: LiveKeys(Arc::new(RwLock::new(live.clone()))),
+            live,
+        }
+    }
+    pub(crate) fn live_keys(&self) -> LiveKeys {
+        self.shared.clone()
+    }
+    /// Generate inside issuer custody. Persist before revealing public material.
+    /// A never-used id remains reserved even after emergency retirement.
+    pub fn generate_next(&mut self, kid: &str) -> Result<PublicKey, KeyError> {
+        self.enabled()?;
+        if !valid_id(kid) {
+            return Err(KeyError::BadInput);
+        }
+        if self.live.state.records.iter().any(|r| r.kid == kid)
+            || self
+                .live
+                .state
+                .records
+                .iter()
+                .any(|r| matches!(r.state, KeyState::Next | KeyState::Retiring))
+            || self
+                .live
+                .state
+                .records
+                .iter()
+                .filter(|r| r.state != KeyState::Retired)
+                .count()
+                >= 2
+        {
+            return Err(KeyError::InvalidState);
+        }
+        let mut seed = Seed([0; 32]);
+        getrandom::fill(&mut seed.0).map_err(|_| unavailable(CauseKind::Entropy))?;
+        let public_key = SigningKey::from_bytes(&seed.0).verifying_key().to_bytes();
+        let mut next = self.live.state.clone();
+        next.records.push(Record {
+            kid: kid.into(),
+            public_key,
+            seed: Some(seed),
+            state: KeyState::Next,
+            last_expiry: 0,
+        });
+        self.commit(next)?;
+        Ok(PublicKey {
+            key_id: kid.into(),
+            public_key: URL_SAFE_NO_PAD.encode(public_key),
+        })
+    }
+    /// Includes Next for publication. Never includes retired ids or private bytes.
+    pub fn publication_keys(&self) -> Result<Vec<PublicKey>, KeyError> {
+        self.enabled()?;
+        Ok(self
+            .live
+            .state
+            .records
+            .iter()
+            .filter(|r| r.state != KeyState::Retired)
+            .map(|r| PublicKey {
+                key_id: r.kid.clone(),
+                public_key: URL_SAFE_NO_PAD.encode(r.public_key),
+            })
+            .collect())
+    }
+    /// Key id of the current signing key, placed in the grant header before signing.
+    pub fn active_key_id(&self) -> Option<&str> {
+        self.live.active_key_id()
+    }
+    pub(crate) fn check_signing_ready(
+        &self,
+        now: u64,
+        trust: &dyn SigningTrust,
+    ) -> Result<(), KeyError> {
+        self.enabled()?;
+        self.live.trusted_active(now, trust)?;
+        // Exercise the same atomic write as issuance with the existing custody
+        // bytes. A failed rewrite cannot leave a different key state or expiry.
+        let bytes = self.storage.load()?.ok_or(KeyError::InvalidState)?;
+        self.storage.save(&bytes)
+    }
+    pub fn state(&self, kid: &str) -> Option<KeyState> {
+        self.live
+            .state
+            .records
+            .iter()
+            .find(|r| r.kid == kid)
+            .map(|r| r.state)
+    }
+    /// Publish separately through the trust authority before calling this method.
+    pub fn activate(
+        &mut self,
+        kid: &str,
+        now: u64,
+        trust: &dyn SigningTrust,
+    ) -> Result<(), KeyError> {
+        self.enabled()?;
+        let record = self.record(kid)?;
+        if record.state != KeyState::Next {
+            return Err(KeyError::InvalidState);
+        }
+        let published = self.live.check_trust(record, now, trust)?;
+        if now.saturating_sub(published.trusted_since) < self.live.overlap() {
+            return Err(KeyError::TooEarly);
+        }
+        // A rotation cannot hide an already revoked or ambiguous current key.
+        for active in self
+            .live
+            .state
+            .records
+            .iter()
+            .filter(|r| r.state == KeyState::Active)
+        {
+            self.live.check_trust(active, now, trust)?;
+        }
+        let mut next = self.live.state.clone();
+        for r in &mut next.records {
+            if r.state == KeyState::Active {
+                r.state = KeyState::Retiring;
+            }
+            if r.kid == kid {
+                r.state = KeyState::Active;
+            }
+        }
+        self.commit(next)
+    }
+    /// Low-level pure Ed25519 over the exact validated JWS signing input. The
+    /// admission authority owns canonical header/claim validation and commit order.
+    /// Writes only when `expires_at` is above the durable `last_expiry`.
+    pub fn sign(
+        &mut self,
+        input: &[u8],
+        expires_at: u64,
+        now: u64,
+        trust: &dyn SigningTrust,
+    ) -> Result<SignedInput, KeyError> {
+        // Refusals come before the write, so a refused request moves no expiry.
+        if let Some(signed) = self.live.sign(input, expires_at, now, trust)? {
+            return Ok(signed);
+        }
+        self.reserve(expires_at)?;
+        self.live
+            .sign(input, expires_at, now, trust)?
+            .ok_or(KeyError::InvalidState)
+    }
+    /// Makes `until` durable as the active key's `last_expiry`, in one write or
+    /// none. Every signature up to `until` may then leave without a write.
+    pub(crate) fn reserve(&mut self, until: u64) -> Result<(), KeyError> {
+        if self.live.covers(until)? {
+            return Ok(());
+        }
+        let mut next = self.live.state.clone();
+        let active = next
+            .records
+            .iter_mut()
+            .find(|r| r.state == KeyState::Active)
+            .ok_or(KeyError::InvalidState)?;
+        active.last_expiry = active.last_expiry.max(until);
+        self.commit(next)
+    }
+    /// Re-sign exact bytes from a committed admission attempt. Before calling,
+    /// the admission authority must revalidate canonical claims, expiry, ticket,
+    /// account and route bindings (§6.2); this low-level key service does not
+    /// authorize admission. No stored signature or complete token is required.
+    /// `last_expiry` may include a reservation, so passing its check does not
+    /// prove that a grant with this expiry was signed.
+    pub fn resign(
+        &self,
+        key_id: &str,
+        input: &[u8],
+        expires_at: u64,
+        now: u64,
+        trust: &dyn SigningTrust,
+    ) -> Result<Vec<u8>, KeyError> {
+        self.live.resign(key_id, input, expires_at, now, trust)
+    }
+    /// Earliest safe public revocation time for a normal rotation. Later than the
+    /// last signed grant needs by at most the issuer's reservation.
+    pub fn retire_after(&self, kid: &str) -> Result<u64, KeyError> {
+        self.enabled()?;
+        let record = self.record(kid)?;
+        if record.state != KeyState::Retiring {
+            return Err(KeyError::InvalidState);
+        }
+        record
+            .last_expiry
+            .checked_add(self.live.overlap())
+            .ok_or(KeyError::InvalidState)
+    }
+    /// Normal retirement is permitted only after every tracked grant has retired.
+    /// The caller must revoke public trust before this method destroys the seed.
+    /// An emergency never waits for `last_expiry`.
+    pub fn retire(
+        &mut self,
+        kid: &str,
+        now: u64,
+        trust: &dyn SigningTrust,
+        emergency: bool,
+    ) -> Result<(), KeyError> {
+        self.enabled()?;
+        let record = self.record(kid)?;
+        if record.state == KeyState::Retired {
+            return Err(KeyError::InvalidState);
+        }
+        if !emergency
+            && (record.state != KeyState::Retiring
+                || now
+                    < record
+                        .last_expiry
+                        .checked_add(self.live.overlap())
+                        .ok_or(KeyError::InvalidState)?)
+        {
+            return Err(KeyError::TooEarly);
+        }
+        if trust
+            .trusted_key(
+                self.live.scope.issuer(),
+                self.live.scope.profile(),
+                &self.live.settings.key_purpose,
+                kid,
+                now,
+            )?
+            .is_some()
+        {
+            return Err(KeyError::Untrusted);
+        }
+        let mut next = self.live.state.clone();
+        let r = next
+            .records
+            .iter_mut()
+            .find(|r| r.kid == kid)
+            .ok_or(KeyError::InvalidState)?;
+        r.state = KeyState::Retired;
+        r.seed = None;
+        self.commit(next)
+    }
+    fn enabled(&self) -> Result<(), KeyError> {
+        self.live.enabled()
+    }
+    fn record(&self, kid: &str) -> Result<&Record, KeyError> {
+        self.live.record(kid)
+    }
+    /// Check whether custody holds an active key trusted by the current snapshot.
+    pub(crate) fn check_active(&self, trust: &TrustSnapshot) -> Result<(), KeyError> {
+        self.check_signing_ready(trust.observed_at(), trust)
+    }
     fn commit(&mut self, next: State) -> Result<(), KeyError> {
-        validate(&next, &self.settings)?;
+        validate(&next, &self.live.settings)?;
         let bytes =
             Zeroizing::new(serde_json::to_vec(&next).map_err(|_| unavailable(CauseKind::Encode))?);
-        if let Err(error) = self.storage.save(&bytes) {
-            // An I/O failure may have committed a snapshot. Require a fresh load.
-            self.poisoned = true;
-            return Err(match error {
-                KeyError::Unavailable(cause) => KeyError::Unavailable(cause),
-                _ => unavailable(CauseKind::Storage),
-            });
+        let saved = self.storage.save(&bytes).map_err(|error| match error {
+            KeyError::Unavailable(cause) => KeyError::Unavailable(cause),
+            _ => unavailable(CauseKind::Storage),
+        });
+        let mut live = Live::clone(&self.live);
+        if saved.is_ok() {
+            live.state = next;
+            live.confirmed = true;
+        } else {
+            // An I/O failure may have committed a snapshot. Require a fresh load,
+            // also for signatures inside the range that was durable before.
+            live.poisoned = true;
         }
-        self.state = next;
+        saved.and(self.publish(live))
+    }
+    fn publish(&mut self, live: Live) -> Result<(), KeyError> {
+        self.live = Arc::new(live);
+        let mut shared = self
+            .shared
+            .0
+            .write()
+            .map_err(|_| unavailable(CauseKind::Poisoned))?;
+        *shared = self.live.clone();
         Ok(())
     }
 }
