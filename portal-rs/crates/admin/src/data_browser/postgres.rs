@@ -28,6 +28,11 @@ impl StaffSession for Staff {
     }
 }
 
+fn fixture_columns(table: &str, column: &str) -> bool {
+    table.starts_with("browser_")
+        && ["id", "shard", "note", "quantity", "api_token"].contains(&column)
+}
+
 struct Fixture {
     root: PgPool,
     pool: PgPool,
@@ -94,7 +99,7 @@ impl Fixture {
         let identity = PortalIdentity::configured(self.pool.clone());
         let auth = Arc::new(Authorizer::new(self.pool.clone(), identity.clone()));
         web::guarded(
-            routes(mode, self.pool.clone(), auth)
+            routes(mode, self.pool.clone(), auth, fixture_columns)
                 .route("/bootstrap", get(|| async { StatusCode::OK })),
             self.pool.clone(),
             PanelConfig {
@@ -380,4 +385,319 @@ async fn exercise(db: &Fixture) -> TestResult {
         assert!(!event.to_string().contains("api_token"));
     }
     Ok(())
+}
+
+/// Opens the fixture row as an administrator with a recent password confirmation.
+async fn confirmed(db: &Fixture, row: &str) -> TestResult<Browser> {
+    let browser = Browser::open(db.app(Mode::Write), row).await?;
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=now()+interval '10 minutes' WHERE account_id=$1",
+    )
+    .bind(db.actor)
+    .execute(&db.pool)
+    .await?;
+    Ok(browser)
+}
+
+#[tokio::test]
+async fn columns_added_by_a_later_migration_are_masked_and_read_only() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open().await?;
+    let result = exercise_added_column(&db).await;
+    db.close().await?;
+    result
+}
+
+async fn exercise_added_column(db: &Fixture) -> TestResult {
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE public.{} ADD COLUMN remark text DEFAULT 'added-fixture'",
+        db.name
+    )))
+    .execute(&db.root)
+    .await?;
+    let table = format!("/admin/data/{}", db.name);
+    let row = format!("{table}/row?lang=en&pk.id=1&pk.shard=north");
+    let browser = confirmed(db, &row).await?;
+    let record = html(browser.get(&row).await?).await?;
+    let listing = html(browser.get(&table).await?).await?;
+    for page in [&record, &listing] {
+        assert!(page.contains("remark"));
+        assert!(!page.contains("added-fixture"));
+    }
+    assert!(!record.contains("name=\"value.remark\""));
+    let new_row = html(browser.get(&format!("{table}/insert?lang=en")).await?).await?;
+    assert!(new_row.contains("name=\"value.note\""));
+    assert!(!new_row.contains("remark"));
+    for control in ["sort=remark", "filter=remark&op=contains&value=added"] {
+        assert_eq!(
+            browser.get(&format!("{table}?{control}")).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{control}"
+        );
+    }
+    let mut edit = vec![
+        ("action", "edit"),
+        ("version", hidden(&record, "version")?),
+        ("reason", "testing"),
+        ("value.note", "after"),
+        ("value.remark", "changed"),
+    ];
+    assert_eq!(
+        browser.post(&row, &edit).await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    edit.pop();
+    assert_eq!(
+        browser.post(&row, &edit).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    let stored: (String, String) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT note,remark FROM public.{}",
+        db.name
+    )))
+    .fetch_one(&db.root)
+    .await?;
+    assert_eq!(stored, ("after".into(), "added-fixture".into()));
+    let audit: String =
+        sqlx::query_scalar("SELECT before::text || after::text FROM audit_log WHERE target=$1")
+            .bind(&db.name)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(audit.contains("after"));
+    assert!(!audit.contains("remark") && !audit.contains("added-fixture"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_table_without_listed_columns_takes_no_change() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open().await?;
+    let name = format!("unlisted_{}", db.name);
+    let result = exercise_unlisted_table(&db, &name).await;
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE IF EXISTS public.{name}")))
+        .execute(&db.root)
+        .await?;
+    db.close().await?;
+    result
+}
+
+async fn exercise_unlisted_table(db: &Fixture, name: &str) -> TestResult {
+    let listed = format!("/admin/data/{}/row?lang=en&pk.id=1&pk.shard=north", db.name);
+    let browser = confirmed(db, &listed).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TABLE public.{name} (id int PRIMARY KEY DEFAULT 5, note text DEFAULT 'kept-fixture')"
+    )))
+    .execute(&db.root)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO public.{name} DEFAULT VALUES"
+    )))
+    .execute(&db.root)
+    .await?;
+    let table = format!("/admin/data/{name}");
+    let listing = html(browser.get(&format!("{table}?lang=en")).await?).await?;
+    assert!(!listing.contains("kept-fixture"));
+    assert!(!listing.contains(&format!("{table}/insert")));
+    // The key is masked, so the row link carries a session-bound locator.
+    let link = listing
+        .split("href=\"")
+        .filter_map(|part| part.split('"').next())
+        .find(|link| link.contains("/row?"))
+        .ok_or("missing row link")?
+        .replace("&amp;", "&")
+        .replace("&#38;", "&");
+    let record = html(browser.get(&link).await?).await?;
+    assert!(!record.contains("kept-fixture"));
+    assert!(!record.contains("confirm-table"));
+    let version: String = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT xmin::text FROM public.{name}"
+    )))
+    .fetch_one(&db.root)
+    .await?;
+    let delete = [
+        ("action", "delete"),
+        ("version", version.as_str()),
+        ("reason", "testing"),
+        ("confirm-table", name),
+    ];
+    assert_eq!(
+        browser.post(&link, &delete).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let insert = format!("{table}/insert?lang=en");
+    assert_eq!(browser.get(&insert).await?.status(), StatusCode::FORBIDDEN);
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE public.{name} ALTER COLUMN id SET DEFAULT 6"
+    )))
+    .execute(&db.root)
+    .await?;
+    assert_eq!(
+        browser
+            .post(&insert, &[("reason", "testing")])
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let ids: Vec<i32> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT id FROM public.{name}")))
+        .fetch_all(&db.root)
+        .await?;
+    assert_eq!(ids, [5]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edit_never_overwrites_a_concurrent_change() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open().await?;
+    let result = exercise_concurrent_changes(&db).await;
+    db.close().await?;
+    result
+}
+
+async fn exercise_concurrent_changes(db: &Fixture) -> TestResult {
+    let name = &db.name;
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE public.{name} ADD COLUMN remark text DEFAULT 'added-fixture'"
+    )))
+    .execute(&db.root)
+    .await?;
+    let table = format!("/admin/data/{name}");
+    let row = format!("{table}/row?lang=en&pk.id=1&pk.shard=north");
+    let browser = confirmed(db, &row).await?;
+    for changes in [
+        &["note='other'"][..],
+        &["quantity=8"],
+        &["api_token='rotated-fixture'"],
+        &["remark='changed'"],
+        // The row reads the same again, but it was written in between.
+        &["api_token='temporary'", "api_token='rotated-fixture'"],
+    ] {
+        let page = html(browser.get(&row).await?).await?;
+        for change in changes {
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE public.{name} SET {change} WHERE id=1"
+            )))
+            .execute(&db.root)
+            .await?;
+        }
+        let edit = [
+            ("action", "edit"),
+            ("version", hidden(&page, "version")?),
+            ("reason", "testing"),
+            ("value.note", "overwritten"),
+        ];
+        assert_eq!(
+            browser.post(&row, &edit).await?.status(),
+            StatusCode::CONFLICT,
+            "{changes:?}"
+        );
+    }
+
+    // A write that is still open when the edit is submitted.
+    let page = html(browser.get(&row).await?).await?;
+    let edit = [
+        ("action", "edit"),
+        ("version", hidden(&page, "version")?),
+        ("reason", "testing"),
+        ("value.note", "overwritten"),
+    ];
+    let mut writer = db.root.begin().await?;
+    crate::rbac::mutation_budget(&mut writer).await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE public.{name} SET quantity=9 WHERE id=1"
+    )))
+    .execute(&mut *writer)
+    .await?;
+    let commit = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(writer_pid)
+            .fetch_one(&db.root)
+            .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, sqlx::Error>(())
+        })
+        .await??;
+        writer.commit().await?;
+        TestResult::Ok(())
+    };
+    let (response, committed) = tokio::join!(browser.post(&row, &edit), commit);
+    committed?;
+    assert_eq!(response?.status(), StatusCode::CONFLICT);
+
+    let stored: (String, i32, String, String) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT note,quantity,api_token,remark FROM public.{name}"
+    )))
+    .fetch_one(&db.root)
+    .await?;
+    assert_eq!(
+        stored,
+        (
+            "other".into(),
+            9,
+            "rotated-fixture".into(),
+            "changed".into()
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn row_version_does_not_depend_on_row_contents() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open().await?;
+    let result = exercise_version_contents(&db).await;
+    db.close().await?;
+    result
+}
+
+async fn exercise_version_contents(db: &Fixture) -> TestResult {
+    // One statement writes the same row to two tables; only the masked value differs.
+    let other = format!("{}_other", db.name);
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TABLE public.{other} (LIKE public.{} INCLUDING ALL)",
+        db.name
+    )))
+    .execute(&db.root)
+    .await?;
+    let result = async {
+        sqlx::query(AssertSqlSafe(format!(
+            "WITH first AS (
+                INSERT INTO public.{0}(id,shard,note,api_token) VALUES (3,'east','same','one')
+             ) INSERT INTO public.{other}(id,shard,note,api_token) VALUES (3,'east','same','two')",
+            db.name
+        )))
+        .execute(&db.root)
+        .await?;
+        let mut versions = Vec::new();
+        for name in [&db.name, &other] {
+            let row = format!("/admin/data/{name}/row?lang=en&pk.id=3&pk.shard=east");
+            let response = db
+                .app(Mode::Write)
+                .oneshot(
+                    Request::get(&row)
+                        .header("host", "staff.test")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            versions.push(hidden(&html(response).await?, "version")?.to_owned());
+        }
+        assert!(!versions[0].is_empty());
+        assert_eq!(versions[0], versions[1]);
+        TestResult::Ok(())
+    }
+    .await;
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE public.{other}")))
+        .execute(&db.root)
+        .await?;
+    result
 }
