@@ -45,9 +45,9 @@ const texts = {
       STORE_SERVICE_TARGET_INELIGIBLE: 'The character or hireling can no longer receive this service.',
       STORE_SERVICE_ALREADY_OWNED: 'You already have this service.',
     },
-    // The site shell replaces a plain browser refusal with its own error page.
+    // The site's error page shows the text of the service module.
     conflict: {
-      title: 'Change conflict', description: 'The record changed or the action conflicts with its current state.',
+      title: 'Change conflict', description: 'The character, the price or another request has changed. Reload the page and check your recent requests before you try again.',
     },
     recorded: 'Request recorded',
   },
@@ -71,7 +71,7 @@ const texts = {
       STORE_SERVICE_ALREADY_OWNED: 'Masz już tę usługę.',
     },
     conflict: {
-      title: 'Konflikt zmian', description: 'Rekord został zmieniony lub działanie jest sprzeczne z jego bieżącym stanem.',
+      title: 'Konflikt zmian', description: 'Postać, cena lub inne zgłoszenie uległy zmianie. Odśwież stronę i sprawdź ostatnie zgłoszenia, zanim spróbujesz ponownie.',
     },
     recorded: 'Zgłoszenie zapisane',
   },
