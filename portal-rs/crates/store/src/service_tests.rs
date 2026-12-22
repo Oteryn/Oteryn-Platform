@@ -609,6 +609,28 @@ async fn service_codes_are_refused_for_other_units_and_wrong_outcomes() {
             "{name}"
         );
     }
+    // They answer a DELIVER, never the refund request of a service.
+    let request = shop
+        .receipt(
+            "receipt.revoke-hireling.rejected-already-applied.json",
+            item,
+        )
+        .await;
+    assert_ne!(shop.delivery.receipt(&request).await, Err(Error::Invalid));
+    for name in [
+        "receipt.name-change.rejected-name-unavailable.json",
+        "receipt.hireling.rejected-already-owned.json",
+        "receipt.prey-wildcards.rejected-limit-reached.json",
+        "receipt.name-change.rejected-target-ineligible.json",
+    ] {
+        let code = string(&value(&golden(name)), "result_code").to_owned();
+        let raw = change(&request, "result_code", text(&code));
+        assert_eq!(
+            shop.delivery.receipt(&raw).await,
+            Err(Error::Invalid),
+            "{code}"
+        );
+    }
     for (case, raw) in invalid("receipt") {
         assert_eq!(
             shop.delivery.receipt(&raw).await,
