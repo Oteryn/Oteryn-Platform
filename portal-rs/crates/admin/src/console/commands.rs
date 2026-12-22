@@ -1510,6 +1510,7 @@ pub(super) fn status(error: &CommandError) -> StatusCode {
         CommandError::Store(C::Conflict)
         | CommandError::Expired
         | CommandError::Superseded
+        | CommandError::StaleRevision
         | CommandError::CorrectionOpen
         | CommandError::Unpublished
         | CommandError::Announcement => StatusCode::CONFLICT,
@@ -1529,6 +1530,7 @@ pub(super) fn error_key(error: &CommandError) -> &'static str {
         CommandError::Unavailable(reason) => reason,
         CommandError::Expired => "commands-status-expired",
         CommandError::Superseded => "commands-staff-superseded",
+        CommandError::StaleRevision => "commands-correction-stale",
         CommandError::CorrectionOpen => "commands-correction-open",
         CommandError::Unpublished => "commands-correction-unpublished",
         CommandError::RateLimited => "commands-staff-rate-limited",
@@ -1676,6 +1678,7 @@ mod tests {
     #[test]
     fn waiting_corrections_have_texts_of_their_own() {
         let errors = [
+            CommandError::StaleRevision,
             CommandError::CorrectionOpen,
             CommandError::Unpublished,
             CommandError::Store(control::Error::Conflict),
@@ -1689,7 +1692,9 @@ mod tests {
                 assert_ne!(text(lang, key), key, "{lang}");
                 text(lang, key)
             });
-            assert!(texts[0] != texts[1] && texts[0] != texts[2] && texts[1] != texts[2]);
+            for (index, one) in texts.iter().enumerate() {
+                assert!(!texts[index + 1..].contains(one), "{lang}: {one}");
+            }
         }
     }
 

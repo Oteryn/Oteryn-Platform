@@ -155,7 +155,7 @@ impl Commands {
             && params["expected_character_revision"].as_str()
                 != Some(&view.character_revision.to_string())
         {
-            return Err(Error::Conflict.into());
+            return Err(CommandError::StaleRevision);
         }
         if placing {
             placement::require_unused(tx, target, params).await?;

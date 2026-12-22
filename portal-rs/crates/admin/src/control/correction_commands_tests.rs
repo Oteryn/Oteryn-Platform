@@ -379,7 +379,7 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
     }
     assert!(matches!(
         r.preview(requester, &rename("Aldric", 7)).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::StaleRevision)
     ));
     let reasons = r.reasons().await?;
     assert_eq!(reasons.len(), 13);
@@ -438,11 +438,11 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
     r.publish("Other Name", 9).await?;
     assert!(matches!(
         advance_test(&f.service, requester, early, staff_reason()).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::StaleRevision)
     ));
     assert!(matches!(
         advance_test(&f.service, requester, late, Action::Execute).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::StaleRevision)
     ));
     for id in [early, late] {
         assert!(f.store.get(id).await?.is_none());

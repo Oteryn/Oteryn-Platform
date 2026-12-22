@@ -382,7 +382,7 @@ async fn postgres_placement_refuses_and_audits() -> TestResult {
     };
     assert!(matches!(
         submit(&r, requester, Some(&stale)).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::StaleRevision)
     ));
     let reasons = r.reasons().await?;
     assert_eq!(reasons.len(), bad.len() + 1);
@@ -644,14 +644,14 @@ async fn postgres_placement_waits_for_the_settled_revision() -> TestResult {
     r.publish("Test Character", 9).await?;
     assert!(matches!(
         advance_test(&f.service, approver, second, Action::Approve).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::StaleRevision)
     ));
     assert_eq!(
         r.reasons().await?,
         [
             "correction_unpublished",
             "correction_unpublished",
-            "conflict"
+            "stale_revision"
         ]
     );
     assert!(f.store.get(second).await?.is_none());

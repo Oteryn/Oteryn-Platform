@@ -290,6 +290,7 @@ fn refusal(error: &CommandError) -> &'static str {
         CommandError::Sudo => "step_up_required",
         CommandError::Expired => "expired",
         CommandError::Superseded => "superseded",
+        CommandError::StaleRevision => "stale_revision",
         CommandError::CorrectionOpen => "correction_open",
         CommandError::Unpublished => "correction_unpublished",
         CommandError::Denied | CommandError::Authorization(rbac::Error::Denied) => "denied",
