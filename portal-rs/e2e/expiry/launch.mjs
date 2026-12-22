@@ -22,10 +22,9 @@ const { execve } = require('node:process');
 const env = { ...process.env };
 if (env.PORTAL_OAUTH_CONFIG) {
   const config = JSON.parse(env.PORTAL_OAUTH_CONFIG);
-  config.clients.push({
-    client_id: '019a0000-0000-7000-8000-0000000c11e7',
-    redirect_uris: ['https://localhost:18443/__oauth/callback'],
-  });
+  // local.mjs already registers this native client with its loopback address.
+  const native = config.clients.find(client => client.client_id === '019a0000-0000-7000-8000-0000000c11e7');
+  native?.redirect_uris.push('https://localhost:18443/__oauth/callback');
   env.PORTAL_OAUTH_CONFIG = JSON.stringify(config);
 }
 const binary = ${JSON.stringify(fs.realpathSync(binary))};

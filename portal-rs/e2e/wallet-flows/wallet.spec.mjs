@@ -11,12 +11,12 @@ const copy = {
   en: {
     next: 'Next maturity',
     change: 'Available / reserved change', status: 'Status', paid: 'Paid', refunded: 'Refunded',
-    transfer: 'Coin transfer', inbox: 'Enter the code sent to your verified email address',
+    transfer: 'Coin transfer', code: 'Code', inbox: 'Enter the code sent to your verified email address',
     held: 'Outgoing coins are on hold until', maturity: 'You have \u206855\u2069 transferable now.',
   },
   pl: {
     next: 'Najbliższe odblokowanie', change: 'Zmiana dostępnych / zarezerwowanych',
-    status: 'Status', paid: 'Opłacona', refunded: 'Zwrócona', transfer: 'Przelew coinów',
+    status: 'Status', paid: 'Opłacona', refunded: 'Zwrócona', transfer: 'Przelew coinów', code: 'Kod',
     inbox: 'Wpisz kod wysłany na zweryfikowany adres e-mail',
     held: 'Wysyłanie monet jest wstrzymane do', maturity: 'Obecnie możesz przekazać \u206855\u2069.',
   },
@@ -41,8 +41,8 @@ async function transfer(page, lang, recipient, amount) {
 
 async function confirmByEmail(page, lang, email) {
   await expect(page.getByLabel(copy[lang].inbox)).toBeVisible();
-  const message = await mailLink(page, email, /Code: [0-9a-f-]{36}/, 75_000);
-  await submit(page, 'main form', { proof: message.slice('Code: '.length) });
+  const message = await mailLink(page, email, new RegExp(`${copy[lang].code}: [0-9a-f-]{36}`), 75_000);
+  await submit(page, 'main form', { proof: message.slice(-36) });
 }
 
 test('sandbox credit splits pending and eligible funds and only eligible coins can transfer', async ({ page }, info) => {

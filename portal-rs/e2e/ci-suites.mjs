@@ -2,6 +2,7 @@
 // ci-suites-run.mjs starts them; ci-suites.test.mjs checks that every spec file is in the main
 // corpus, selected by a profile here, or listed in notInCi.
 import { randomBytes } from 'node:crypto';
+import { characterSourceAuthority } from './game-closure-producer.mjs';
 
 const coinPackage = (id, coins, seconds) => JSON.stringify([{
   id, title: 'CI sandbox coins', coins,
@@ -91,7 +92,9 @@ export const profiles = [
   {
     name: 'ownership', config: 'ownership/playwright.config.mjs',
     env: {
-      OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY: 'ownership-e2e',
+      OTERYN_CHARACTER_SERVICES_ENABLED: 'true',
+      // The browser offers a command only for the authority of the private listener.
+      OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY: characterSourceAuthority,
       OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY: 'ownership-e2e',
       OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '1',
       OTERYN_CHARACTER_RENAME_PRODUCT_ID: 'character.rename',

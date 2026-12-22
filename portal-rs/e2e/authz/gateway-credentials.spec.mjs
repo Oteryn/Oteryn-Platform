@@ -39,8 +39,8 @@ test('enabled gateway checks login tickets and recovery handles', async ({ reque
   const base = Number(process.env.PORTAL_E2E_AUTHZ_GATEWAY_PORT_BASE || '18950');
   const binary = process.env.PORTAL_E2E_BINARY;
   const custody = process.env.PORTAL_E2E_AUTHZ_RECOVERY_CUSTODY_BINARY;
-  if (!binary || !custody || !Number.isSafeInteger(base) || base < 1024 || base > 65532) {
-    throw new Error('Provide the local Portal and recovery custody binaries and four unused loopback ports');
+  if (!binary || !custody || !Number.isSafeInteger(base) || base < 1024 || base > 65531) {
+    throw new Error('Provide the local Portal and recovery custody binaries and five unused loopback ports');
   }
   const env = privateEnvironment(reportPath, report);
   const directory = join(dirname(reportPath), 'secrets', 'authz-recovery-custody');
@@ -54,6 +54,7 @@ test('enabled gateway checks login tickets and recovery handles', async ({ reque
     PORTAL_NATIVE_ADMISSION_BIND: bind(2),
     OTERYN_PLATFORM_BASE_URL: `http://${bind(2)}`,
     GATEWAY_LISTEN_ADDR: bind(3),
+    GATEWAY_RELEASE_PORT: String(base + 4),
     GATEWAY_NATIVE_PROTOCOL3_ENABLED: 'true',
     PORTAL_NATIVE_PROTOCOL3_ENABLED: 'true',
     PORTAL_NATIVE_RECOVERY_ENABLED: 'true',

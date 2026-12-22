@@ -22,7 +22,12 @@ export function registeredRedirect(target, locale) {
     case '/{lang}/account/privacy/export':
       return [303, '/' + pathLocale + '/account/sudo?return_to=export']; // identity/export.rs
     case '/forgot-password':
-      return [301, '/pl/forgot-password']; // reset_http.rs registers the legacy handler for GET
+      return [301, '/' + locale + '/forgot-password']; // web/redirects.rs keeps the visitor's language
+    case '/login':
+    case '/{lang}/login':
+    case '/mfa/login':
+    case '/{lang}/mfa/login':
+      return [302, '/' + pathLocale + '/']; // identity/login_http.rs sends a signed-in visitor home
     case '/events':
       return [303, '/' + pathLocale + '/events']; // content/events/web.rs
     default:

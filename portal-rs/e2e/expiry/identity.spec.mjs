@@ -21,6 +21,7 @@ const sessionDeadlineUpdates = {
 for (const [kind, updateDeadline] of Object.entries(sessionDeadlineUpdates)) {
   test(`web session expires at its ${kind} deadline`, async ({ page, context, lang, db, seed }) => {
     const account = await seed();
+    const { start } = await one(db, 'SELECT clock_timestamp()::text AS start', []);
     await login(page, lang, account);
     const hash = await sessionDigest(context);
     const path = `/${lang}/account/sessions`;
@@ -28,9 +29,9 @@ for (const [kind, updateDeadline] of Object.entries(sessionDeadlineUpdates)) {
     const move = seconds => one(db, updateDeadline, [...args, seconds]);
     expect(await one(db, `SELECT
         extract(epoch FROM idle_expires_at-last_seen_at)::int AS idle,
-        extract(epoch FROM absolute_expires_at-created_at)::int AS absolute
-        FROM web_sessions WHERE id_hash=$1 AND account_id=$2`, args))
-      .toEqual({ idle: 1800, absolute: 86400 });
+        absolute_expires_at-interval '86400 seconds' BETWEEN $3::timestamptz AND clock_timestamp() AS absolute
+        FROM web_sessions WHERE id_hash=$1 AND account_id=$2`, [...args, start]),
+      'the login starts a 45-minute idle and a 24-hour absolute lifetime').toEqual({ idle: 2700, absolute: true });
     // A second browser login for this account must survive both the refused
     // bulk revoke and the worker's cleanup of the expired session.
     const sibling = await context.browser().newContext({
@@ -92,9 +93,7 @@ test('sudo expiration prevents export and account closure', async ({ page, conte
   expect(data.account?.id === account.id && data.account?.email === account.email).toBe(true);
 
   await move(after);
-  const confirmation = await page.request.get(exportURL, { maxRedirects: 0 });
-  expect(confirmation.status()).toBe(403);
-  expect((await confirmation.text()).includes(account.email)).toBe(false);
+  redirected(await page.request.get(exportURL, { maxRedirects: 0 }), 303, `/${lang}/account/sudo?return=export`);
   const refusedDownload = await page.request.post(exportURL, download);
   expect(refusedDownload.status()).toBe(403);
   expect((await refusedDownload.text()).includes(account.email)).toBe(false);
@@ -129,7 +128,7 @@ test('the staff MFA session grant expires while the browser session stays live',
   expect((await page.goto('/admin/roles')).status()).toBe(200);
   const role = unique();
   await move(after);
-  const refused = await formPost(page, 'form:has(input[name=key])', { key: role, permissions: 'admin.access' },
+  const refused = await formPost(page, 'form:has(button[value=create])', { key: role, permissions: 'admin.access' },
     { 'accept-language': lang });
   expect(refused.status()).toBe(403);
   expect(await one(db, 'SELECT count(*)::int AS count FROM roles WHERE key=$1', [role])).toEqual({ count: 0 });

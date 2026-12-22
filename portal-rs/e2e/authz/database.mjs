@@ -90,8 +90,10 @@ export function database(db = pool()) {
         SELECT id, event, account_id, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') AS digest
         FROM public.oauth_security_events t
       `) : { rows: [] };
+      const { rows: [{ errors }] } = await client.query(
+        'SELECT COALESCE(sum(occurrence_count),0)::int AS errors FROM public.portal_errors');
       await client.query('COMMIT');
-      return { state, audit, session, activity, rates, rateCharge, oauthEvents };
+      return { state, audit, session, activity, rates, rateCharge, oauthEvents, errors };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -143,7 +145,9 @@ function assertRateCharge(before, after) {
   expect(current.get(changed[0])).toBe((original.get(changed[0]) ?? 0) + 1);
 }
 
-export function assertRefusalState(before, after, denialActions = [], oauthDenials = []) {
+// The portal records each 5xx answer before it sends it, so a refusal with a server error
+// (`serverErrors` = 1) adds exactly one occurrence.
+export function assertRefusalState(before, after, denialActions = [], oauthDenials = [], serverErrors = 0) {
   if (before.rateCharge || after.rateCharge) assertRateCharge(before, after);
   if (JSON.stringify(before.activity) !== JSON.stringify(after.activity)) {
     expect(Boolean(after.activity && after.session && before.session), 'referral write has a tracked session')
@@ -159,7 +163,7 @@ export function assertRefusalState(before, after, denialActions = [], oauthDenia
     }
   }
   const relations = new Set([...before.state.keys(), ...after.state.keys()]);
-  const changed = [...relations].filter(table => before.state.get(table) !== after.state.get(table));
+  const changed = [...relations].filter(table => before.state.get(table) !== after.state.get(table)).sort();
 
   const changedAudit = [...before.audit].filter(([id, row]) => row.digest !== after.audit.get(id)?.digest);
 
@@ -172,10 +176,11 @@ export function assertRefusalState(before, after, denialActions = [], oauthDenia
     changedOrRemovedAuditRows: changedAudit.length,
     addedAuditActions: addedActions,
   }, 'refusal database effects').toEqual({
-    changedNonAuditTables: [],
+    changedNonAuditTables: serverErrors ? ['"public"."portal_error_rate"', '"public"."portal_errors"'] : [],
     changedOrRemovedAuditRows: 0,
     addedAuditActions: [...denialActions].sort(),
   });
+  expect(after.errors - before.errors, 'recorded server errors').toBe(serverErrors);
   const previousEvents = new Map(before.oauthEvents.map(row => [row.id, row.digest]));
   const currentEvents = new Map(after.oauthEvents.map(row => [row.id, row.digest]));
   expect([...previousEvents].filter(([id, digest]) => currentEvents.get(id) !== digest)).toHaveLength(0);

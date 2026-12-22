@@ -1,9 +1,10 @@
-import {createHash, randomBytes, randomUUID} from 'node:crypto';
+import {createHash, createHmac, randomBytes, randomUUID} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {test, expect} from '../fixtures.mjs';
-import {login, password, pool, submit} from '../helpers.mjs';
+import {isolatedClientSourceHeaders, login, password, pool, submit} from '../helpers.mjs';
 import {action, isolatedAdmin, loginWithRecoveryCode, query, sudoFields } from '../staff-rbac-helpers.mjs';
-import {listing, uuid7} from '../game-sim-helpers.mjs';
+import {gamePost, listing, publishFixturePortfolio, uuid7} from '../game-sim-helpers.mjs';
+import {seedHunts} from '../hunt-helpers.mjs';
 import {withAtlasPublication} from '../public-depth-helpers.mjs';
 
 const ownership = test.extend({
@@ -19,6 +20,8 @@ const ownership = test.extend({
         const account = await seedAccount(letter, lang);
         const context = await browser.newContext({
           baseURL, ignoreHTTPSErrors: true, locale: lang, viewport: info.project.use.viewport,
+          // Sign-in and passkey requests share a budget per source address.
+          extraHTTPHeaders: isolatedClientSourceHeaders(),
         });
         const page = await context.newPage();
         actors.push({...account, page, context});
@@ -221,9 +224,9 @@ ownership('session list and both single-session revocation methods are account-s
     SELECT (SELECT md5(to_jsonb(s)::text) FROM web_sessions s WHERE session_id=$1) AS session,
            (SELECT jsonb_agg(e ORDER BY id) FROM security_events e WHERE account_id IN ($2,$3)) AS events
   `, [id, a.id, b.id]);
-  for (const method of ['POST', 'DELETE']) {
+  for (const [method, status] of [['POST', 302], ['DELETE', 303]]) {
     await check(b.page, `${root}/${id}`, {
-      method, status: 302, token, form: {}, privateValues: [id, a.email], snapshot, location: root,
+      method, status, token, form: {}, privateValues: [id, a.email], snapshot, location: root,
     });
     await view(b.page, root);
     await expect(b.page.locator('main [role=status]')).toHaveText(lang === 'pl'
@@ -251,6 +254,9 @@ ownership('passkey picker and remove action are account-scoped', async ({players
       a.page.locator('[data-passkey="register"]').click(),
     ]);
     expect(registration.status(), 'WebAuthn registration succeeded').toBe(200);
+    // A new passkey ends every session and sends the owner back to sign-in.
+    await expect(a.page).toHaveURL(new RegExp(`/${lang}/login$`));
+    await view(a.page, root);
     await expect(a.page.locator('[data-passkey="authenticate"]')).toHaveCount(1);
   } finally {
     await cdp.send('WebAuthn.removeVirtualAuthenticator', {authenticatorId});
@@ -297,18 +303,49 @@ async function seedProjectedCharacter(account, name) {
   return character;
 }
 
+// The board lists a post only while its author's current ownership cut and
+// public profile agree on the character.
+async function seedPartyCharacter(account) {
+  const {character, world, name} = await publishFixturePortfolio(account);
+  await query(`
+    INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+      from_projection_revision,to_projection_revision,projection_epoch,recovery_generation)
+    SELECT $1,$2,$3,1,1,projection_revision::numeric,projection_epoch::numeric,1
+    FROM account_character_snapshots WHERE account_id=$2
+  `, [character, account, world]);
+  const [{epoch}] = await query(
+    'SELECT COALESCE(highest_epoch,1)::text AS epoch FROM public_projection_state WHERE id=1',
+  );
+  const now = () => String(Math.floor(Date.now() / 1000));
+  const publish = async (route, operation, fields) => {
+    const response = await gamePost(`/internal/v1/game-public/${route}`, {
+      contract_version: 1, operation, source_authority: process.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY,
+      projection_epoch: epoch, ...fields,
+    }, 'panel-public-projections');
+    expect(response.status, operation).toBe(200);
+  };
+  await publish('character-profile', 'PublishCharacterProfileV1', {
+    character_id: character, projection_revision: '1', source_observed_at: now(),
+    profile: [{world_id: world, name, vocation: 4, level: '100', guild: [], guild_visible: false}],
+  });
+  const complete = now();
+  await publish('watermark', 'PublishPublicProjectionWatermarkV1', {
+    family: 'character_profile', complete_through: complete, observed_at: complete,
+  });
+  return {character, world, name};
+}
+
 ownership('party post removal is restricted to its owner', async ({players: {a, b, lang}}) => {
   const root = `/${lang}/party`;
   const note = `Public party note ${randomUUID()}`;
-  const {character_id, world_id} = await seedProjectedCharacter(a.id, 'Party Owner');
-  // The local harness has no party character creation authority. Seed the
-  // Portal-owned board row and use its real public page and removal action.
+  const {character, world, name} = await seedPartyCharacter(a.id);
+  // Seed the Portal-owned board row and use its real public page and actions.
   const [{id}] = await query(`
     INSERT INTO pd_party_posts(account_id,character_id,character_name,world_id,purpose,
       min_level,max_level,profession,note,starts_at,expires_at)
-    VALUES($1,$3,'Party Owner',$4,'hunt',1,100,'any',$2,now(),now()+interval '1 day')
+    VALUES($1,$3,$5,$4,'hunt',1,100,'any',$2,now(),now()+interval '1 day')
     RETURNING id
-  `, [a.id, note, character_id, world_id]);
+  `, [a.id, note, character, world, name]);
   await view(a.page, root);
   await expect(a.page.locator('main')).toContainText(note);
   const action = `${root}/${id}/remove`;
@@ -485,15 +522,19 @@ ownership('payment receipt is private to the billed player', async ({players: {a
   await submit(a.page, 'main form[action$="/shop/coins"]');
   await expect(a.page).toHaveURL(/shop\/test-checkout\/[0-9a-f-]+$/);
   const intent = new URL(a.page.url()).pathname.split('/').at(-1);
-  const [{id}] = await query(`
-    INSERT INTO invoices(id,intent_id,account_id,amount,currency)
-    VALUES(uuidv7(),$1,$2,73199,'PLN') RETURNING id
-  `, [intent, a.id]);
+  // Only a settled payment has a receipt.
+  await a.page.locator('main button[name=action][value=pay]').click();
+  const invoice = () => query('SELECT id,account_id,amount::text,currency FROM invoices WHERE intent_id=$1', [intent]);
+  await expect.poll(async () => (await invoice()).length, {message: 'the settled checkout has its invoice'}).toBe(1);
+  const [{id, account_id, amount, currency}] = await invoice();
+  expect(account_id).toBe(a.id);
   const path = `/${lang}/panel/payments/receipts/${id}`;
   await view(a.page, path);
-  await expect(a.page.locator('main')).toContainText('73199');
+  const price = `${amount} ${currency}`;
+  await expect(a.page.locator('main')).toContainText(price);
+  await expect(a.page.locator('main')).toContainText(intent);
   await check(b.page, path, {
-    privateValues: [id, intent, '73199', a.id],
+    privateValues: [id, intent, price, a.id],
     snapshot: () => query('SELECT * FROM invoices WHERE id=$1', [id]),
   });
 });
@@ -501,44 +542,41 @@ ownership('payment receipt is private to the billed player', async ({players: {a
 ownership('hunt session detail, comparison and disabled sharing preserve private records', async ({players: {a, b, lang}}) => {
   const root = `/${lang}/account/hunts`;
   const place = 'place:private-ownership-hunt';
-  const rows = await query(`
-    WITH ids AS (
-      SELECT uuidv7() AS id,uuidv7() AS character,uuidv7() AS generation,
-             floor(extract(epoch FROM clock_timestamp()))::bigint - 120 AS start
-      FROM generate_series(1,2)
-    ), sessions AS (
-      INSERT INTO pd_hunt_sessions(account_id,session_id,stream_generation,character_revision,
-        character_id,started_at,ended_at,expires_at,has_party,facts)
-      SELECT $1,id,generation,1,character,start,start+60,start+86400,false,
-        jsonb_build_object('session_id',id,'character_id',character,'started_at',start,
-          'ended_at',start+60,'duration_seconds',60,'experience_gained',72491,'experience_lost',0,
-          'places',jsonb_build_object($2::text,60),'loot','{}'::jsonb,'supplies','{}'::jsonb,
-          'damage_dealt','[]'::jsonb,'damage_taken','[]'::jsonb,'healing_done',0,
-          'healing_received',0,'monsters_killed','{}'::jsonb,'party',NULL)
-      FROM ids RETURNING account_id,session_id,stream_generation,character_revision
-    )
-    INSERT INTO pd_hunt_access(account_id,session_id,stream_generation,character_revision,complete,allowed)
-    SELECT account_id,session_id,stream_generation,character_revision,true,true
-    FROM sessions RETURNING session_id
-  `, [a.id, place]);
-  const ids = rows.map(({session_id}) => session_id);
+  const experience = '72491';
+  const db = pool();
+  let ids, own;
+  try {
+    const hunts = await seedHunts(db, a.page, a.id, b.id, {places: [place, place], experience: [experience, experience]});
+    ids = [hunts.first, hunts.second];
+    // B also has a readable journal, so a refusal is about the owner and not about a missing source.
+    own = await seedHunts(db, b.page, b.id, a.id);
+  } finally {
+    await db.end();
+  }
   const path = `${root}/${ids[0]}`;
   const comparison = `${root}/compare?ids=${ids.join(',')}`;
   await view(a.page, path);
   await expect(a.page.locator('main')).toContainText(place);
+  await expect(a.page.locator('main')).toContainText(experience);
   await view(a.page, comparison);
+  await view(b.page, `${root}/${own.first}`);
+  await view(b.page, `${root}/compare?ids=${own.first},${own.second}`);
   const options = {
-    privateValues: [...ids, place, '72491'],
+    privateValues: [...ids, place, experience],
     snapshot: () => query(`
-      SELECT to_jsonb(s) AS session,to_jsonb(a) AS access
-      FROM pd_hunt_sessions s JOIN pd_hunt_access a USING(account_id,session_id)
-      WHERE s.session_id=ANY($1) ORDER BY s.session_id
+      SELECT to_jsonb(r) AS record,to_jsonb(s) AS stream
+      FROM pd_g9_records r JOIN pd_g9_streams s USING(source_authority,account_id,stream_generation)
+      WHERE r.session_id=ANY($1) ORDER BY r.session_id
     `, [ids]),
   };
+  expect(await options.snapshot()).toHaveLength(ids.length);
   await check(b.page, path, options);
   await check(b.page, comparison, options);
+  await check(b.page, `${root}/compare?ids=${own.first},${ids[0]}`, options);
   const token = await csrf(b.page, `/${lang}/account/notifications`);
-  await check(b.page, `${path}/share`, {...options, status: 503});
+  // Navigation to the share address works for the owner only. Creating a share stays disabled.
+  await check(a.page, `${path}/share`, {...options, status: 303, location: path, privateValues: [place, experience]});
+  await check(b.page, `${path}/share`, options);
   await check(b.page, `${path}/share`, {...options, method: 'POST', status: 503, token, form: {}});
 });
 
@@ -547,7 +585,9 @@ ownership('character service read, schedule, cancel and rename are owner-only', 
   expect(Boolean(authority), 'character service fixture authority').toBe(true);
   await view(b.page, `/${lang}/account/sudo`);
   await submit(b.page, 'main form', await sudoFields(b));
-  const [{sudo}] = await query('SELECT sudo_until>now() AS sudo FROM web_sessions WHERE account_id=$1', [b.id]);
+  const [{sudo, session}] = await query(
+    'SELECT sudo_until>now() AS sudo,id_hash AS session FROM web_sessions WHERE account_id=$1', [b.id],
+  );
   expect(sudo, 'request reaches ownership with live recent authentication').toBe(true);
   const token = await csrf(b.page, `/${lang}/account/notifications`);
 
@@ -588,10 +628,10 @@ ownership('character service read, schedule, cancel and rename are owner-only', 
   `, [character, a.id, b.id]);
   const options = {privateValues: [character, world, name, a.id, deletion], snapshot, status: 403};
   await check(b.page, path, options);
-  for (const [action, fields] of [
-    ['schedule', {}],
-    ['rename', {requested_name: 'Another Character', accepted_price: '70'}],
-    ['cancel', {deletion_operation_id: deletion}],
+  for (const [action, revision, fields] of [
+    ['schedule', 1, {}],
+    ['rename', 1, {requested_name: 'Another Character'}],
+    ['cancel', 2, {}],
   ]) {
     if (action === 'cancel') {
       const pending = {
@@ -604,15 +644,25 @@ ownership('character service read, schedule, cancel and rename are owner-only', 
         WHERE account_id=$2 AND character_id=$3
       `, [JSON.stringify(pending), a.id, character]);
       await view(a.page, path);
-      await expect(a.page.locator('main form [name=action][value="cancel"]')).toHaveCount(1);
     }
-    const [{request_id}] = await query('SELECT uuidv7() AS request_id');
-    await check(b.page, path, {
-      ...options, method: 'POST', token, form: {request_id, action, confirm: 'yes', ...fields},
+    const owned = a.page.locator('main form').filter({
+      has: a.page.locator(`[name=action][value="${action}"]`),
     });
+    await expect(owned).toHaveCount(1);
+    const {_csrf, ...issued} = await owned.evaluate(form => Object.fromEntries(new FormData(form)));
+    const form = {...issued, confirm: 'yes', ...fields};
+    if (action !== 'rename') {
+      // The confirmation is signed for the owner's session, so B cannot replay it.
+      await check(b.page, path, {...options, method: 'POST', token, form, status: 400});
+      // One that B's own session signs reaches the ownership check.
+      form.deletion_confirmation = createHmac('sha256', session).update(JSON.stringify([
+        'character-deletion-confirmation-v1', b.id, character, issued.request_id,
+        action === 'cancel' ? deletion : null, {name, revision},
+      ])).digest('hex');
+    }
+    await check(b.page, path, {...options, method: 'POST', token, form});
   }
 });
-
 
 ownership('Atlas marker list and deletion enforce the marker owner', async ({players: {a, b}}) => withAtlasPublication(async version => {
   const path = '/atlas/private-markers';
@@ -794,6 +844,8 @@ ownership('private item and character-history reads fail closed without G-10 aut
 
 ownership('Atlas bestiary and Collection fail closed with only a verified roster', async ({players: {a, b, lang}}) => {
   const {character_id: character, name} = await publishRoster(a, b);
+  // A roster of its own takes the other player past the account check, to the ownership check.
+  await publishFixturePortfolio(a.id);
   const snapshot = () => query(
     'SELECT * FROM account_characters WHERE account_id=$1 AND character_id=$2',
     [b.id, character],
@@ -803,7 +855,16 @@ ownership('Atlas bestiary and Collection fail closed with only a verified roster
   await check(b.page, bestiary, options);
   await check(a.page, bestiary, options);
   const collection = `/${lang}/collection/${character}`;
-  await check(b.page, collection, options);
+  // The owner sees both sources as unavailable and no card.
+  await view(b.page, collection);
+  for (const title of lang === 'pl'
+    ? ['Posiadane przedmioty', 'Postęp bestiariusza'] : ['Inventory ownership', 'Bestiary progress']) {
+    await expect(b.page.getByRole('region', {name: title}).getByText(
+      lang === 'pl' ? 'Niedostępne' : 'Unavailable', {exact: true},
+    )).toHaveCount(1);
+  }
+  await expect(b.page.locator('main article')).toHaveCount(0);
+  await expect(b.page.locator('main form')).toHaveCount(0);
   await check(a.page, collection, {...options, status: 403});
 });
 
@@ -858,9 +919,14 @@ ownership('MFA trusted-device removal requires the device owner', async ({player
     await view(bState.page, path);
     const token = await bState.page.locator(`${selector} [name=_csrf]`).inputValue();
     await check(bState.page, `${path}/devices`, {
-      method: 'POST', status: 200, form: {device}, token, snapshot, privateValues: [device],
-      contains: lang === 'pl' ? 'Nie udało się zweryfikować żądania.' : 'The request could not be verified.',
+      method: 'POST', status: 302, location: `${path}#remembered-devices`,
+      form: {device}, token, snapshot, privateValues: [device],
     });
+    await view(bState.page, path);
+    await expect(bState.page.locator('#mfa-error')).toContainText(
+      lang === 'pl' ? 'Nie udało się zweryfikować żądania.' : 'The request could not be verified.',
+    );
+    await expect(bState.page.locator('main')).not.toContainText(device);
     await submit(aState.page, selector);
     await expect(aState.page.locator(selector)).toHaveCount(0);
     expect(await snapshot()).toEqual([]);
