@@ -15,10 +15,12 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import uuid
 from unittest.mock import DEFAULT, Mock, call, patch
 
 HERE = Path(__file__).resolve().parent
 SHA = 'a' * 40
+NO_STORE = 'Store purchase off: no Game Store keys in character-services.env\n'
 
 
 def load_helper(filename='staging-deploy'):
@@ -1280,7 +1282,7 @@ class StagingDeploy(unittest.TestCase):
         portal = (self.root / 'portal.env').read_bytes()
         self.assertIn(f'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN={staging.ORIGIN}', portal.decode().splitlines())
         digest = hashlib.sha256(portal).hexdigest()
-        self.assertEqual(digest, '928e6123e6e9f7d34de437201cf0b3b5bc2c9e8c9d087445ce8354927e0e9a4d')
+        self.assertEqual(digest, 'a826d9830245d776b0f1aa855508ef2c566b2abb6dacb1eab45cfa98ade4eeed')
         self.assertFalse((self.root / staging.CHARACTER_COMPOSE).exists())
 
     def test_character_file_applies_values_and_redacts_them(self):
@@ -1328,12 +1330,316 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         for key in ('UNKNOWN', 'OTERYN_STORE_ENABLED', 'OTERYN_PAYMENTS_ENABLED', 'OTERYN_BAZAAR_ENABLED',
                     'OTERYN_ADMIN_COMMERCE', 'OTERYN_SHOP_ENABLED', 'OTERYN_SEASON_PASS_ENABLED',
-                    'OTERYN_REFUNDS_ENABLED', 'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED', 'OTERYN_ENV'):
+                    'OTERYN_REFUNDS_ENABLED', 'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED', 'OTERYN_ENV',
+                    'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED',
+                    'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED',
+                    'OTERYN_SHOP_TEST_PAYMENTS_ENABLED', 'OTERYN_SHOP_TEST_PAYMENT_KEY',
+                    'OTERYN_SHOP_TOP_UP_PACKAGES', 'PORTAL_COIN_PACKAGES', 'PLATFORM_BUILD_REVISION',
+                    'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED',
+                    'OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED',
+                    'PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY'):
             with self.subTest(key=key), self.root_character_file(f'{key}=hidden-fixture-value\n'):
                 with self.assertRaisesRegex(staging.Refusal, key) as error:
                     staging.configure(self.root, SHA)
                 self.assertNotIn('hidden-fixture-value', str(error.exception))
                 self.assertFalse((self.root / 'portal.env').exists())
+
+    def rendered(self):
+        return dict(line.split('=', 1) for line in (self.root / 'portal.env').read_text().splitlines())
+
+    def test_sandbox_sales_run_without_host_files(self):
+        staging = self.staging
+        *_, sensitive = staging.configure(self.root, SHA)
+        portal = self.rendered()
+        for flag in staging.SANDBOX_SALES_FLAGS:
+            self.assertEqual(portal[flag], 'true', flag)
+        self.assertFalse(set(staging.SANDBOX_SALES_FLAGS) & set(staging.OFF))
+        for flag in ('OTERYN_SEASON_PASS_ENABLED', 'OTERYN_BAZAAR_ENABLED', 'OTERYN_REFUNDS_ENABLED',
+                     'OTERYN_ADMIN_COMMERCE', 'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED',
+                     'OTERYN_COINS_V2_WIRE', 'OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED',
+                     'PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY',
+                     'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED',
+                     'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED',
+                     'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED'):
+            self.assertEqual(portal[flag], 'false', flag)
+        self.assertEqual((portal['OTERYN_ENV'], portal['APP_ENV']), ('testing', 'testing'))
+        self.assertEqual(portal['PLATFORM_BUILD_REVISION'], SHA)
+        key = portal['OTERYN_SHOP_TEST_PAYMENT_KEY']
+        self.assertRegex(key, r'^[0-9a-f]{64}$')
+        self.assertEqual(staging.safe_line(f'failed: {key}', sensitive), 'failed: [redacted]')
+        self.assertEqual((self.root / staging.STORE_STATUS).read_text(), NO_STORE)
+        self.assertFalse((self.root / staging.STORE_CATALOG).exists())
+        # The other env files are read by services that do not take payments.
+        for path in self.root.glob('*.env'):
+            if path.name != 'portal.env':
+                self.assertNotIn(key, path.read_text())
+
+    def test_sandbox_packages_follow_the_portal_rules(self):
+        # The portal switches the feature off without an error when a list is
+        # malformed: web_payments.rs (top-ups) and payments/src/coin.rs.
+        self.staging.configure(self.root, SHA)
+        portal = self.rendered()
+        topups = json.loads(portal['OTERYN_SHOP_TOP_UP_PACKAGES'])
+        coins = json.loads(portal['PORTAL_COIN_PACKAGES'])
+        self.assertTrue(topups and coins)
+        self.assertEqual(len({package['key'] for package in topups}), len(topups))
+        for package in topups:
+            self.assertEqual(set(package), {'key', 'coins', 'minor_units', 'currency'})
+            self.assertRegex(package['key'], r'^test-[A-Za-z0-9._-]{1,59}$')
+            self.assertRegex(package['currency'], r'^[A-Z]{3}$')
+            self.assertGreater(min(package['coins'], package['minor_units']), 0)
+        self.assertEqual(len({package['id'] for package in coins}), len(coins))
+        for package in coins:
+            self.assertEqual(set(package), {'id', 'title', 'coins', 'price', 'valid_for_seconds'})
+            identifier = uuid.UUID(package['id'])
+            self.assertEqual((identifier.version, identifier.variant), (7, uuid.RFC_4122))
+            self.assertEqual(str(identifier), package['id'])
+            self.assertRegex(package['title'], r'^TEST .{1,59}$')
+            self.assertIn(package['valid_for_seconds'], range(1, 301))
+            self.assertEqual(set(package['price']), {'minor_units', 'currency', 'exponent'})
+            self.assertEqual(package['price']['exponent'], 2)
+        self.assertEqual([(package['coins'], package['price']['minor_units'], package['price']['currency'])
+                          for package in coins],
+                         [(package['coins'], package['minor_units'], package['currency']) for package in topups])
+
+    def test_production_files_have_no_sandbox_sales_settings(self):
+        staging = self.staging
+        settings = {*staging.sandbox_sales(SHA), *staging.STORE_GAME_KEYS, staging.STORE_KINDS,
+                    'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED',
+                    'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED'}
+        production = [path for path in HERE.iterdir()
+                      if path.suffix in ('.py', '.sh', '.yml', '.Dockerfile')
+                      and not path.name.startswith(('staging', 'test_'))]
+        self.assertIn(HERE / 'public-platform.compose.yml', production)
+        self.assertIn(HERE / 'prepare-platform.sh', production)
+        for path in production:
+            content = path.read_text()
+            for key in settings:
+                self.assertNotIn(key, content, path.name)
+        self.assertRegex((HERE / 'public-platform.compose.yml').read_text(),
+                         r'(?m)^\s*OTERYN_ENV: production$')
+
+    def store_values(self):
+        staging = self.staging
+        return {
+            staging.STORE_AUTHORITY: 'fixture-store', staging.STORE_IDENTITY: 'store.fixture.invalid',
+            staging.PREMIUM_IDENTITY: 'premium.fixture.invalid',
+            'PORTAL_LCFA_INTERNAL_IDENTITY': 'lcfa.fixture.invalid',
+            'OTERYN_LCFA_SOURCE_AUTHORITY': 'fixture-portfolio',
+            staging.CHARACTER_TLS_BIND: '0.0.0.0:18444',
+            **{key: f'{staging.CHARACTER_TLS_DIRECTORY}/{key}.pem' for key in staging.CHARACTER_TLS_FILES},
+        }
+
+    def configure_store(self, values, directory=None):
+        staging = self.staging
+
+        def metadata(path, key):
+            if key == 'character-services-tls':
+                return Mock(st_mode=stat.S_IFDIR | 0o700, st_uid=0, st_gid=0)
+            private = key.endswith('_KEY_FILE')
+            return Mock(st_mode=stat.S_IFREG | (0o600 if private else 0o644),
+                        st_uid=10001 if private else 0, st_size=1)
+
+        with self.root_character_file(''.join(f'{k}={v}\n' for k, v in values.items())), \
+                patch.object(staging, 'staging_character_metadata', side_effect=metadata), \
+                self.root_catalogue():
+            return staging.configure(directory or self.root, SHA)
+
+    def root_catalogue(self):
+        staging = self.staging
+        read = staging.store_catalogue
+        real = os.fstat
+
+        def fstat(fd):
+            info = real(fd)
+            return Mock(st_mode=info.st_mode, st_uid=0, st_gid=0, st_size=info.st_size)
+
+        def as_root_file():
+            with patch.object(staging.os, 'fstat', side_effect=fstat):
+                return read()
+
+        return patch.object(staging, 'store_catalogue', side_effect=as_root_file)
+
+    def catalogue_file(self, content='{"fixture": true}\n', mode=0o600):
+        path = self.root / self.staging.STORE_CATALOG
+        path.unlink(missing_ok=True)
+        path.write_text(content)
+        path.chmod(mode)
+        return path
+
+    def test_store_needs_the_catalogue_and_uses_items_and_premium_by_default(self):
+        staging = self.staging
+        prepared = self.root / 'prepared'
+        prepared.mkdir()
+        purchase = 'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED'
+
+        def portal():
+            return dict(line.split('=', 1) for line in (prepared / 'portal.env').read_text().splitlines())
+
+        *_, sensitive = self.configure_store(self.store_values(), prepared)
+        self.assertEqual(portal()[purchase], 'false')
+        self.assertEqual(portal()['PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED'], 'true')
+        self.assertEqual((prepared / staging.STORE_STATUS).read_text(),
+                         'Store purchase off: store-catalog.json is absent\n')
+        self.assertFalse((prepared / staging.STORE_CATALOG).exists())
+
+        source = self.catalogue_file()
+        *_, sensitive = self.configure_store(self.store_values(), prepared)
+        values = portal()
+        for key, value in self.store_values().items():
+            self.assertEqual(values[key], value)
+        for key in (purchase, 'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED',
+                    'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED', 'OTERYN_LCFA_ENABLED'):
+            self.assertEqual(values[key], 'true', key)
+        self.assertEqual(json.loads(values[staging.STORE_KINDS]), ['ITEM', 'PREMIUM_TIME'])
+        self.assertEqual(values['OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED'], 'false')
+        self.assertEqual(values['PLATFORM_BUILD_REVISION'], SHA)
+        copy = prepared / staging.STORE_CATALOG
+        self.assertEqual(copy.read_bytes(), source.read_bytes())
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o444)
+        status = (prepared / staging.STORE_STATUS).read_text().strip()
+        self.assertEqual(status, 'Store purchase on: ITEM, PREMIUM_TIME')
+        self.assertEqual(staging.safe_line(status, sensitive), status)
+
+        # A catalogue alone does not open the Store.
+        (self.root / 'character-services.env').unlink()
+        staging.configure(prepared, SHA)
+        self.assertEqual(portal()[purchase], 'false')
+        self.assertFalse(copy.exists())
+        self.assertEqual((prepared / staging.STORE_STATUS).read_text(), NO_STORE)
+
+    def test_store_service_kind_needs_an_explicit_value(self):
+        staging = self.staging
+        self.catalogue_file()
+        prepared = self.root / 'prepared'
+        prepared.mkdir()
+        kinds = ['ITEM', 'PREMIUM_TIME', 'SERVICE']
+        self.configure_store({**self.store_values(), staging.STORE_KINDS: json.dumps(kinds)}, prepared)
+        self.assertIn(f'{staging.STORE_KINDS}=["ITEM","PREMIUM_TIME","SERVICE"]\n',
+                      (prepared / 'portal.env').read_text())
+        self.assertEqual((prepared / staging.STORE_STATUS).read_text(),
+                         'Store purchase on: ITEM, PREMIUM_TIME, SERVICE\n')
+        for bad in ('[]', 'ITEM', '"ITEM"', '["COSMETIC"]', '["ITEM","COSMETIC"]', '["ITEM","ITEM"]',
+                    '[["ITEM"]]', '[1]', '{"ITEM":1}'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(staging.Refusal, staging.STORE_KINDS):
+                self.configure_store({**self.store_values(), staging.STORE_KINDS: bad})
+
+    def test_store_refuses_a_half_configuration(self):
+        staging = self.staging
+        self.catalogue_file()
+        complete = self.store_values()
+        for key in complete:
+            with self.subTest(missing=key), self.assertRaisesRegex(staging.Refusal, f'missing {key}'):
+                self.configure_store({k: v for k, v in complete.items() if k != key})
+        with self.assertRaisesRegex(staging.Refusal, 'missing'):
+            self.configure_store({staging.STORE_KINDS: '["ITEM"]'})
+        with self.assertRaisesRegex(staging.Refusal, 'missing PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY'):
+            self.configure_store({**complete, 'PORTAL_GAME_RESTORE_NOTICE_ENABLED': 'true'})
+        store, premium = staging.STORE_IDENTITY, staging.PREMIUM_IDENTITY
+        for changes, named in (
+            ({'OTERYN_LCFA_ENABLED': 'false'}, 'OTERYN_LCFA_ENABLED'),
+            ({staging.STORE_AUTHORITY: 'hidden value'}, staging.STORE_AUTHORITY),
+            ({staging.STORE_AUTHORITY: 'a' * 129}, staging.STORE_AUTHORITY),
+            ({store: 'hidden_value.invalid'}, store),
+            ({premium: '-hidden.invalid'}, premium),
+            ({store: '.'.join(['hidden'] * 40)}, store),
+            ({premium: 'STORE.fixture.invalid'}, premium),
+            ({store: 'lcfa.fixture.invalid'}, 'PORTAL_LCFA_INTERNAL_IDENTITY'),
+            ({'PORTAL_CHARACTER_COMMAND_IDENTITIES': '{"premium.fixture.invalid":[]}'},
+             'PORTAL_CHARACTER_COMMAND_IDENTITIES'),
+            ({'PORTAL_CHARACTER_COMMAND_IDENTITIES': 'hidden'}, 'PORTAL_CHARACTER_COMMAND_IDENTITIES'),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(staging.Refusal, named) as error:
+                self.configure_store({**complete, **changes})
+            self.assertNotIn('hidden', str(error.exception))
+        self.assertFalse((self.root / 'portal.env').exists())
+
+    def test_sandbox_sales_refuse_a_switched_off_wallet(self):
+        staging = self.staging
+        with self.root_character_file('OTERYN_WALLET_ENABLED=false\n'), \
+                self.assertRaisesRegex(staging.Refusal, 'OTERYN_WALLET_ENABLED'):
+            staging.configure(self.root, SHA)
+        with self.root_character_file('OTERYN_WALLET_ENABLED=true\n'):
+            staging.configure(self.root, SHA)
+        self.assertEqual(self.rendered()['OTERYN_WALLET_ENABLED'], 'true')
+
+    def test_store_catalogue_refuses_unsafe_files(self):
+        staging = self.staging
+        for content, mode in (('{}', 0o620), ('{}', 0o602), ('', 0o600), ('not json', 0o600), ('[]', 0o600)):
+            with self.subTest(content=content, mode=oct(mode)), self.root_catalogue():
+                self.catalogue_file(content, mode)
+                with self.assertRaisesRegex(staging.Refusal, 'store-catalog.json'):
+                    staging.store_catalogue()
+        path = self.catalogue_file()
+        with patch.object(staging, 'STORE_CATALOG_MAX_BYTES', 4), self.root_catalogue(), \
+                self.assertRaisesRegex(staging.Refusal, 'store-catalog.json'):
+            staging.store_catalogue()
+        info = Mock(st_mode=stat.S_IFREG | 0o600, st_uid=1, st_gid=0, st_size=2)
+        with patch.object(staging.os, 'fstat', return_value=info), \
+                self.assertRaisesRegex(staging.Refusal, 'root-owned'):
+            staging.store_catalogue()
+        target = path.with_name('elsewhere')
+        path.rename(target)
+        path.symlink_to(target)
+        with self.root_catalogue(), self.assertRaisesRegex(staging.Refusal, 'root-owned'):
+            staging.store_catalogue()
+        path.unlink()
+        os.mkfifo(path, 0o600)
+        with self.root_catalogue(), self.assertRaisesRegex(staging.Refusal, 'root-owned'):
+            staging.store_catalogue()
+        path.unlink()
+        path.mkdir()
+        with self.root_catalogue(), self.assertRaisesRegex(staging.Refusal, 'root-owned'):
+            staging.store_catalogue()
+
+    def replace_with(self, directory, prepared, **patches):
+        staging = self.staging
+        with patch.object(staging, 'compose', **patches) as compose, patch.object(staging, 'run'), \
+                patch.object(staging, 'seed_accounts') as accounts, \
+                patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'):
+            ordering = Mock()
+            ordering.attach_mock(compose, 'compose')
+            ordering.attach_mock(accounts, 'accounts')
+            staging.replace_live_stack(directory, SHA, 'smtp', {}, b'sample SQL', {}, prepared)
+        return ordering.mock_calls
+
+    def test_store_catalogue_loads_after_accounts_and_never_survives_a_replay(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        prepared = directory / '.prepare'
+        prepared.mkdir(parents=True)
+        (prepared / staging.STORE_CATALOG).write_text('{}')
+        calls = self.replace_with(directory, prepared)
+        seed = call.compose(
+            directory, 'run', '--rm', '--no-deps', '-T', '--volume',
+            f'{directory / staging.STORE_CATALOG}:{staging.STORE_CATALOG_MOUNT}:ro',
+            'portal', 'seed', 'store-catalog', '-',
+            data=json.dumps({'file': staging.STORE_CATALOG_MOUNT}).encode())
+        accounts = calls.index(call.accounts(directory, {}))
+        serve = next(i for i, entry in enumerate(calls) if 'portal-public' in entry.args)
+        self.assertEqual(calls[accounts + 1], seed)
+        self.assertLess(accounts + 1, serve)
+        self.assert_isolated([[str(arg) for arg in seed.args]])
+
+        # The same SHA without a catalogue must not load the previous one.
+        calls = self.replace_with(directory, prepared)
+        self.assertFalse((directory / staging.STORE_CATALOG).exists())
+        self.assertFalse(any('store-catalog' in entry.args for entry in calls))
+
+    def test_a_catalogue_the_portal_rejects_stops_the_deployment(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        prepared = directory / '.prepare'
+        prepared.mkdir(parents=True)
+        (prepared / staging.STORE_CATALOG).write_text('{}')
+
+        def reject(directory, *args, **kwargs):
+            if 'store-catalog' in args:
+                raise subprocess.CalledProcessError(1, ['docker'])
+
+        with self.assertRaisesRegex(staging.Refusal, 'did not accept store-catalog.json'):
+            self.replace_with(directory, prepared, side_effect=reject)
+        self.assertIsNone(staging.pointer('current'))
 
     def test_character_file_refuses_duplicates_and_malformed_lines(self):
         staging = self.staging
@@ -2116,7 +2422,8 @@ class StagingDeploy(unittest.TestCase):
             'build', 'build_context', 'build', 'browser_preflight', 'qualify',
             'production_idle', 'replace_stack', 'playwright', 'build', 'pg_tests',
         ])
-        self.assertEqual((directory / 'summary.txt').read_text(), 'Playwright failed\nPG oteryn-db PASS\n')
+        self.assertEqual((directory / 'summary.txt').read_text(),
+                         NO_STORE + 'Playwright failed\nPG oteryn-db PASS\n')
         self.assertEqual(json.loads((directory / 'status.json').read_text())['phase'], 'failed')
 
     def test_browser_provenance_preflight_refuses_before_replacement_and_can_retry(self):
@@ -2209,7 +2516,7 @@ class StagingDeploy(unittest.TestCase):
             'qualify', 'source', 'build_context', 'require_capacity', 'production_idle',
             'build', 'qualify', 'production_idle', 'replace_stack',
         ])
-        self.assertEqual((directory / 'summary.txt').read_text(), 'Deployed without test runs\n')
+        self.assertEqual((directory / 'summary.txt').read_text(), NO_STORE + 'Deployed without test runs\n')
         self.assertEqual(json.loads((directory / 'status.json').read_text())['phase'], 'passed')
 
     def test_deploy_only_refuses_bad_assets_before_replacing_staging(self):
@@ -2376,7 +2683,7 @@ class StagingDeploy(unittest.TestCase):
             self.assertFalse(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, [], lock))
         summary = (directory / 'summary.txt').read_text()
         self.assertFalse(any(value in summary for value in credentials))
-        self.assertTrue(summary.startswith('[redacted] [redacted]'))
+        self.assertTrue(summary.startswith(NO_STORE + '[redacted] [redacted]'))
 
     def test_owner_install_documents_the_direct_host_cli(self):
         staging_section = (HERE / 'README.md').read_text().split('## Staging\n', 1)[1]
