@@ -292,7 +292,7 @@ impl Commands {
                 )
                 .await?;
             }
-            Action::Reject => return Err(Error::NotFound.into()),
+            Action::Execute | Action::Reject => return Err(Error::NotFound.into()),
             Action::Cancel => return Err(Error::Conflict.into()),
         }
         Ok(())
@@ -347,7 +347,7 @@ impl Commands {
         ownership_lock(&mut tx, true).await?;
         rbac::lock_accounts_and_mutation(&mut tx, &[requester, approver]).await?;
         let mut intent: Intent =
-            sqlx::query_as("SELECT i.*, NULL::uuid AS rejected_by FROM admin_control_command_intents i WHERE id=$1 FOR UPDATE")
+            sqlx::query_as("SELECT i.*, NULL::uuid AS rejected_by, false AS cancelled FROM admin_control_command_intents i WHERE id=$1 FOR UPDATE")
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -767,6 +767,7 @@ fn adm2_ops_schedule_digest_binds_game_target_state_and_inputs() -> Result<(), E
         approved_by: None,
         dispatched: None,
         rejected_by: None,
+        cancelled: false,
     };
     let schedule = Schedule {
         due_at: OffsetDateTime::UNIX_EPOCH,
@@ -874,6 +875,7 @@ fn adm2_drain_schedule_does_not_reuse_expired_authority() -> Result<(), Error> {
         approved_by: None,
         dispatched: None,
         rejected_by: None,
+        cancelled: false,
     };
     let schedule = Schedule {
         due_at: now + Duration::hours(1),

@@ -16,7 +16,7 @@
   <p>{{ self.label("commands-receipt") }} <code>{{ id }}</code> · {{ risk }} · {{ status }}</p>
   {% if let Some(due) = due_at %}<p>{{ self.label("commands-schedule-time") }} <time>{{ due }}</time></p>{% endif %}
   {% if let Some(issue) = schedule_issue %}<p role="alert">{{ issue }}</p>
-  <a href="{{ reconfirm }}">{{ self.label("commands-schedule-reconfirm") }}</a>{% endif %}
+  <a href="{{ reconfirm }}">{% if single_operator %}{{ self.label("commands-execute-reconfirm") }}{% else %}{{ self.label("commands-schedule-reconfirm") }}{% endif %}</a>{% endif %}
   {% if timed_out %}<p>{{ self.label("commands-history-timeout-help") }}</p>{% endif %}
   {% if let Some((receipt, label)) = related %}
   <p><a href="/console/commands/{{ receipt }}?lang={{ lang }}">{{ self.label(label) }}</a></p>
@@ -94,12 +94,26 @@
     <button class="op-button" name="action" value="approve">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
     {% if !is_scheduled %}<button class="op-button" name="action" value="reject">{{ self.label("commands-reject") }}</button>{% endif %}
   </form>
+  {% else if can_execute %}
+  <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="execute">
+    {% if let Some(digest) = decision_digest %}<input type="hidden" name="review_digest" value="{{ digest }}">{% endif %}
+    {% if let Some(value) = acknowledgement %}<label><input type="checkbox" name="acknowledge" value="{{ value }}" required> {{ self.label("commands-target-checked") }}</label>{% endif %}
+    <input type="hidden" name="binding" value="{{ execute_token }}">
+    {% if let Some(identifier) = confirm_target %}
+    <input type="hidden" name="receipt" value="{{ id }}">
+    <label>{{ self.label("commands-target") }} <code>{{ identifier }}</code>
+      <input class="op-input" name="confirmation" maxlength="256" required></label>
+    {% endif %}
+    <button class="op-button">{{ self.label("commands-execute") }}</button>
+  </form>
   {% endif %}
   {% if can_cancel %}
   <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="action" value="cancel">
-    <button class="op-button">{{ self.label("commands-schedule-cancel") }}</button>
+    <button class="op-button">{% if is_scheduled %}{{ self.label("commands-schedule-cancel") }}{% else %}{{ self.label("commands-withdraw") }}{% endif %}</button>
   </form>
   {% endif %}
   <a href="/console/commands/{{ id }}?lang={{ lang }}">{{ self.label("commands-refresh") }}</a>
