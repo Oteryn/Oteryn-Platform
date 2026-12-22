@@ -286,7 +286,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_login.rs:286",
+          "source": "bin/oteryn-portal/src/game_login.rs:295",
           "guard": {
             "kind": "anonymous"
           }
@@ -299,7 +299,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_login.rs:286",
+          "source": "bin/oteryn-portal/src/game_login.rs:295",
           "guard": {
             "kind": "anonymous"
           },
@@ -313,13 +313,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:164",
+          "source": "crates/gameauth/src/admission/http.rs:168",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:215"
+            "source": "crates/gameauth/src/admission/http.rs:219"
           }
         }
       ]
@@ -330,13 +330,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:165",
+          "source": "crates/gameauth/src/admission/http.rs:169",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:215"
+            "source": "crates/gameauth/src/admission/http.rs:219"
           }
         }
       ]
@@ -347,13 +347,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:166",
+          "source": "crates/gameauth/src/admission/http.rs:170",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:215"
+            "source": "crates/gameauth/src/admission/http.rs:219"
           }
         }
       ]
