@@ -15,7 +15,7 @@ mod wire;
 use wire::*;
 #[path = "delivery_staff.rs"]
 mod staff;
-pub use staff::{ServiceRefundError, ServiceRefundRefusal};
+pub use staff::{ServiceRefundError, ServiceRefundPaid, ServiceRefundRefusal};
 
 #[derive(Clone, Copy)]
 enum Profile<'a> {

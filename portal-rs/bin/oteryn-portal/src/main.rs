@@ -582,7 +582,12 @@ async fn run_configured(
             let email_change = email_change_http::configured_router(db.clone());
             let email_change_enabled = email_change.has_routes();
             let app = app.merge(email_change);
-            let app = app.merge(oteryn_admin::commerce::configured_router(db.clone())?);
+            let internal_listener_configured = internal_tls_config.is_some();
+            let app = app.merge(oteryn_admin::commerce::configured_router(
+                db.clone(),
+                internal_configuration
+                    .staff_store_settings(config.environment, internal_listener_configured),
+            )?);
             let app = app.merge(oteryn_admin::entitlements::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::commerce::panels::configured(db.clone())?);
             let app = app.merge(oteryn_admin::controls::http::configured_router(db.clone())?);
@@ -595,7 +600,6 @@ async fn run_configured(
             let app = app.merge(account_lifecycle_http::configured_operator_router(
                 db.clone(),
             )?);
-            let internal_listener_configured = internal_tls::Config::from_env()?.is_some();
             let store_settings = internal_configuration
                 .browser_store_settings(config.environment, internal_listener_configured);
             let app = app.merge(shop_web::router(db.clone(), store_settings));

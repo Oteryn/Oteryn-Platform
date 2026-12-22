@@ -274,12 +274,13 @@ impl<
                 Ok(json!({"operation":operation}))
             }
             Command::PayServiceRefund => {
-                let coins = self
+                let paid = self
                     .store
                     .pay_owed_service_refund_in(tx, request.target)
                     .await?;
-                // The Wallet credit carries the unit's own ID.
-                Ok(json!({"operation":request.target,"coins":coins}))
+                // The Wallet credit carries the unit's own ID. `coins` is what was
+                // owed, as in the proposal.
+                Ok(json!({"operation":request.target,"coins":paid.owed,"credited":paid.credited}))
             }
         }
     }

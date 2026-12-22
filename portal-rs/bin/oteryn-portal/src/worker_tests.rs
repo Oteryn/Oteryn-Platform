@@ -2154,7 +2154,12 @@ async fn approve_paused_browser_refund(
     let service = Commerce::new(
         pool.clone(),
         oteryn_admin::web::PortalIdentity::configured(pool.clone()),
-        domain_effects(pool.clone(), flags, Some(adapter)),
+        domain_effects(
+            pool.clone(),
+            flags,
+            Some(adapter),
+            oteryn_store::purchase::Settings::default(),
+        ),
         flags,
     );
     let staff_proof = crate::test_staff::proof(pool, staff).await.ok();

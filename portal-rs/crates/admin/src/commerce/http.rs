@@ -149,7 +149,10 @@ async fn authorize_panel<A: rbac::AccountStateReader, E: Effects>(
     }
     failure(locale, Error::Denied)
 }
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+pub fn configured_router(
+    pool: PgPool,
+    store: oteryn_store::purchase::Settings,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let flags = Flags {
         enabled: enabled("OTERYN_ADMIN_COMMERCE"),
         premium: enabled("OTERYN_PREMIUM_ENABLED"),
@@ -165,6 +168,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
             pool.clone(),
             flags,
             configured_payment_adapter(pool.clone())?,
+            store,
         ),
         pool,
         rbac::Permission::Access,
@@ -174,8 +178,9 @@ pub(super) fn configured_routes(
     pool: PgPool,
     flags: Flags,
     payments: Option<TestPaymentAdapter>,
+    store: oteryn_store::purchase::Settings,
 ) -> Router {
-    let effects = domain_effects(pool.clone(), flags, payments);
+    let effects = domain_effects(pool.clone(), flags, payments, store);
     let native_refunds = effects.payments.coin_refunds.clone();
     let service = Arc::new(Commerce::new(
         pool.clone(),
@@ -556,8 +561,13 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .transpose()
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
                 let can_cancel = r.try_get::<Uuid, _>("actor_id")? != context.account;
-                let approval_notice = (!refund_providers.can_submit(&parsed))
-                    .then_some("refund-provider-unavailable");
+                let approval_notice = if !refund_providers.can_submit(&parsed) {
+                    Some("refund-provider-unavailable")
+                } else if parsed.service_refund() && !s.effects.supports_service_refunds() {
+                    Some("service-refund-unavailable")
+                } else {
+                    None
+                };
                 Ok(Pending {
                     id: r.try_get("id")?,
                     target: r.try_get("target_id")?,
@@ -1023,13 +1033,19 @@ fn approval_audit(
         Command::RequestServiceRefund => ValueDecision::ServiceRefundRequested {
             operation: read_id("operation")?,
         },
-        Command::PayServiceRefund => ValueDecision::ServiceRefundPaid {
-            coins: result
-                .get("coins")
-                .and_then(Value::as_i64)
-                .ok_or(staff_actions::Error::Unavailable)?,
-            ledger: read_id("operation")?,
-        },
+        Command::PayServiceRefund => {
+            let coins = |key: &str| {
+                result
+                    .get(key)
+                    .and_then(Value::as_i64)
+                    .ok_or(staff_actions::Error::Unavailable)
+            };
+            ValueDecision::ServiceRefundPaid {
+                owed: coins("coins")?,
+                credited: coins("credited")?,
+                ledger: read_id("operation")?,
+            }
+        }
         _ => return Err(staff_actions::Error::Forbidden),
     };
     Ok(CommerceAudit::ValueDecision {

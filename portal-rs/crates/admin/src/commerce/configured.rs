@@ -333,10 +333,12 @@ pub fn configured_payment_adapter(
         oteryn_payments::PaymentFlags { enabled: true },
     )))
 }
+/// `store` must already say whether the Game exchange is really available.
 pub fn domain_effects(
     pool: PgPool,
     flags: Flags,
     payments: Option<TestPaymentAdapter>,
+    store: oteryn_store::purchase::Settings,
 ) -> ConfiguredEffects {
     LedgerEffects {
         wallet: wallet::Ledger::new(
@@ -354,10 +356,7 @@ pub fn domain_effects(
             flags.premium,
         ),
         payments: ConfiguredPayments::new(pool.clone(), payments, |key| std::env::var(key).ok()),
-        store: oteryn_store::delivery::Delivery::new(
-            pool,
-            oteryn_store::purchase::Settings::from_lookup(|key| std::env::var(key).ok()),
-        ),
+        store: oteryn_store::delivery::Delivery::new(pool, store),
     }
 }
 

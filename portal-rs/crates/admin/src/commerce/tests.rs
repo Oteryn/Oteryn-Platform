@@ -351,7 +351,12 @@ async fn wallet_reversal_unit_rejects_bad_input_before_storage() {
     let service = Commerce::new(
         pool.clone(),
         Authority(pool.clone()),
-        domain_effects(pool, flags(), None),
+        domain_effects(
+            pool,
+            flags(),
+            None,
+            oteryn_store::purchase::Settings::default(),
+        ),
         flags(),
     );
     let context = rbac::CheckContext {
@@ -528,7 +533,12 @@ async fn staff_exact_lot_refund(dead: bool) -> Result<(), Box<dyn std::error::Er
         sandbox_refund_settings,
     )
     .ok_or("coin refund fixture must be enabled")?;
-    let mut effects = domain_effects(h.pool.clone(), flags(), None);
+    let mut effects = domain_effects(
+        h.pool.clone(),
+        flags(),
+        None,
+        oteryn_store::purchase::Settings::default(),
+    );
     effects.payments.coin_refunds = Some(dispatch.clone());
     let service = Commerce::new(h.pool.clone(), Authority(h.pool.clone()), effects, flags());
     let ledger = h.effects().wallet.with_coin_maturity(true);
@@ -741,7 +751,12 @@ async fn postgres_native_refund_approval_displays_stored_exponent() {
     let h = Harness::new().await.expect("PostgreSQL required");
     let (intent, _) = paid_coin_purchase_in(&h, 250, "EUR", 3).await.unwrap();
     let app = |actor| {
-        let mut effects = domain_effects(h.pool.clone(), flags(), None);
+        let mut effects = domain_effects(
+            h.pool.clone(),
+            flags(),
+            None,
+            oteryn_store::purchase::Settings::default(),
+        );
         effects.payments.coin_refunds = Some(native_refund_dispatch(&h).unwrap());
         router(
             h.pool.clone(),
@@ -1039,7 +1054,12 @@ async fn postgres_staff_refund_requires_fresh_approval_when_quote_changes()
     let h = Harness::new().await.ok_or("PostgreSQL required")?;
     let (intent, order) = paid_sandbox_purchase(&h).await?;
     let app_for = |actor, flags: Flags| {
-        let mut effects = domain_effects(h.pool.clone(), flags, None);
+        let mut effects = domain_effects(
+            h.pool.clone(),
+            flags,
+            None,
+            oteryn_store::purchase::Settings::default(),
+        );
         effects.payments.coin_refunds = Dispatch::configured(h.pool.clone(), |key| {
             if key == "OTERYN_REFUNDS_ENABLED" && !flags.refunds {
                 return None;
@@ -2187,7 +2207,12 @@ async fn a2_configured_commerce_domain_adapters_commit_ledgers() {
         .expect("PostgreSQL required");
     let app_for = |actor| {
         crate::web::guarded(
-            http::configured_routes(h.pool.clone(), flags(), None),
+            http::configured_routes(
+                h.pool.clone(),
+                flags(),
+                None,
+                oteryn_store::purchase::Settings::default(),
+            ),
             h.pool.clone(),
             crate::web::PanelConfig {
                 admin_panel: true,
@@ -2847,7 +2872,12 @@ async fn postgres_staff_approval_preserves_settled_checkout_capacity() {
 
     let app_for = |actor, flags| {
         crate::web::guarded(
-            http::configured_routes(h.pool.clone(), flags, None),
+            http::configured_routes(
+                h.pool.clone(),
+                flags,
+                None,
+                oteryn_store::purchase::Settings::default(),
+            ),
             h.pool.clone(),
             crate::web::PanelConfig {
                 admin_panel: true,
@@ -3030,7 +3060,12 @@ async fn a3_l6_02_staff_routes_refuse_restricted_acquisitions() {
     let h = Harness::new().await.expect("PostgreSQL required");
     let app_for = |actor| {
         crate::web::guarded(
-            http::configured_routes(h.pool.clone(), flags(), None),
+            http::configured_routes(
+                h.pool.clone(),
+                flags(),
+                None,
+                oteryn_store::purchase::Settings::default(),
+            ),
             h.pool.clone(),
             crate::web::PanelConfig {
                 admin_panel: true,
@@ -4584,7 +4619,12 @@ async fn postgres_cancelled_proposals_report_recorded_result_in_both_locales() {
         if legacy {
             return commerce_app(&h, actor, h.effects(), flags);
         }
-        let mut effects = domain_effects(h.pool.clone(), flags, Some(h.effects().payments));
+        let mut effects = domain_effects(
+            h.pool.clone(),
+            flags,
+            Some(h.effects().payments),
+            oteryn_store::purchase::Settings::default(),
+        );
         effects.payments.coin_refunds =
             Some(native_refund_dispatch(&h).expect("coin refund fixture must be enabled"));
         commerce_app(&h, actor, effects, flags)
@@ -4948,7 +4988,12 @@ async fn staff_can_review_stripe_without_the_test_adapter() {
     let app = commerce_app(
         &h,
         h.actor,
-        domain_effects(h.pool.clone(), flags(), None),
+        domain_effects(
+            h.pool.clone(),
+            flags(),
+            None,
+            oteryn_store::purchase::Settings::default(),
+        ),
         flags(),
     );
     let (cookie, csrf) = login(app.clone()).await;
@@ -5280,7 +5325,12 @@ async fn postgres_refund_forms_require_a_configured_provider() {
         .unwrap();
     let app_for = |flags| {
         crate::web::guarded(
-            http::configured_routes(h.pool.clone(), flags, None),
+            http::configured_routes(
+                h.pool.clone(),
+                flags,
+                None,
+                oteryn_store::purchase::Settings::default(),
+            ),
             h.pool.clone(),
             crate::web::PanelConfig {
                 admin_panel: true,
@@ -5872,7 +5922,12 @@ async fn postgres_payment_intent_command_requires_review_adapter() {
     let configured = Commerce::new(
         h.pool.clone(),
         Authority(h.pool.clone()),
-        domain_effects(h.pool.clone(), flags(), None),
+        domain_effects(
+            h.pool.clone(),
+            flags(),
+            None,
+            oteryn_store::purchase::Settings::default(),
+        ),
         flags(),
     );
     assert!(matches!(
@@ -7218,7 +7273,12 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
 
     let app_for = |actor| {
         crate::web::guarded(
-            http::configured_routes(h.pool.clone(), flags(), None),
+            http::configured_routes(
+                h.pool.clone(),
+                flags(),
+                None,
+                oteryn_store::purchase::Settings::default(),
+            ),
             h.pool.clone(),
             crate::web::PanelConfig {
                 admin_panel: true,
@@ -8736,7 +8796,12 @@ async fn postgres_configured_commerce_refunds_verified_uncredited_sandbox_orders
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let h = Harness::new().await.expect("PostgreSQL is required");
     let commerce = |receiver: bool| {
-        let mut effects = domain_effects(h.pool.clone(), flags(), Some(h.effects().payments));
+        let mut effects = domain_effects(
+            h.pool.clone(),
+            flags(),
+            Some(h.effects().payments),
+            oteryn_store::purchase::Settings::default(),
+        );
         effects.payments =
             ConfiguredPayments::new(h.pool.clone(), Some(h.effects().payments), |key| {
                 Some(
@@ -8897,7 +8962,12 @@ async fn postgres_staff_refund_review_version_tracks_the_exact_purchase_job()
     let h = Harness::new().await.ok_or("PostgreSQL required")?;
     let (intent, order) = paid_coin_purchase(&h).await?;
     let dispatch = native_refund_dispatch(&h).ok_or("coin refund fixture must be enabled")?;
-    let mut effects = domain_effects(h.pool.clone(), flags(), None);
+    let mut effects = domain_effects(
+        h.pool.clone(),
+        flags(),
+        None,
+        oteryn_store::purchase::Settings::default(),
+    );
     effects.payments.coin_refunds = Some(dispatch.clone());
     let service = Commerce::new(h.pool.clone(), Authority(h.pool.clone()), effects, flags());
     let ledger = h.effects().wallet.with_coin_maturity(true);
