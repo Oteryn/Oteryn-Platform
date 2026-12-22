@@ -6,6 +6,9 @@ import { test } from 'node:test';
 import { legs, notInCi, profiles } from './ci-suites.mjs';
 import { listReport, reportTests, runProblems } from './support/playwright-report.mjs';
 
+// The suites run with every project, also when this check runs for a pull request.
+delete process.env.E2E_REDUCED_MATRIX;
+
 const e2e = import.meta.dirname;
 const generated = new Set(['node_modules', 'test-results', 'playwright-report', '.harness']);
 const specs = globSync('**/*.spec.mjs', { cwd: e2e, exclude: name => generated.has(path.basename(name)) });
