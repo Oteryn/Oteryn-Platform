@@ -105,6 +105,8 @@ export const profiles = [
       PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY: 'oteryn-game/store-consumer',
       PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS: '["ITEM","SERVICE","COSMETIC"]',
       PRODUCTS_ENTITLEMENTS_STORE_PURCHASES_PER_ACCOUNT_PER_MINUTE: '60',
+      // The portal checkout checks the buyer's character only when a Game roster producer is known.
+      PORTAL_LCFA_INTERNAL_IDENTITY: 'roster.money.e2e.oteryn.test',
       // The portal rename that excludes a Store rename of the same character.
       OTERYN_CHARACTER_SERVICES_ENABLED: 'true',
       OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY: characterSourceAuthority,
