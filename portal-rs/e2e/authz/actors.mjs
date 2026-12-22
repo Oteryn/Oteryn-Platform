@@ -4,6 +4,12 @@ import { expect, request as playwrightRequest } from '@playwright/test';
 import { password, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 
+// Does a role with these permissions pass a staff guard from routes.json?
+export function permits({ all = [], any, anyAll }, permissions) {
+  const has = permission => permissions.includes(permission);
+  return all.every(has) && (!any || any.some(has)) && (!anyAll || anyAll.some(group => group.every(has)));
+}
+
 export function actorDefinitions(roles) {
   return [
     { key: 'anonymous', permissions: [] },

@@ -77,6 +77,15 @@ Suspend the private harness's `worker` child with SIGSTOP after the harness
 reports ready. The gateway checks compare its database across requests.
 Resume the child with SIGCONT before stopping the private harness.
 
+Two fixtures stand in for the stopped processes. `email-change-worker.mjs` holds
+the worker's presence lock while a test requests an email change, and `hunts.mjs`
+publishes a character feed while a test reads hunt sessions, then restores it.
+
+A database snapshot locks every table and index in one transaction. Use a
+PostgreSQL cluster that no other suite uses at the same time. With the default
+`max_locks_per_transaction`, parallel suites can exhaust the lock table, and the
+snapshot then fails with `out of shared memory`.
+
 ## Run
 
 From `portal-rs/e2e`, use the browser harness's private environment file and

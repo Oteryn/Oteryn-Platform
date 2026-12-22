@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import https from 'node:https';
 import { dirname, join } from 'node:path';
 import { expect, test } from '@playwright/test';
-import { actorDefinitions, csrfPage, openActor, sessionHash as hashSession } from './actors.mjs';
+import { actorDefinitions, csrfPage, openActor, permits, sessionHash as hashSession } from './actors.mjs';
 import { assertRefusalState, database, privateDatabase } from './database.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { isolatedClientSourceHeaders, waitForWikiBudget } from '../helpers.mjs';
@@ -73,7 +73,7 @@ async function assertPublicReads(request, locale, anonymous) {
         if (row.method === 'HEAD') expect((await response.body()).length).toBe(0);
         expect(response.status(), `${row.method} ${url} (${row.source})`).toBe(status);
         if (!anonymous && row.signedInLocation) {
-          expect(response.headers().location).toBe(row.signedInLocation);
+          expect(response.headers().location).toBe(row.signedInLocation.replace('{locale}', locale));
         }
         if (row.pendingChallenge) {
           const lang = /^\/(en|pl)\//.exec(url)?.[1] ?? locale;
@@ -105,13 +105,13 @@ test.describe('browser authorization', () => {
         for (const { path, method, registrations: [{ guard, refusal }] } of browserRoutes) {
           await test.step(`${method} ${path}`, async () => {
             const mutation = method === 'POST';
-            const allowed = guard.kind === 'staff' && guard.all.every(p => definition.permissions.includes(p));
+            const allowed = guard.kind === 'staff' && permits(guard, definition.permissions);
             const before = mutation && !allowed ? await db.snapshot(sessionHash) : null;
             const key = `matrix_${randomUUID().replaceAll('-', '')}`;
             const response = await request.fetch(path, {
               method,
               headers: { 'x-csrf-token': token, origin: origin },
-              ...(mutation && (refusal ? { data: {} } : { form: { action: 'create', key, permissions: '' } })),
+              ...(mutation && (refusal ? { data: {} } : { form: { action: 'create', key, permissions: '', reason: 'role_assignment' } })),
               maxRedirects: 0,
             });
             const status = refusal?.status ?? (allowed ? (mutation ? 303 : 200) : (anonymous ? 303 : 403));
@@ -249,7 +249,7 @@ test('private ingress reaches the route over a CA-valid connection', async () =>
         const peer = harness.clients[row.peer];
         expect(Boolean(peer), 'peer exists in the harness report').toBe(true);
         expect(await internalRequest(harness, row, peer), row.source).toBe(row.status);
-        assertRefusalState(before, await db.snapshot());
+        assertRefusalState(before, await db.snapshot(), [], [], Number(row.status >= 500));
         if (row.authorizedPeer) {
           const authorized = harness.clients[row.authorizedPeer];
           expect(Boolean(authorized), 'authorized peer exists in the harness report').toBe(true);

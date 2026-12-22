@@ -29,7 +29,7 @@ The runner lists the tests first and fails when a listed test is missing,
 skipped or not green. It keeps the private logs of a failed suite and prints
 their path. `node --test ci-suites.test.mjs`, which the build job runs, fails
 when no CI job starts a `*.spec.mjs` file. Add a new spec file to a profile, or
-to `notInCi` with the reason. Ten specs of `authz/` are there as open work.
+to `notInCi` with the reason.
 
 The `login burst` suite measures many game logins that start at the same moment;
 see [Portal login burst](../../docs/testing/PORTAL_LOGIN_BURST.md).
