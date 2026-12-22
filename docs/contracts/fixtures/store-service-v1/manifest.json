@@ -100,11 +100,11 @@
       "sha256": "91c2fe95efc70daee6b64e1cf785a0c14ec76060f109778d51f419ba5e5500d0",
       "intent": "intent.deliver-blessing.json"
     },
-    "receipt.blessing.rejected-already-owned.json": {
+    "receipt.hireling.rejected-already-owned.json": {
       "schema": "receipt.schema.json",
       "canonical_bytes": 625,
-      "sha256": "71f225710f21d52c7c41806fa5e26e2523db2fbed01ebea29b59c5ad9d32ce94",
-      "intent": "intent.deliver-blessing.json"
+      "sha256": "92d70066c9e9ce88aabc134d501d5db8106c9c6205ef6e0538dd1a903d0ea5d1",
+      "intent": "intent.deliver-hireling.json"
     },
     "receipt.name-change.rejected-name-unavailable.json": {
       "schema": "receipt.schema.json",

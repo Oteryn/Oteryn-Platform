@@ -38,7 +38,7 @@ Rules for every `SERVICE` unit:
 - `store:hireling:25440` stays `ITEM`: it delivers a real item.
 - `prey-list-expansion` is `SERVICE` wherever a catalogue lists it. Platform's runtime-catalogue import maps it, `charm-expansion` and the hireling unlock, rename and sex change to `SERVICE` instead of `ITEM`.
 
-The kind is part of the catalogue bytes, so the change gives a new `catalog_revision`. Orders and intents already written keep the kind they were sold under. Neither side rewrites them.
+The kind is part of the catalogue bytes, so the change gives a new `catalog_revision`. Orders and intents already written keep the kind they were sold under. Neither side rewrites them. A purchase that Game sent under the old revision gets its stored answer, or `PURCHASE_DISABLED` with no debit.
 
 ## 2. Purchase
 
@@ -59,7 +59,10 @@ A `SERVICE` DELIVER intent carries three members that the other kinds do not hav
 
 The three values equal those of the purchase request. They are Game's own statement returned to it, not Platform evidence of who owns the character. DELIVER intents of `ITEM`, `COSMETIC` and `PREMIUM_TIME` keep their current members.
 
-The chosen name is not on the wire. Game reads it from its own purchase record. If that record is missing, Game rejects the delivery (§4, `STORE_SERVICE_TARGET_INELIGIBLE`), and the player gets the coins back.
+The chosen name is not on the wire. Game reads it from its own purchase record. If that record is missing:
+
+- a character rename, hireling rename or hireling sex change is rejected (§4, `STORE_SERVICE_TARGET_INELIGIBLE`), and the player gets the coins back;
+- for every other service the intent is enough, because it names the request, the character and the world. Game may apply it or reject it with the same code.
 
 ## 4. Decision and receipt
 
@@ -68,16 +71,17 @@ Game decides each `operation_id` once. The effect, the receipt and the receipt o
 | Outcome | Code | When |
 |---|---|---|
 | `COMMITTED` | `STORE_OK` | the effect is applied |
-| `REJECTED` | `STORE_SERVICE_NAME_UNAVAILABLE` | the name is taken, reserved or no longer allowed |
-| `REJECTED` | `STORE_SERVICE_ALREADY_OWNED` | a one-time unlock, blessing or active effect that cannot be added again is already there |
+| `REJECTED` | `STORE_SERVICE_NAME_UNAVAILABLE` | only `store:character-name-change`: the name is taken, reserved or not allowed. Hireling names are not unique |
+| `REJECTED` | `STORE_SERVICE_ALREADY_OWNED` | a one-time unlock or an active effect that cannot be added again is already there. Never a blessing: each purchase adds a copy |
 | `REJECTED` | `STORE_SERVICE_LIMIT_REACHED` | the whole unit does not fit under a limit; Game never applies a part |
-| `REJECTED` | `STORE_SERVICE_TARGET_INELIGIBLE` | the character is deleted, no longer on this account or world, or cannot receive the service; or Game has no record of the player's choice |
+| `REJECTED` | `STORE_SERVICE_TARGET_INELIGIBLE` | the account is closed; the character is deleted, no longer on this account or world, or cannot receive the service, for example a sex change that no longer fits; the hireling named for a rename (`25438`) or sex change (`25437`) is gone, sold or active; or Game has no record of the player's choice (§3) |
 | `REJECTED` | `STORE_LINE_REVOKED` | a refund request won (§5) |
 | `REJECTED` | `STORE_ACCOUNT_NOT_FOUND`, `STORE_GRANT_UNKNOWN`, `STORE_INTENT_INVALID`, `STORE_UNSUPPORTED`, `STORE_OPERATION_CONFLICT` | as in wire §5.6 |
 
 - The four `STORE_SERVICE_*` codes are valid only for a `SERVICE` DELIVER. `STORE_LINE_REVOKED` becomes valid for a `SERVICE` DELIVER in addition to CLAIM.
 - **A rejection is final.** Game stores it like a commit, so that operation can never apply later. Returning an error to the player without a stored receipt is not enough: Platform would hold the money forever.
 - **A temporary problem is not a rejection.** Character offline or in a state that will pass, a dependency down, an uncertain commit: Game writes nothing and the intent stays pending.
+- **Unsupported is final too.** `STORE_UNSUPPORTED` and `STORE_INTENT_INVALID` lead to a full refund. Game does not use them for a unit that it only temporarily cannot handle, for example after a rollback to an older build. That unit stays pending.
 - **Retry.** Reading an operation that has a receipt republishes the same bytes and applies nothing. The same `operation_id` with other intent bytes applies nothing and alarms.
 
 ## 5. Refund
@@ -122,7 +126,16 @@ Only the DELIVER receipt moves money. The REVOKE_UNCLAIMED receipt never credits
 Wire §7 applies, with one addition: a refunded unit must never be delivered.
 
 - The restore notice does not reopen the DELIVER of a `REFUNDED` unit. The unit, its receipt and the refund stay as they are, and it does not count as outstanding.
-- `ReadStoreOperationIntentV1` answers `409`, empty, for the DELIVER of a `REFUNDED` unit. Game must read the intent in the current recovery generation before it applies a service. On `409` it stores a local `STORE_LINE_REVOKED` decision for that `operation_id`, publishes nothing, and releases the reservation.
+- `ReadStoreOperationIntentV1` gains one answer, for a DELIVER only:
+
+  | Status | Body | Meaning | Game |
+  |---|---|---|---|
+  | `200` | the intent | the unit may be decided | decides it |
+  | `409` | empty | the unit is `REFUNDED`, and nothing else | stores a local `STORE_LINE_REVOKED` decision for that `operation_id`, publishes nothing, keeps it out of the receipt outbox and releases the reservation |
+  | `404` or any other | as in the wire contract | no decision | leaves the operation pending |
+
+  Platform never answers `409` on this route for another reason.
+- The order after a restore is fixed: Game sends the restore notice of the new recovery generation, Platform accepts it, and only then does Game read the intent. Game applies a service only after a read made in the current generation. A read from before the accepted notice does not count.
 - A `COMMITTED` service whose effect the restore lost is reopened and decided again once. If Game now rejects it, §5 refunds it. The effect and its receipt share one transaction, so a missing receipt in the restored store proves a missing effect.
 - In the reconcile listing a refunded DELIVER is `REJECTED`. If Game has no receipt for it, that is the local decision above, not an alarm.
 
@@ -130,7 +143,7 @@ A Platform restore stays covered by the open fence (Q6). Purchases stay off on a
 
 ## 8. Relation to the Prey amendment
 
-The [Prey Store amendment](OTERYN_V2_PREY_STORE_ENTITLEMENT_AMENDMENT_2026-11-29.md) defines `PREY_PERMANENT_SLOT` and `PREY_WILDCARD` on separate `v2` routes with other offer keys. Its ownership rules stay in force for Game: wildcards and the permanent slot belong to the account and world. For one world, the `oteryn.store.prey.v2` capability and `SERVICE` offers for Prey must not be on sale together, because both would sell the same slot. Platform treats that configuration as invalid and answers `503` on the purchase routes.
+The [Prey Store amendment](OTERYN_V2_PREY_STORE_ENTITLEMENT_AMENDMENT_2026-11-29.md) defines `PREY_PERMANENT_SLOT` and `PREY_WILDCARD` on separate `v2` routes with other offer keys. Its ownership rules stay in force for Game: wildcards and the permanent slot belong to the account and world. For one world, the `oteryn.store.prey.v2` capability and `SERVICE` offers for Prey must not be on sale together, because both would sell the same slot. Game refuses the `SERVICE` Prey offers for a world where its v2 sales are selected. As a second guard, Platform treats that configuration as invalid and answers `503` on the purchase routes.
 
 ## 9. Rollout
 
@@ -154,3 +167,6 @@ Rollback: remove `SERVICE` from `enabled_unit_kinds`. Paid operations keep being
 9. `STORE_OPERATION_CONFLICT`: manual review, no credit.
 10. `SERVICE` not enabled: `PURCHASE_DISABLED`, no debit. Outfits and mounts: `PURCHASE_DISABLED` also when `COSMETIC` is listed.
 11. A `SERVICE` offer in the portal checkout is refused.
+12. A second copy of a blessing is delivered. A second purchase of an owned hireling unlock is rejected and refunded.
+13. The hireling chosen for a rename or sex change is sold before delivery: rejected, full refund.
+14. Game rolls back to a build without `SERVICE`: the unit stays pending and is decided after the upgrade.
