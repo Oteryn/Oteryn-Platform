@@ -43,10 +43,11 @@ Store purchase needs the Game keys below and a catalogue file.
 The first three are all or none. With them, the four `OTERYN_INTERNAL_TLS_*`
 keys, `PORTAL_LCFA_INTERNAL_IDENTITY` and `OTERYN_LCFA_SOURCE_AUTHORITY` are
 required, and also `PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY` when the
-restore-notice switch is on. The Store and Premium identities must differ from
-each other and from every other identity in the file. The CLI refuses anything
-incomplete before it touches the running stack. It then turns on purchase,
-delivery and Premium snapshots itself.
+restore-notice switch is on. Every identity in the file, also in the JSON maps,
+must be a DNS name that is used once. `PORTAL_CHARACTER_COMMAND_IDENTITIES` needs
+lowercase names of at most 128 characters. The CLI refuses anything incomplete
+or wrong before it touches the running stack. It then turns on purchase, delivery
+and Premium snapshots itself.
 
 Add `SERVICE` only after the rollout steps in section 9 of
 `docs/contracts/OTERYN_V2_STORE_SERVICE_KIND_AMENDMENT_2026-12-22.md`: the Game

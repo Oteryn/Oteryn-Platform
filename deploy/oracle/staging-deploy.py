@@ -98,6 +98,7 @@ SANDBOX_PACKAGES = (
 )
 STORE_AUTHORITY = 'PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY'
 STORE_IDENTITY = 'PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY'
+COMMAND_IDENTITIES = 'PORTAL_CHARACTER_COMMAND_IDENTITIES'
 PREMIUM_IDENTITY = 'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY'
 STORE_GAME_KEYS = (STORE_AUTHORITY, STORE_IDENTITY, PREMIUM_IDENTITY)
 STORE_KINDS = 'PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS'
@@ -782,6 +783,14 @@ def valid_dns_san(value):
         for label in value.split('.'))
 
 
+def distinct_members(pairs):
+    # json.loads keeps the last duplicate; the portal refuses the whole map.
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise ValueError('duplicate member')
+    return members
+
+
 def character_identities(values):
     """Yields each peer identity in the host file with the key that holds it."""
     for key, value in values.items():
@@ -789,11 +798,16 @@ def character_identities(values):
             yield key, value
         elif key.endswith('_IDENTITIES'):
             try:
-                grants = json.loads(value)
-            except ValueError:
+                grants = json.loads(value, object_pairs_hook=distinct_members)
+            except (ValueError, RecursionError):
                 grants = None
             if not isinstance(grants, dict):
-                raise Refusal(f'character-services.env: {key} must be a JSON object')
+                raise Refusal(f'character-services.env: {key} must be a JSON object without duplicate names')
+            if key == COMMAND_IDENTITIES and any(
+                    grant != [] or len(identity) > 128 or identity != identity.lower()
+                    for identity, grant in grants.items()):
+                raise Refusal(f'character-services.env: {key} needs lowercase names of at most '
+                              '128 characters, each with [] as its value')
             for identity in grants:
                 yield key, identity
 
@@ -859,13 +873,14 @@ def store_profile(values):
         require_character_keys(values, ('PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY',))
     if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[STORE_AUTHORITY]):
         raise Refusal(f'character-services.env: invalid value for {STORE_AUTHORITY}')
-    identities = list(character_identities(values))
-    for key in (STORE_IDENTITY, PREMIUM_IDENTITY):
-        if not valid_dns_san(values[key]):
-            raise Refusal(f'character-services.env: {key} must be one DNS name')
-        for other, identity in identities:
-            if other != key and identity.lower() == values[key].lower():
-                raise Refusal(f'character-services.env: {key} and {other} must be different')
+    # One wrong or shared identity switches off every internal route.
+    seen = {}
+    for key, identity in character_identities(values):
+        if not valid_dns_san(identity):
+            raise Refusal(f'character-services.env: each identity in {key} must be one DNS name')
+        if identity.lower() in seen:
+            raise Refusal(f'character-services.env: {key} repeats an identity of {seen[identity.lower()]}')
+        seen[identity.lower()] = key
     kinds = store_kinds(values)
     catalogue = store_catalogue()
     status = (f'Store purchase on: {", ".join(kinds)}' if catalogue is not None

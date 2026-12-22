@@ -1550,6 +1550,8 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaisesRegex(staging.Refusal, 'missing PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY'):
             self.configure_store({**complete, 'PORTAL_GAME_RESTORE_NOTICE_ENABLED': 'true'})
         store, premium = staging.STORE_IDENTITY, staging.PREMIUM_IDENTITY
+        commands, services = staging.COMMAND_IDENTITIES, 'PORTAL_CHARACTER_SERVICES_IDENTITY'
+        scopes = 'GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES'
         for changes, named in (
             ({'OTERYN_LCFA_ENABLED': 'false'}, 'OTERYN_LCFA_ENABLED'),
             ({staging.STORE_AUTHORITY: 'hidden value'}, staging.STORE_AUTHORITY),
@@ -1559,14 +1561,34 @@ class StagingDeploy(unittest.TestCase):
             ({store: '.'.join(['hidden'] * 40)}, store),
             ({premium: 'STORE.fixture.invalid'}, premium),
             ({store: 'lcfa.fixture.invalid'}, 'PORTAL_LCFA_INTERNAL_IDENTITY'),
-            ({'PORTAL_CHARACTER_COMMAND_IDENTITIES': '{"premium.fixture.invalid":[]}'},
-             'PORTAL_CHARACTER_COMMAND_IDENTITIES'),
-            ({'PORTAL_CHARACTER_COMMAND_IDENTITIES': 'hidden'}, 'PORTAL_CHARACTER_COMMAND_IDENTITIES'),
+            ({commands: '{"premium.fixture.invalid":[]}'}, commands),
+            ({commands: 'hidden'}, commands),
+            ({'PORTAL_LCFA_INTERNAL_IDENTITY': 'urn:hidden:peer'}, 'PORTAL_LCFA_INTERNAL_IDENTITY'),
+            ({services: 'hidden_value.invalid'}, services),
+            ({services: 'restore.fixture.invalid',
+              'PORTAL_GAME_RESTORE_NOTICE_IDENTITY': 'Restore.fixture.invalid'}, services),
+            ({scopes: '{"urn:hidden:peer":[]}'}, scopes),
+            ({scopes: '{"scope.fixture.invalid":[],"SCOPE.fixture.invalid":[]}'}, scopes),
+            ({scopes: '{"hidden.invalid":[],"hidden.invalid":[]}'}, scopes),
+            ({services: 'command.fixture.invalid', commands: '{"command.fixture.invalid":[]}'}, services),
+            ({commands: '{"hidden.invalid":[],"hidden.invalid":[]}'}, commands),
+            ({commands: '{"Hidden.invalid":[]}'}, commands),
+            ({commands: '{"hidden.invalid":["read"]}'}, commands),
+            ({commands: '{"hidden.invalid":{}}'}, commands),
+            ({commands: '{"' + '.'.join(['h' * 63] * 2) + '.h":[]}'}, commands),
         ):
             with self.subTest(changes=changes), self.assertRaisesRegex(staging.Refusal, named) as error:
                 self.configure_store({**complete, **changes})
             self.assertNotIn('hidden', str(error.exception))
         self.assertFalse((self.root / 'portal.env').exists())
+        # The longest command name, and grants of the other maps, still pass.
+        longest = '.'.join(['a' * 63, 'b' * 60, 'cde'])
+        self.assertEqual(len(longest), 128)
+        self.configure_store({
+            **complete, services: 'services.fixture.invalid', commands: f'{{"{longest}":[]}}',
+            scopes: '{"Scope.fixture.invalid":["fixture-world/fixture-channel"]}',
+        })
+        self.assertTrue((self.root / 'portal.env').exists())
 
     def test_sandbox_sales_refuse_a_switched_off_wallet(self):
         staging = self.staging
