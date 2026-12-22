@@ -119,6 +119,7 @@ impl Submission {
         use oteryn_characters::{
             commands::{Sex, Vocation, services::display_name},
             create_web::canonicalize,
+            name_policy,
         };
 
         let create = matches!(self.operation, Operation::Create);
@@ -146,6 +147,7 @@ impl Submission {
             Some(value) if create => Some(canonicalize(value).map_err(|_| Error::Invalid)?),
             Some(value) => {
                 display_name(value).map_err(|_| Error::Invalid)?;
+                name_policy::check(value).map_err(|_| Error::Invalid)?;
                 Some(value.to_owned())
             }
             None => None,

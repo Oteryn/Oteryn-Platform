@@ -392,6 +392,7 @@ fn error_key(error: &Error) -> &'static str {
         Error::Invalid => "name-invalid",
         Error::SubmissionConflict => "submission-conflict",
         Error::Reserved => "reserved",
+        Error::Blocked => "name-blocked",
         Error::Duplicate => "name-unavailable",
         Error::Unavailable => "unavailable",
         Error::Denied => "denied",
@@ -401,7 +402,9 @@ fn error_key(error: &Error) -> &'static str {
 }
 fn failure(lang: &str, error: Error) -> Response {
     let status = match error {
-        Error::Invalid | Error::Reserved | Error::Duplicate => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::Invalid | Error::Reserved | Error::Blocked | Error::Duplicate => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         Error::SubmissionConflict => StatusCode::CONFLICT,
         Error::Denied => StatusCode::FORBIDDEN,
         Error::NotFound => StatusCode::NOT_FOUND,

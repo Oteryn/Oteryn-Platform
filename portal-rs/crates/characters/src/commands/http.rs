@@ -123,6 +123,7 @@ fn answer(result: Result<String, Error>) -> Response {
         Ok(raw) => ([(header::CONTENT_TYPE, "application/json")], raw).into_response(),
         Err(error) => guard::failure(match error {
             Error::BadInput => StatusCode::BAD_REQUEST,
+            Error::NameNotAllowed => StatusCode::UNPROCESSABLE_ENTITY,
             Error::Unauthorized => StatusCode::UNAUTHORIZED,
             Error::Denied => StatusCode::FORBIDDEN,
             Error::Conflict => StatusCode::CONFLICT,

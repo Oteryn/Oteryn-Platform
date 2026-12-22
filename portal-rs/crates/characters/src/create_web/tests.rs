@@ -67,6 +67,9 @@ fn reserved_tokens_phrases_and_prefixes_are_denied() {
     ] {
         assert_eq!(canonicalize(name), Err(NameError::Reserved), "{name}");
     }
+    for name in ["Stara Kurwa", "Fuuuck", "Ku Rwa Mac"] {
+        assert_eq!(canonicalize(name), Err(NameError::Blocked), "{name}");
+    }
     let retired = String::from_utf8(vec![99, 97, 110, 97, 114, 121]).unwrap_or_default();
     assert_eq!(canonicalize(&retired), Err(NameError::Reserved));
     assert_eq!(
@@ -579,6 +582,14 @@ async fn db_refuses_ineligible_unknown_bad_world_and_reserved_names() -> TestRes
             .submit(account, &session_hash(account), input(Uuid::now_v7()))
             .await,
         Err(Error::Invalid)
+    ));
+    let mut blocked = input(world);
+    blocked.name = "Stara Kurwa".into();
+    assert!(matches!(
+        service
+            .submit(account, &session_hash(account), blocked)
+            .await,
+        Err(Error::Blocked)
     ));
     sqlx::query("INSERT INTO reserved_names(name,expires_at) VALUES ('aldric stone',now()+interval '6 months')").execute(&db.pool).await?;
     assert!(matches!(

@@ -1052,6 +1052,31 @@ async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
         s.request_rename_fixture(a, req).await,
         Err(Error::BadInput)
     ));
+    let before = balance(&s, a).await;
+    let orders = "SELECT count(*) FROM character_service_orders";
+    let placed: i64 = sqlx::query_scalar(orders)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    for name in ["Stara Kurwa", "Fu Ck", "Admin", "Game Master"] {
+        let mut request = rename(c);
+        request.action = Action::Rename {
+            requested_name: name.into(),
+        };
+        assert!(
+            matches!(
+                s.request_rename_fixture(a, request).await,
+                Err(Error::NameNotAllowed)
+            ),
+            "{name}"
+        );
+    }
+    assert_eq!(balance(&s, a).await, before, "a refused name costs nothing");
+    let after: i64 = sqlx::query_scalar(orders)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, placed);
     let mut off = s.clone();
     off.settings.rename = false;
     assert!(matches!(

@@ -233,6 +233,8 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
         rename(&"a".repeat(30), 8),
         rename("Test Character", 8),
         rename("Aldric", 0),
+        rename("Stara Kurwa", 8),
+        rename("Game Master", 8),
         RenameInput {
             evidence_ref: String::new(),
             ..rename("Aldric", 8)

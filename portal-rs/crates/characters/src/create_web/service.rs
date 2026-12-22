@@ -44,6 +44,8 @@ pub enum Error {
     SubmissionConflict,
     #[error("reserved name")]
     Reserved,
+    #[error("name not allowed")]
+    Blocked,
     #[error("duplicate character name")]
     Duplicate,
     #[error("creation unavailable")]
@@ -315,6 +317,7 @@ impl Creation {
         input.name = names::canonicalize(&input.name).map_err(|e| match e {
             names::NameError::Invalid => Error::Invalid,
             names::NameError::Reserved => Error::Reserved,
+            names::NameError::Blocked => Error::Blocked,
         })?;
         if input.id.get_version_num() != 7 || input.world.get_version_num() != 7 {
             return Err(Error::Invalid);

@@ -347,6 +347,13 @@ impl Services {
             if let Some(proof) = proof { proof.revalidate(&mut tx).await?; }
             return Ok(commands::CommandStatus{operation_id:row.try_get("id")?,command:row.try_get("command")?,intent_json:row.try_get("intent_json")?,receipt_json:row.try_get("receipt_json")?});
         }
+        // After the replay lookup, so an order accepted earlier still answers, and
+        // before the wallet, so a refused name costs nothing.
+        if let Action::Rename { requested_name } = &request.action
+            && crate::name_policy::check(requested_name).is_err()
+        {
+            return Err(Error::NameNotAllowed);
+        }
         if matches!(request.action, Action::Schedule) && deletion_restore_hold(&mut tx).await? {
             return Err(Error::Unavailable);
         }
