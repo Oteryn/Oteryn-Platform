@@ -7,6 +7,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
+#[path = "stored_deletion_tests.rs"]
+mod deletion;
+
 #[derive(Clone)]
 struct Browser(Uuid);
 impl web::StaffSession for Browser {

@@ -1,0 +1,20 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "rejected",
+  "error": {
+    "code": "CURSOR_STALE",
+    "message": "CursorStale",
+    "retryable": false
+  },
+  "result": null,
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000090",
+  "audit_event_ids": [],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "jJvscG7p2aPWi5M3MPvmbL3Svb66R4bHWExIF-ggmlr0xUll8JNqm2peS5wn13BDlEYOJ-NJe-NvJ6bkT71ABg"
+}

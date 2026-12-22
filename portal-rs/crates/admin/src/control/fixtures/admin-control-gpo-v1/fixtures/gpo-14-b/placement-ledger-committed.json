@@ -1,0 +1,36 @@
+{
+  "admin_operation_id": "019a0ea7-0000-7000-8000-000000000008",
+  "contract": "oteryn.admin-effect-ledger.v1",
+  "current_agent_id": "game-agent-staging",
+  "current_owner_epoch": 5,
+  "intent_digest": "Maj8-m8GX3qQ971et992PWu8fqqzgPudORQh0uvK5NQ",
+  "issuer": "platform/staging",
+  "original_agent_id": "game-agent-staging",
+  "original_owner_epoch": 5,
+  "receipt": {
+    "completed_at": "2026-11-28T00:01:01Z",
+    "ledger_id": "019a0ea7-0000-7000-8000-000000000010",
+    "operation_id": "019a0ea7-0000-7000-8000-000000000008",
+    "preview": null,
+    "request_id": "019a0ea7-0000-7000-8000-00000000000e",
+    "result": {
+      "operation": "character.transfer.placement",
+      "result": {
+        "account_id": "019a0ea7-0000-7000-8000-000000000001",
+        "character_id": "019a0ea7-0000-7000-8000-000000000002",
+        "character_revision": "5",
+        "placement": {
+          "channel_id": "019a0ea7-0000-7000-8000-000000000005",
+          "command": "TransferCharacterChannel",
+          "from_channel_id": "019a0ea7-0000-7000-8000-000000000004",
+          "world_id": "019a0ea7-0000-7000-8000-000000000003"
+        },
+        "projection_epoch": "7",
+        "projection_revision": "11",
+        "recovery_generation": "7"
+      }
+    }
+  },
+  "request_id": "019a0ea7-0000-7000-8000-00000000000e",
+  "status": "committed"
+}

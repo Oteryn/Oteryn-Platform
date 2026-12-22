@@ -249,3 +249,13 @@ binds the decision to that policy revision. The separate
 `PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED` flag enables the character
 decision form and edits. A decision for a profile without an enabled exchange
 is Platform-local.
+
+## Staff placement of a character
+
+`character.transfer.placement` moves one character to another World or Channel
+as a staff repair. It is off until `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`
+names it and it always needs a second staff approver. Consent of the player
+(`owner_consent`) is not built and not offered. A move that Game has not
+confirmed blocks further staff placements of that character, but not the
+player's own transfer; one that expired unsent does not. The known limits are in
+[docs/FLAG_BOUNDARY.md](docs/FLAG_BOUNDARY.md), *Staff placement and deletion status*.

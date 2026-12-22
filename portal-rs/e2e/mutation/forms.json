@@ -484,6 +484,44 @@
       ]
     },
     {
+      "source": "templates/admin/character_deletion.html:21",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.deletion.status.get",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "schedule_operation_id",
+        "case_ref"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/character_placement.html:13",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.transfer.placement",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "kind",
+        "expected_revision",
+        "transfer_operation_id",
+        "from_channel_id",
+        "target_id",
+        "capacity_reservation_ref",
+        "transfer_policy_revision",
+        "repair_decision_ref"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "{{ item.kind }}"
+        },
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/character_rename.html:9",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.rename.staff",
@@ -521,7 +559,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:50",
+      "source": "templates/admin/command_receipt.html:51",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}/sudo?lang={{ lang }}",
       "actionVariants": [],
@@ -535,7 +573,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:57",
+      "source": "templates/admin/command_receipt.html:58",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -560,7 +598,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:78",
+      "source": "templates/admin/command_receipt.html:79",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -588,7 +626,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:98",
+      "source": "templates/admin/command_receipt.html:99",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -610,7 +648,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:113",
+      "source": "templates/admin/command_receipt.html:114",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -6876,7 +6914,7 @@
       "route": "/console/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:28",
+          "source": "crates/admin/src/console/commands.rs:29",
           "handler": "preview"
         }
       ]
@@ -6906,7 +6944,7 @@
       "route": "/console/commands/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "handler": "advance"
         }
       ]
@@ -6916,7 +6954,7 @@
       "route": "/console/commands/{id}/sudo",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:34",
+          "source": "crates/admin/src/console/commands.rs:35",
           "handler": "sudo"
         }
       ]
@@ -6996,7 +7034,7 @@
       "route": "/console/integrity/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "handler": "typed_preview"
         }
       ]
@@ -7866,7 +7904,7 @@
       "route": "/{lang}/admin/console/characters/{world_id}/{character_id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:34",
+          "source": "crates/admin/src/console/character_actions.rs:40",
           "handler": "preview"
         }
       ]

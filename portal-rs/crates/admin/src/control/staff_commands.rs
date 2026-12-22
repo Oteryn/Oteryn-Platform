@@ -206,7 +206,7 @@ pub(super) async fn prove_owner(tx: &mut Tx<'_>, target: &Target) -> Result<(), 
 }
 
 /// The one account the portfolio names; a suspended one still owns its characters. `prove_owner` settles ownership.
-pub(super) async fn owner_of(
+pub(crate) async fn owner_of(
     connection: &mut sqlx::PgConnection,
     character: Uuid,
 ) -> Result<Uuid, CommandError> {

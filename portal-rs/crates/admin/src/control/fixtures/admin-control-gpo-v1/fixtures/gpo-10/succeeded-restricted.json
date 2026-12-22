@@ -1,0 +1,40 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "succeeded",
+  "error": null,
+  "result": {
+    "events": [
+      {
+        "event_id": "019a5620-0000-7000-8000-000000000083",
+        "event_type": "case_linked_game_receipt",
+        "occurred_at": "2026-11-05T10:00:00.123456Z",
+        "redaction": "revealed",
+        "evidence_epoch": "019a5620-0000-7000-8000-000000000084",
+        "source_revision": "1",
+        "restricted": {
+          "source_event_ref": "019a5620-0000-7000-8000-000000000085",
+          "evidence_ref": "019a5620-0000-7000-8000-000000000086"
+        }
+      }
+    ],
+    "watermark": {
+      "evidence_epoch": "019a5620-0000-7000-8000-000000000084",
+      "source_revision": "1",
+      "covered_through": "2026-11-05T11:00:00Z"
+    },
+    "cut_state": "complete",
+    "next_cursor": null
+  },
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000090",
+  "audit_event_ids": [
+    "019a5620-0000-7000-8000-000000000090"
+  ],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "hAWHoCcps6FbNoinVAUl_HqXhVAtAvlPOiyGK-mI0-B3_xU2Vb3UQWgaYTaigCKQpnxVO4oE7acaZlBaF0WTAw"
+}

@@ -1,0 +1,36 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000002",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000002",
+  "status": "succeeded",
+  "error": null,
+  "result": {
+    "events": [
+      {
+        "event_id": "019a5620-0000-7000-8000-000000000089",
+        "event_type": "case_linked_game_receipt",
+        "occurred_at": "2026-11-05T10:00:00.123456Z",
+        "redaction": "masked",
+        "evidence_epoch": "019a5620-0000-7000-8000-000000000084",
+        "source_revision": "2"
+      }
+    ],
+    "watermark": {
+      "evidence_epoch": "019a5620-0000-7000-8000-000000000084",
+      "source_revision": "2",
+      "covered_through": "2026-11-05T11:00:00Z"
+    },
+    "cut_state": "complete",
+    "next_cursor": null
+  },
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000091",
+  "audit_event_ids": [
+    "019a5620-0000-7000-8000-000000000091"
+  ],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "ysQ-e6gODT9r-aHlf3V8wjnyXmmdWploqYRMcy_IKF-SZBj5jlv03jaTF3F1BSqS_nGEHhAuFbOeplpzNMxkCA"
+}

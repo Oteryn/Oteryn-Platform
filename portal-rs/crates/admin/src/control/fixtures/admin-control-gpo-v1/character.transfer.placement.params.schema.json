@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PlacementParams",
+  "type": "object",
+  "properties": {
+    "account_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "authorization": {
+      "$ref": "#/$defs/PlacementAuthorization"
+    },
+    "capacity_reservation_ref": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "character_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "expected_character_revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    },
+    "expected_lifecycle_revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    },
+    "placement": {
+      "$ref": "#/$defs/PlacementMove"
+    },
+    "preview_digest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "transfer_operation_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "transfer_policy_revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "account_id",
+    "character_id",
+    "transfer_operation_id",
+    "expected_character_revision",
+    "expected_lifecycle_revision",
+    "capacity_reservation_ref",
+    "transfer_policy_revision",
+    "authorization",
+    "placement"
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "PlacementAuthorization": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "consent_expires_at_ms": {
+              "$ref": "#/$defs/UnixMillis"
+            },
+            "consent_ref": {
+              "$ref": "#/$defs/EnforcementId"
+            },
+            "consented_at_ms": {
+              "$ref": "#/$defs/UnixMillis"
+            },
+            "owner_authenticated_at_ms": {
+              "$ref": "#/$defs/UnixMillis"
+            },
+            "profile": {
+              "type": "string",
+              "const": "owner_consent"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "consent_ref",
+            "owner_authenticated_at_ms",
+            "consented_at_ms",
+            "consent_expires_at_ms"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "profile": {
+              "type": "string",
+              "const": "staff_repair"
+            },
+            "repair_decision_ref": {
+              "$ref": "#/$defs/EnforcementId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "repair_decision_ref"
+          ]
+        }
+      ]
+    },
+    "PlacementMove": {
+      "description": "Placement shape is closed independently of the native Character Service v2.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "const": "TransferCharacterChannel"
+            },
+            "expected_from_channel_id": {
+              "$ref": "#/$defs/EnforcementId"
+            },
+            "target_channel_id": {
+              "$ref": "#/$defs/EnforcementId"
+            },
+            "world_id": {
+              "$ref": "#/$defs/EnforcementId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "world_id",
+            "expected_from_channel_id",
+            "target_channel_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "const": "TransferCharacterWorld"
+            },
+            "expected_from_world_id": {
+              "$ref": "#/$defs/EnforcementId"
+            },
+            "target_world_id": {
+              "$ref": "#/$defs/EnforcementId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "expected_from_world_id",
+            "target_world_id"
+          ]
+        }
+      ]
+    },
+    "SessionGeneration": {
+      "description": "A positive session generation, represented as a string to cover the full u64 range.",
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[1-9][0-9]*$"
+    },
+    "UnixMillis": {
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 9007199254740991,
+      "minimum": 0
+    }
+  }
+}

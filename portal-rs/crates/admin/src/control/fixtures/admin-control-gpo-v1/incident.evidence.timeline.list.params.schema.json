@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IncidentTimelineParams",
+  "type": "object",
+  "properties": {
+    "case_id": {
+      "type": "string"
+    },
+    "cursor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "event_families": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/IncidentEventFamily"
+      }
+    },
+    "from": {
+      "type": "string"
+    },
+    "include_restricted": {
+      "type": "boolean",
+      "default": false
+    },
+    "page_size": {
+      "type": "integer",
+      "format": "uint16",
+      "maximum": 100,
+      "minimum": 1
+    },
+    "retention_scope_ref": {
+      "type": "string"
+    },
+    "subject_id": {
+      "type": "string"
+    },
+    "subject_type": {
+      "$ref": "#/$defs/IncidentSubject"
+    },
+    "through": {
+      "type": "string"
+    },
+    "world_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "case_id",
+    "world_id",
+    "subject_type",
+    "subject_id",
+    "event_families",
+    "from",
+    "through",
+    "page_size",
+    "retention_scope_ref"
+  ],
+  "$defs": {
+    "IncidentEventFamily": {
+      "type": "string",
+      "enum": [
+        "case_linked_game_receipt",
+        "sanction_transition",
+        "session_transition"
+      ]
+    },
+    "IncidentSubject": {
+      "type": "string",
+      "enum": [
+        "account",
+        "character"
+      ]
+    }
+  }
+}
