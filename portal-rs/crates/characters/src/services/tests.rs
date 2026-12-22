@@ -2036,15 +2036,14 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(
-        public_app
-            .clone()
-            .oneshot(public_get("/en/account/characters/bad-id/services"))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
+    let refused = public_app
+        .clone()
+        .oneshot(public_get("/en/account/characters/bad-id/services"))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(refused.into_body(), 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains(&browser::text("en", "bad-input")));
     let public_post = |csrf: &str| {
         HttpRequest::post(format!("/en/account/characters/{c}/services"))
             .header("origin", "https://portal.example.test")
@@ -2857,6 +2856,59 @@ async fn r7_committed_transfer_denies_seller() {
     ));
     tx.rollback().await.unwrap();
     db.close().await;
+}
+
+#[tokio::test]
+async fn refusal_pages_keep_the_specific_text() {
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable").unwrap();
+    let shell = oteryn_web::chrome::Shell {
+        registry: Default::default(),
+        sessions: oteryn_web::session::SessionLayer::new(pool),
+    };
+    let cases: [(fn() -> Error, StatusCode, &str); 5] = [
+        (|| Error::BadInput, StatusCode::BAD_REQUEST, "bad-input"),
+        (
+            || Error::NameNotAllowed,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "name-not-allowed",
+        ),
+        (|| Error::Denied, StatusCode::FORBIDDEN, "denied"),
+        (|| Error::Unauthorized, StatusCode::UNAUTHORIZED, "denied"),
+        (|| Error::Conflict, StatusCode::CONFLICT, "conflict"),
+    ];
+    for lang in ["pl", "en"] {
+        for (refusal, status, key) in cases {
+            let app = axum::Router::new()
+                .route(
+                    "/{lang}/refusal",
+                    axum::routing::get(move || async move { browser::error(lang, refusal()) }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    shell.clone(),
+                    oteryn_web::chrome::middleware,
+                ));
+            let request = HttpRequest::get(format!("/{lang}/refusal"))
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            assert!(
+                response.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/html")
+            );
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let html = String::from_utf8_lossy(&body);
+            let message = browser::text(lang, key);
+            assert!(
+                !message.is_empty() && html.contains(&message),
+                "{key} {lang}"
+            );
+            assert!(!html.contains(&refusal().to_string()), "{key} {lang}");
+        }
+    }
 }
 
 #[tokio::test]
