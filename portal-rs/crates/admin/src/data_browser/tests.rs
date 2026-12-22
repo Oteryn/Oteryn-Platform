@@ -141,8 +141,8 @@ fn unlisted_columns_are_masked_and_read_only() {
         }
         masked
     };
-    assert!(!masked("accounts", "status"));
-    assert!(masked("accounts", "added_by_a_later_migration"));
+    assert!(!masked("tickets", "status"));
+    assert!(masked("tickets", "added_by_a_later_migration"));
     assert!(masked("table_added_by_a_later_migration", "status"));
     // The season pass takes no staff edit at all: a deleted row could be earned
     // or claimed again. Correct answers earn its points.
@@ -177,5 +177,159 @@ fn unlisted_columns_are_masked_and_read_only() {
             "keep columns.txt sorted by table: {listed:?}"
         );
         previous = Some(listed);
+    }
+}
+
+/// Tables the browser never changes: each has its own checked process.
+/// A name ending in `*` covers every table that starts with it, also later ones.
+const CLOSED: &[&str] = &[
+    // Accounts: credentials, recovery, sessions, sign-in and login tickets.
+    "account_backup_emails",
+    "account_email_change_mail",
+    "account_email_changes",
+    "account_email_tokens",
+    "account_mfa_tokens",
+    "account_mfa_totp",
+    "account_passkeys",
+    "account_password_resets",
+    "account_recovery_*",
+    "accounts",
+    "credential_security_events",
+    "device_session*",
+    "game_login_tickets",
+    "game_ticket_budgets",
+    "identity_*",
+    "native_admission*",
+    "native_assignment_epoch_locks",
+    "native_evidence*",
+    "native_game_signing_*",
+    "native_login_*",
+    "native_play_generations",
+    "native_recover*",
+    "native_scope_assignments",
+    "oauth_*",
+    "passkey_ceremonies",
+    "player_mfa_reset_requests",
+    "registration_password_ranges",
+    "registration_work",
+    "security_events",
+    "stats_watch_access",
+    "web_*",
+    // Staff rights, approvals and staff commands to the game.
+    "account_roles",
+    "admin_approvals",
+    "admin_control_*",
+    "admin_sanction_review*",
+    "privileged_role_grants",
+    "role_permissions",
+    "roles",
+    "staff_character_cases",
+    "staff_create_receipts",
+    "staff_invit*",
+    "staff_kick_requests",
+    "world_operation_plan*",
+    // Coins, payments, Premium, trades and codes.
+    "bazaar_*",
+    "browser_topup_reversals",
+    "code_*",
+    "coin_*",
+    "collection_pvp_purchases",
+    "collection_pvp_set_grants",
+    "collection_pvp_sets",
+    "commerce_*",
+    "gift_codes",
+    "invoices",
+    "loyalty_*",
+    "payment_*",
+    "premium_*",
+    "profile_b_*",
+    "referral_*",
+    "portal_referral_coverage",
+    "store_*",
+    "stripe_*",
+    "wallet_*",
+    // Character ownership and game effects. A recorded game login can earn a referral reward.
+    "account_character_feed",
+    "account_character_snapshots",
+    "account_characters",
+    "character_bootstrap_*",
+    "character_commands",
+    "character_placement_*",
+    "character_restore_*",
+    "character_service_*",
+    "hireling*",
+    "pd_g9_commands",
+    "pd_game_logins",
+    "pd_ownership_baselines",
+    "account_terminations",
+    "plat3_closure_*",
+    // What the game client installs and where it sends a login ticket.
+    "client_channels",
+    "client_releases",
+    "game_channels",
+    // Correct answers earn season pass points.
+    "puzzles_daily",
+    "puzzles_publications",
+    "puzzle_browser_publication_receipts",
+    // Sanctions go to the game and to sign-in; an accepted appeal lifts one.
+    "sanctions",
+    "support_*",
+    // Queues, deliveries, receipts and audit records: a changed row repeats an effect or hides it.
+    "admin_integrity_mutation_receipts",
+    "atlas_removed_marker_receipts",
+    "audit_evidence_*",
+    "audit_log",
+    "editorial_media_upload_receipts",
+    "email_outbox",
+    "forum_mail_batches",
+    "league_feed_*",
+    "league_receipts",
+    "newsletter_campaign*",
+    "operational_mail_*",
+    "outbox*",
+    "pd_journal_goal_requests",
+    "pd_journal_push_queue",
+    "pd_reminders",
+    "pd_report_deliveries",
+    "pd_scoped_reminders",
+    "stats_watch_deliveries",
+    "status_publications",
+];
+
+/// Reviewed tables inside a closed family: saved searches, reports and statistics.
+const OPEN: &[&str] = &[
+    "admin_control_health",
+    "bazaar_character_sale_facts",
+    "bazaar_character_valuation_cache",
+    "bazaar_history_dismissals",
+    "bazaar_history_preferences",
+    "bazaar_history_searches",
+    "bazaar_history_watches",
+    "bazaar_reports",
+    "bazaar_saved_searches",
+    "bazaar_watches",
+    "referral_email_refusals",
+];
+
+#[test]
+fn tables_with_a_checked_process_stay_closed() {
+    let closed = |table: &str| {
+        !OPEN.contains(&table)
+            && CLOSED.iter().any(|name| match name.strip_suffix('*') {
+                Some(family) => table.starts_with(family),
+                None => table == *name,
+            })
+    };
+    for (table, column) in catalog::listed_columns() {
+        assert!(
+            !closed(table),
+            "{table}.{column} takes edits, inserts and deletes"
+        );
+    }
+    for table in OPEN {
+        assert!(
+            catalog::listed_columns().any(|(listed, _)| listed == *table),
+            "{table} is not listed, remove the exception"
+        );
     }
 }
