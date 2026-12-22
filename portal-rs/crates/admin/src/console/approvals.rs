@@ -39,7 +39,7 @@ async fn inbox(
 ) -> Result<Option<Inbox>, Error> {
     let auth = commands.authorizer();
     let mut operations = Vec::new();
-    for op in commands::definitions() {
+    for op in commands::all_definitions() {
         if commands.operation(op.name).is_ok()
             && super::commands::can_access(&auth, actor, op).await
         {

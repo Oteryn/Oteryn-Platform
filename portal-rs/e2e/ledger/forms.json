@@ -2044,6 +2044,24 @@
     ]
   },
   {
+    "template": "templates/admin/character_sanctions.html",
+    "line": 11,
+    "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "evidence_refs",
+      "kind",
+      "minutes",
+      "sanction_id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/charts/index.html",
     "line": 19,
     "action": "/admin/charts",
@@ -2140,7 +2158,7 @@
   },
   {
     "template": "templates/admin/command_receipt.html",
-    "line": 74,
+    "line": 78,
     "action": "/console/commands/{id}",
     "method": "POST",
     "route_pattern": "/console/commands/{id}",
@@ -2170,7 +2188,7 @@
   },
   {
     "template": "templates/admin/command_receipt.html",
-    "line": 95,
+    "line": 99,
     "action": "/console/commands/{id}",
     "method": "POST",
     "route_pattern": "/console/commands/{id}",
