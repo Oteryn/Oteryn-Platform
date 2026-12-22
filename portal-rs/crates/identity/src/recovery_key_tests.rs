@@ -1022,6 +1022,42 @@ async fn postgres_mfa_uses_saved_key_during_replacement() -> Result {
 }
 
 #[tokio::test]
+async fn postgres_mfa_disable_refuses_a_key_revoked_before_the_lock() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    sqlx::query("UPDATE accounts SET login_mfa_required=true WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let key = db.key(id).await?;
+    let mut blocker = db.pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *blocker)
+            .await?;
+    let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
+    let raw = key.clone();
+    let request = tokio::spawn(async move {
+        mfa.disable_with_recovery_key("owner@example.test", &raw)
+            .await
+    });
+    crate::last_wait_tests::wait_for_blocker(&db.pool, pid).await?;
+    sqlx::query("UPDATE account_recovery_keys SET revoked_at=now() WHERE account_id=$1")
+        .bind(id)
+        .execute(&mut *blocker)
+        .await?;
+    blocker.commit().await?;
+    assert!(!request.await??);
+    let required: bool = sqlx::query_scalar("SELECT login_mfa_required FROM accounts WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(required);
+    db.close().await
+}
+
+#[tokio::test]
 async fn audit02_varied_email_recovery_exhausts_aggregate_source_budget() -> Result {
     let Some(db) = Database::new().await? else {
         return Ok(());
