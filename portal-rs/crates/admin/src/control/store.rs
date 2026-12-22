@@ -83,8 +83,8 @@ impl Config {
 }
 
 /// Explicit opt-in for pinned phase-2 and phase-3 operation names. A phase-3
-/// entry only lets hello register the agent's advertisement; `operation`
-/// returns phase-2 operations alone, so no phase-3 operation executes.
+/// entry lets hello register the agent's advertisement; `operation` returns
+/// phase-2 operations alone, and `dispatched` adds the typed corrections.
 #[derive(Debug, Clone, Default)]
 pub struct Phase2Allowlist(Vec<String>);
 
@@ -118,6 +118,18 @@ impl Phase2Allowlist {
         } else {
             None
         }
+    }
+
+    /// What may be signed and sent: phase 2 and the typed corrections.
+    pub(crate) fn dispatched(
+        &self,
+        name: &str,
+        version: i32,
+    ) -> Option<&'static super::catalog::GameOperation> {
+        self.operation(name, version).or_else(|| {
+            self.phase3_operation(name, version)
+                .filter(|op| super::catalog::correction_operation(op.name).is_some())
+        })
     }
 
     pub(crate) fn phase3_operation(
@@ -524,7 +536,7 @@ impl Store {
         let version = i32::try_from(envelope.operation_version).map_err(|_| Error::InvalidInput)?;
         let operation = self
             .phase2
-            .operation(&envelope.operation, version)
+            .dispatched(&envelope.operation, version)
             .ok_or(Error::Disabled)?;
         let form = result_schema::query_form(operation.name, &envelope.params.0);
         let minimum = catalog::ECONOMY_QUERIES
@@ -958,7 +970,8 @@ impl Store {
         };
         if scope.is_some()
             && self.phase2.0.iter().any(|name| {
-                catalog::phase2_operation(name).is_some_and(|op| op.kind == signer::Kind::Command)
+                catalog::dispatched_operation(name)
+                    .is_some_and(|op| op.kind == signer::Kind::Command)
             })
         {
             // Keep scheduled grant rechecks serialized with delivery.

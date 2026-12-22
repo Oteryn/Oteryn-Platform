@@ -559,7 +559,7 @@ async fn render_detail(
             related = Some((restart, "world-ops-restart-preview"));
         }
     }
-    let enabled = disabled.is_none() && state.operation(op.name).is_ok();
+    let enabled = disabled.is_none() && state.command(op.name).is_ok();
     let pending = schedule
         .as_ref()
         .is_none_or(|s| s.state == "pending" && s.cancellable());
@@ -842,7 +842,7 @@ async fn render_detail(
         op: op.name,
         effect: text(lang, &op.name.replace('.', "-")),
         risk: format!("{:?}", control::catalog::risk(op, &intent.params)),
-        ticket_required: control::commands::staff::is_staff(op),
+        ticket_required: control::commands::owner_bound(op),
         target: pretty(&intent.target.0)?,
         confirm_target: target_confirmation(op, &intent).map(str::to_owned),
         params: pretty(&intent.params)?,
@@ -870,7 +870,7 @@ async fn render_detail(
         csrf: csrf(&session).await?,
         due_at: schedule.as_ref().map(|s| s.due_at.to_string()),
         reconfirm: match (&intent.target.world_id, &intent.target.character_id) {
-            (Some(world), Some(character)) if control::commands::staff::is_staff(op) => {
+            (Some(world), Some(character)) if control::commands::owner_bound(op) => {
                 super::character_actions::url(lang, world, character)
             }
             _ => format!("/console/commands?lang={lang}&operation={}", op.name),
@@ -1117,7 +1117,7 @@ fn target_confirmation<'a>(
     op: &control::catalog::GameOperation,
     intent: &'a Intent,
 ) -> Option<&'a str> {
-    if op.minimum != signer::RiskClass::R3 {
+    if op.minimum < signer::RiskClass::R3 {
         return None;
     }
     intent
@@ -1287,7 +1287,7 @@ async fn sudo(
     Form(form): Form<Sudo>,
 ) -> CommandResponse {
     let (intent, op, schedule) = access(&state, context, id).await?;
-    state.operation(op.name).map_err(|e| status(&e.into()))?;
+    state.command(op.name).map_err(|e| status(&e.into()))?;
     if schedule
         .as_ref()
         .is_some_and(|s| !s.cancellable() || s.state != "pending")

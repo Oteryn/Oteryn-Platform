@@ -146,32 +146,89 @@ async fn gpo15_staff_ban_replay_postgres() -> Result<(), Box<dyn std::error::Err
     postgres_replay_fixture("staff").await
 }
 
+/// The same for a correction of one character.
+#[tokio::test]
+async fn gpo2_staff_rename_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
+    postgres_replay_fixture("rename").await
+}
+
+#[tokio::test]
+async fn gpo7_item_compensation_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
+    postgres_replay_fixture("compensate").await
+}
+
+#[tokio::test]
+async fn gpo7_item_confiscation_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
+    postgres_replay_fixture("confiscate").await
+}
+
 /// The first approval is still fresh here, so no new one is asked for.
 #[tokio::test]
 async fn gpo15_staff_replay_refuses_the_owner_postgres() -> Result<(), Box<dyn std::error::Error>> {
     postgres_replay_fixture("staff-fresh").await
 }
 
-/// The world vector's delivery with a signed Agent result for a permanent ban.
-fn staff_vector(vectors: &Value) -> Value {
+/// The world vector's delivery with a signed Agent result for one character.
+fn character_vector(vectors: &Value, name: &str) -> Value {
+    let (operation, permission, risk, params, result) = match name {
+        "staff" | "staff-fresh" => (
+            "staff.ban",
+            "game.sanction.ban",
+            "R4",
+            json!({"sanction_id":"019a5620-0000-7000-8000-000000000014", "sanction_revision":3,
+                   "expires_at":null, "evidence_refs":["case:42"]}),
+            json!({"sanction_id":"019a5620-0000-7000-8000-000000000014", "sanction_revision":3,
+                   "enforcement":"applied"}),
+        ),
+        "compensate" => (
+            catalog::COMPENSATE,
+            "game.player.item.compensate",
+            "R3",
+            json!({
+                "expected_inventory_revision": "11", "item_definition_key": "item:sword",
+                "definition_revision": "r1", "quantity": 2, "provenance_ref": "loss-log:9",
+                "line_id": "line-1", "loss_id": "loss-1", "expected_loss_revision": "3",
+            }),
+            json!({"item_instance_id":"item-7", "quantity":2, "inventory_revision":"12",
+                   "custody_revision":"1", "loss_revision":"4", "remaining_quantity":0}),
+        ),
+        "confiscate" => (
+            catalog::CONFISCATE,
+            "game.player.item.confiscate",
+            "R4",
+            json!({
+                "expected_inventory_revision": "11", "item_definition_key": "item:sword",
+                "definition_revision": "r1", "quantity": 1, "provenance_ref": "trade-log:9",
+                "line_id": "line-1", "item_instance_id": "item-1",
+                "custody_location": "character_backpack", "expected_custody_revision": "4",
+            }),
+            json!({"item_instance_id":"item-1", "quantity":1, "inventory_revision":"12",
+                   "custody_revision":"5"}),
+        ),
+        _ => (
+            catalog::RENAME,
+            "game.player.rename.staff",
+            "R3",
+            json!({"expected_character_revision":"8", "requested_name":"Aldric Vale",
+                   "evidence_ref":"case:42"}),
+            json!({"previous_name":"Test Character", "name":"Aldric Vale",
+                   "character_revision":"9", "projection_epoch":"1", "projection_revision":"9"}),
+        ),
+    };
     let mut vector = vectors["704"].clone();
     let request = &mut vector["historical_request"];
     let digest = request["params"]["preview_digest"].take();
-    request["operation"] = json!("staff.ban");
-    request["risk_class"] = json!("R4");
-    request["actor"]["permission"] = json!("game.sanction.ban");
+    request["operation"] = json!(operation);
+    request["risk_class"] = json!(risk);
+    request["actor"]["permission"] = json!(permission);
     request["target"]["character_id"] = json!("019a5620-0000-7000-8000-000000000012");
     request["target"]["account_ref"] = json!("019a5620-0000-7000-8000-000000000013");
     request["reason"]["ticket_ref"] = json!("CASE-42");
-    request["params"] = json!({
-        "sanction_id":"019a5620-0000-7000-8000-000000000014", "sanction_revision":3,
-        "expires_at":null, "evidence_refs":["case:42"], "preview_digest":digest,
-    });
+    request["params"] = params;
+    request["params"]["preview_digest"] = digest;
     let receipt = json!({
         "request_id":request["request_id"], "admin_operation_id":request["admin_operation_id"],
-        "status":"succeeded", "error":null,
-        "result":{"sanction_id":"019a5620-0000-7000-8000-000000000014","sanction_revision":3,
-                  "enforcement":"applied"},
+        "status":"succeeded", "error":null, "result":result,
         "dry_run_preview":null, "game_ledger_id":null, "audit_event_ids":[],
         "effective_revision":null, "progress":null, "completed_at":request["issued_at"],
         "agent_id":"agent-a", "agent_build":"fixture", "signature":"",
@@ -247,8 +304,8 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     let vectors: Value =
         serde_json::from_str(include_str!("../fixtures/replay/wire-704-705.json"))?;
     let fixture = match vector {
-        "staff" | "staff-fresh" => staff_vector(&vectors),
-        _ => vectors[vector].clone(),
+        "704" | "705" => vectors[vector].clone(),
+        name => character_vector(&vectors, name),
     };
     let mut request = fixture["historical_request"].clone();
     let mut evidence = fixture["frame"]["payload"]["evidence"].clone();
@@ -267,7 +324,9 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     sqlx::query(
         "INSERT INTO role_permissions(role_id,permission)
         SELECT id, unnest(ARRAY['game.world.config','game.world.read','game.ops.read',
-                                 'game.sanction.ban','game.sanction.read','game.player.read'])
+                                 'game.sanction.ban','game.sanction.read','game.player.read',
+                                 'game.player.rename.staff','game.player.item.compensate',
+                                 'game.player.item.confiscate'])
         FROM roles WHERE key='game_operator' ON CONFLICT DO NOTHING",
     )
     .execute(pool)

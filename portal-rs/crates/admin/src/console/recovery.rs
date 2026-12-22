@@ -131,7 +131,7 @@ async fn authorize(
         return Err(StatusCode::FORBIDDEN);
     }
     state
-        .operation(target.operation.name)
+        .command(target.operation.name)
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let scopes =
         commands::required_permissions(target.operation).map_err(|_| StatusCode::FORBIDDEN)?;
