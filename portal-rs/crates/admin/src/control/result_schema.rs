@@ -409,6 +409,19 @@ fn previewed(request: &store::Request, preview: &Value, body: &Value) -> bool {
         })
 }
 
+/// Whether the pinned envelope names this refusal.
+pub(crate) fn known_error(code: &str) -> bool {
+    static CODES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        serde_json::from_str::<Value>(PINNED)
+            .ok()
+            .and_then(|schema| {
+                serde_json::from_value(schema.pointer("/$defs/ErrorCode/enum")?.clone()).ok()
+            })
+            .unwrap_or_default()
+    });
+    CODES.iter().any(|known| known == code)
+}
+
 /// Game returns the canonical spelling of the requested name at a later revision.
 fn renamed(params: &Value, result: &Value) -> bool {
     let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
