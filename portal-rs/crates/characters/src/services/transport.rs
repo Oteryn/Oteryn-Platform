@@ -138,6 +138,7 @@ async fn rate(State(budgets): State<RateBudgets>, request: Request, next: Next) 
 pub(super) fn status(error: &Error) -> StatusCode {
     match error {
         Error::BadInput => StatusCode::BAD_REQUEST,
+        Error::NameNotAllowed => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Unavailable | Error::BacklogFull => StatusCode::SERVICE_UNAVAILABLE,
         Error::Denied => StatusCode::FORBIDDEN,
         Error::Conflict => StatusCode::CONFLICT,

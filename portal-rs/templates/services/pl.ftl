@@ -18,6 +18,7 @@ sex-change = Zmiana płci
 world-transfer = Transfer świata
 unavailable = Niedostępne
 bad-input = Sprawdź dane formularza i potwierdzenie.
+name-not-allowed = To imię zawiera słowo niedozwolone albo zastrzeżone dla obsługi. Wybierz inne. Nie pobrano coinów.
 denied = Odmowa dostępu. Zaloguj się ponownie do operacji wrażliwych i sprawdź, czy jesteś właścicielem postaci.
 conflict = Istnieje sprzeczne zgłoszenie. Poczekaj na potwierdzenie jego wyniku.
 pending = Zgłoszenie oczekuje na potwierdzenie przez grę. Ponowienie tego samego zgłoszenia nie spowoduje kolejnej opłaty.
