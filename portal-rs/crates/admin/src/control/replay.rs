@@ -386,11 +386,12 @@ impl History {
 }
 
 fn operation(work: &store::Request) -> Result<&'static catalog::GameOperation, Error> {
-    let op = catalog::GAME_OPERATIONS
-        .iter()
-        .find(|op| op.name == work.operation && op.phase == 2 && op.kind == signer::Kind::Command)
-        .filter(|_| {
-            work.operation_version == catalog::PHASE2_VERSION && work.kind == store::Kind::Command
+    let op = catalog::dispatched_operation(&work.operation)
+        .filter(|op| {
+            op.kind == signer::Kind::Command
+                // Phase 2 and the corrections share this version.
+                && work.operation_version == catalog::PHASE2_VERSION
+                && work.kind == store::Kind::Command
         })
         .ok_or(Error::UnknownOperation)?;
     if !result_schema::valid_phase2_params(op.name, &work.params) {
@@ -694,7 +695,7 @@ async fn issue(
     // Historical account-ban outcomes remain disclosable after enforcement
     // moved to Platform. Other fresh replays follow the current claim gate.
     let historical_account_ban = op.name == "sanction.ban.account";
-    if !historical_account_ban && phase2.operation(op.name, work.operation_version).is_none() {
+    if !historical_account_ban && phase2.dispatched(op.name, work.operation_version).is_none() {
         return Err(Error::Forbidden);
     }
     let owner = dispatch::route_owner(&mut *tx, env, &evidence.route)
@@ -773,7 +774,9 @@ async fn issue(
                 && request_expiry - approval.approved_at < Duration::minutes(30)
         })
     {
-        if work.actor == input.reader.account {
+        if work.actor == input.reader.account
+            || commands::staff::targets(op, &work.target.0, input.reader.account)
+        {
             return Err(Error::Forbidden);
         }
         let confirmation = staff.take().ok_or(Error::Forbidden)?;

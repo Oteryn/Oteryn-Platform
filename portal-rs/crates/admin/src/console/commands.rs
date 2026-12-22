@@ -146,6 +146,7 @@ struct Detail {
     csrf: String,
     message: Option<String>,
     due_at: Option<String>,
+    reconfirm: String,
     schedule_issue: Option<String>,
     scheduled_preview: Option<String>,
     drain_preview_id: Option<Uuid>,
@@ -868,6 +869,12 @@ async fn render_detail(
         result,
         csrf: csrf(&session).await?,
         due_at: schedule.as_ref().map(|s| s.due_at.to_string()),
+        reconfirm: match (&intent.target.world_id, &intent.target.character_id) {
+            (Some(world), Some(character)) if control::commands::owner_bound(op) => {
+                super::character_actions::url(lang, world, character)
+            }
+            _ => format!("/console/commands?lang={lang}&operation={}", op.name),
+        },
         schedule_issue: schedule
             .as_ref()
             .and_then(|s| s.issue.as_deref())
@@ -1531,6 +1538,7 @@ mod tests {
             csrf: String::new(),
             message: None,
             due_at: None,
+            reconfirm: String::new(),
             schedule_issue: None,
             scheduled_preview: None,
             drain_preview_id: None,

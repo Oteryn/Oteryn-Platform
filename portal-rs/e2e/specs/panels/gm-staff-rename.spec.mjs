@@ -22,12 +22,12 @@ const test = commandTest([operation], true, projection);
 const copy = {
   en: {
     title: 'Rename the character', current: 'Current name', permission: 'Your role does not permit this operation.',
-    invalid: 'Check the target and parameters', receipt: 'Game receipt',
+    invalid: 'Check the target and parameters', receipt: 'Game receipt', again: 'Open a new preview for confirmation and approval',
     unavailable: 'The current name and state of this character cannot be confirmed right now.',
   },
   pl: {
     title: 'Zmiana imienia postaci', current: 'Obecne imię', permission: 'Twoja rola nie zezwala na tę operację.',
-    invalid: 'Sprawdź cel i parametry', receipt: 'Odpowiedź serwera gry',
+    invalid: 'Sprawdź cel i parametry', receipt: 'Odpowiedź serwera gry', again: 'Otwórz nowy podgląd do potwierdzenia i zatwierdzenia',
     unavailable: 'Nie można teraz potwierdzić obecnego imienia i stanu tej postaci.',
   },
 };
@@ -145,6 +145,32 @@ test('refused renames leave nothing in the Game queue @i18n', async ({
       expect((await post(support, { ...fields, _csrf })).status()).toBe(403);
     });
     expect(await game.poll()).toEqual([]);
+  } finally {
+    game.close();
+  }
+});
+
+test('a rename that Game refused can be prepared again from the receipt @i18n', async ({
+  page, commandHarness: settings,
+}, info) => {
+  const lang = info.project.metadata.locale;
+  const game = adminAgent(settings);
+  try {
+    const subject = await publishedCharacter(settings, lang, characterName);
+    const requester = await operator(page, lang, 'game_master_senior');
+    await game.hello();
+    const receipt = await preview(page, subject, game, { requested_name: 'Aldric Vale', evidence_ref: 'case:42' });
+    await proveIdentity(page, requester, receipt, subject, game);
+    await confirm(page, receipt, subject, game, subject.character);
+    const [dryRun] = await game.poll();
+    await game.answer(dryRun, 'refusal');
+    expect((await page.goto(receipt.url)).status()).toBe(200);
+    const again = page.getByRole('link', { name: copy[lang].again, exact: true });
+    await expect(again).toHaveAttribute('href', subject.path);
+    await subject.refresh();
+    await game.heartbeat();
+    await again.click();
+    await expect(page.locator(selector)).toBeVisible();
   } finally {
     game.close();
   }
