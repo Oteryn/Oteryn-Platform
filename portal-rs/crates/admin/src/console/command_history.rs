@@ -13,6 +13,7 @@ pub(super) struct Filters {
 
 const STATES: &[&str] = &[
     "pending-approval",
+    "pending-execution",
     "scheduled",
     "queued",
     "sent",
@@ -108,6 +109,7 @@ pub(super) async fn page(
         .bind(&target)
         .bind(&state)
         .bind(filters.before)
+        .bind(crate::control::catalog::RENAME)
         .fetch_all(&commands.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

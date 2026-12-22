@@ -112,7 +112,7 @@ impl Published {
             .collect())
     }
 
-    /// Everything after the confirmation, up to the approver's turn.
+    /// Everything after the confirmation, up to the decision on the Game preview.
     async fn game_preview(&self, id: Uuid) -> TestResult {
         let preview = self
             .f
@@ -132,7 +132,7 @@ async fn postgres_staff_rename_reaches_a_signed_game_receipt() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let r = Published::open().await?;
     let f = &r.f;
-    let (requester, approver) = (f.staff(71).await?, f.staff(72).await?);
+    let (requester, other) = (f.staff(71).await?, f.staff(72).await?);
     r.publish("Test Character", 8).await?;
     let subject = f.service.correction_subject(f.world, f.character).await?;
     assert_eq!(
@@ -163,14 +163,82 @@ async fn postgres_staff_rename_reaches_a_signed_game_receipt() -> TestResult {
 
     r.publish("Test Character", 8).await?;
     advance_test(&f.service, requester, id, staff_reason()).await?;
-    assert!(f.store.get(id).await?.is_none(), "waits for approval");
+    assert!(
+        f.store.get(id).await?.is_none(),
+        "waits for the Game preview"
+    );
     assert!(matches!(
-        advance_test(&f.service, requester, id, Action::Approve).await,
-        Err(CommandError::Store(Error::SelfApproval))
+        advance_test(&f.service, requester, id, Action::Execute).await,
+        Err(CommandError::Store(Error::Unavailable))
     ));
     r.game_preview(id).await?;
     r.publish("Test Character", 8).await?;
-    advance_test(&f.service, approver, id, Action::Approve).await?;
+    assert!(
+        f.store.get(id).await?.is_none(),
+        "waits for the requester to carry it out"
+    );
+    // Nobody else decides on it, and nobody approves it.
+    let intent = f.service.intent(id).await?;
+    let op = f.service.command(catalog::RENAME)?;
+    assert!(!f.service.reviewable(&intent, op, other.account).await?);
+    assert!(
+        f.service
+            .pending(other.account, &[catalog::RENAME])
+            .await?
+            .is_empty()
+    );
+    for (actor, action) in [
+        (other, Action::Execute),
+        (other, Action::Approve),
+        (other, Action::Reject),
+        (other, Action::Cancel),
+        (requester, Action::Approve),
+        (requester, Action::Reject),
+    ] {
+        assert!(matches!(
+            advance_test(&f.service, actor, id, action).await,
+            Err(CommandError::Store(Error::NotFound))
+        ));
+    }
+    let (_, reviewed) = f
+        .service
+        .approval_preview(&intent, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    for review in [
+        Review::default(),
+        Review {
+            digest: Some("0".repeat(64)),
+            ..Review::default()
+        },
+        Review {
+            digest: Some(reviewed),
+            binding: Some(intent.decision_token("confirm", None)?),
+            ..Review::default()
+        },
+    ] {
+        assert!(matches!(
+            f.service
+                .advance(requester, id, Action::Execute, review)
+                .await,
+            Err(CommandError::Store(Error::Conflict))
+        ));
+    }
+    assert!(f.store.get(id).await?.is_none(), "refusals send nothing");
+    // A second click sends nothing again.
+    let (first, second) = tokio::join!(
+        advance_test(&f.service, requester, id, Action::Execute),
+        advance_test(&f.service, requester, id, Action::Execute),
+    );
+    assert_eq!((first?, second?), (id, id));
+    assert_eq!(
+        advance_test(&f.service, requester, id, Action::Execute).await?,
+        id
+    );
+    assert!(matches!(
+        advance_test(&f.service, requester, id, Action::Cancel).await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
 
     let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
     assert_eq!(request.operation, "character.rename.staff");
@@ -185,7 +253,58 @@ async fn postgres_staff_rename_reaches_a_signed_game_receipt() -> TestResult {
         .audits("console.command.correction_dispatched", Some(id))
         .await?;
     assert_eq!(dispatched.len(), 1);
-    assert_eq!(dispatched[0].1["approver"], json!(approver.account));
+    assert_eq!(dispatched[0].1["executed_by"], json!(requester.account));
+    assert!(dispatched[0].1.get("approver").is_none());
+
+    // One requester, no approver anywhere, and the Game preview it is bound to.
+    assert_eq!(request.params["preview_digest"], "preview-digest");
+    assert_eq!(request.approvals, json!([]));
+    let wire: Value = serde_json::from_slice(&request.canonical_envelope)?;
+    assert_eq!(wire["approvals"], json!([]));
+    assert_eq!(wire["risk_class"], "R3");
+    assert_eq!(wire["dry_run"], false);
+    assert_eq!(wire["actor"]["admin_id"], json!(requester.account));
+    assert_eq!(request.actor, requester.account);
+    let preview_id = f
+        .service
+        .initial_preview_id(id, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let dry_run = f.store.get(preview_id).await?.ok_or(Error::NotFound)?;
+    assert!(dry_run.dry_run);
+    assert_ne!(dry_run.request_id, request.request_id);
+    assert_ne!(dry_run.admin_operation_id, request.admin_operation_id);
+    assert_eq!(f.service.intent(id).await?.approved_by, None);
+    let executed = f.audits("console.command.executed", Some(id)).await?;
+    assert_eq!(executed.len(), 1);
+    assert_eq!(executed[0].1["preview_id"], json!(preview_id));
+    assert!(
+        executed[0].1["preview_digest"]
+            .as_str()
+            .is_some_and(|d| d.len() == 64)
+    );
+    assert_eq!(executed[0].1["reason"]["ticket_ref"], "CASE-42");
+    let actors: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT action,actor FROM audit_log WHERE request_id=$1 AND action=ANY($2) ORDER BY action",
+    )
+    .bind(id)
+    .bind(
+        [
+            "approved",
+            "confirmed",
+            "executed",
+            "preview_bound",
+            "previewed",
+        ]
+        .map(|name| format!("console.command.{name}")),
+    )
+    .fetch_all(&f.db.pool)
+    .await?;
+    assert_eq!(
+        actors,
+        ["confirmed", "executed", "preview_bound", "previewed"]
+            .map(|name| (format!("console.command.{name}"), requester.account))
+    );
 
     // Only a result that carries out this rename settles it.
     f.claim(id).await?;
@@ -214,7 +333,7 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let r = Published::open().await?;
     let f = &r.f;
-    let (requester, approver) = (f.staff(73).await?, f.staff(74).await?);
+    let requester = f.staff(73).await?;
 
     // No published character state: nothing to bind the rename to.
     f.refresh().await?;
@@ -265,10 +384,11 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
         "{reasons:?}"
     );
 
-    // The generic path never admits it.
-    assert!(matches!(
+    // The generic path never admits it, so a rename cannot be scheduled either.
+    for due_at in [None, Some(OffsetDateTime::now_utc() + Duration::hours(1))] {
+        assert!(matches!(
         f.service
-            .preview(
+            .preview_with_schedule(
                 requester,
                 catalog::RENAME,
                 Target {
@@ -278,10 +398,17 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
                     node_id: None,
                 },
                 r#"{"expected_character_revision":"8","requested_name":"Aldric","evidence_ref":"case:42"}"#,
+                due_at,
             )
             .await,
         Err(CommandError::Store(Error::Disabled))
     ));
+    }
+    let schedules: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_control_scheduled_commands")
+            .fetch_one(&f.db.pool)
+            .await?;
+    assert_eq!(schedules, 0);
 
     // Wrong world.
     r.publish("Test Character", 8).await?;
@@ -298,7 +425,7 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
     );
 
     // The character changed after the preview: neither confirmation nor
-    // approval may use what the operator saw.
+    // execution may use what the operator saw.
     let early = r.preview(requester, &rename("Aldric", 8)).await?;
     let late = r.preview(requester, &rename("Aldric", 8)).await?;
     advance_test(&f.service, requester, late, staff_reason()).await?;
@@ -309,7 +436,7 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
         Err(CommandError::Store(Error::Conflict))
     ));
     assert!(matches!(
-        advance_test(&f.service, approver, late, Action::Approve).await,
+        advance_test(&f.service, requester, late, Action::Execute).await,
         Err(CommandError::Store(Error::Conflict))
     ));
     for id in [early, late] {
@@ -336,11 +463,7 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
 async fn postgres_staff_rename_refuses_the_character_owner() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let mut r = Published::open().await?;
-    let (requester, owner, approver) = (
-        r.f.staff(78).await?,
-        r.f.staff(79).await?,
-        r.f.staff(80).await?,
-    );
+    let (requester, owner) = (r.f.staff(78).await?, r.f.staff(79).await?);
     r.f.give_character(owner.account).await?;
     r.owner = owner.account;
     let f = &r.f;
@@ -356,18 +479,322 @@ async fn postgres_staff_rename_refuses_the_character_owner() -> TestResult {
     let op = f.service.command(catalog::RENAME)?;
     let intent = f.service.intent(id).await?;
     assert!(!f.service.reviewable(&intent, op, owner.account).await?);
-    for action in [Action::Approve, Action::Reject] {
+    for action in [Action::Approve, Action::Execute, Action::Reject] {
         assert!(matches!(
             advance_test(&f.service, owner, id, action).await,
             Err(CommandError::Denied)
         ));
     }
     assert!(f.store.get(id).await?.is_none());
-    assert_eq!(r.reasons().await?, ["denied", "denied", "denied"]);
-    advance_test(&f.service, approver, id, Action::Approve).await?;
+    assert_eq!(r.reasons().await?, ["denied"; 4]);
+    // The character reached the requester after the preview.
+    let mine = r.preview(requester, &rename("Aldric", 8)).await?;
+    advance_test(&f.service, requester, mine, staff_reason()).await?;
+    r.game_preview(mine).await?;
+    sqlx::query("UPDATE pd_ownership_baselines SET account_id=$2 WHERE account_id=$1")
+        .bind(owner.account)
+        .bind(requester.account)
+        .execute(&f.db.pool)
+        .await?;
+    f.refresh().await?;
+    assert!(matches!(
+        advance_test(&f.service, requester, mine, Action::Execute).await,
+        Err(CommandError::Unavailable(
+            "commands-staff-owner-unavailable"
+        ))
+    ));
+    assert!(f.store.get(mine).await?.is_none());
+    sqlx::query("UPDATE pd_ownership_baselines SET account_id=$2 WHERE account_id=$1")
+        .bind(requester.account)
+        .bind(owner.account)
+        .execute(&f.db.pool)
+        .await?;
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, requester, id, Action::Execute).await?;
     assert!(f.store.get(id).await?.is_some());
     r.f.db.close().await;
     Ok(())
+}
+
+/// Confirmed, answered by Game and not yet carried out.
+async fn previewed_rename(
+    r: &Published,
+    actor: CheckContext,
+) -> Result<Uuid, Box<dyn std::error::Error>> {
+    r.publish("Test Character", 8).await?;
+    let id = r.preview(actor, &rename("Aldric", 8)).await?;
+    advance_test(&r.f.service, actor, id, staff_reason()).await?;
+    r.game_preview(id).await?;
+    r.publish("Test Character", 8).await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn postgres_staff_rename_execution_needs_a_current_step_up_and_preview() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let requester = f.staff(90).await?;
+    let execute = |id| advance_test(&f.service, requester, id, Action::Execute);
+    let id = previewed_rename(&r, requester).await?;
+
+    // The password proof, then the authenticator proof, is older than five minutes.
+    let sudo = |minutes: i32| {
+        sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp()+make_interval(mins => $2) WHERE account_id=$1")
+            .bind(requester.account)
+            .bind(minutes)
+            .execute(&f.db.pool)
+    };
+    sudo(9).await?;
+    assert!(matches!(execute(id).await, Err(CommandError::Sudo)));
+    sudo(14).await?;
+    sqlx::raw_sql("ALTER TABLE audit_log DISABLE TRIGGER USER")
+        .execute(&f.db.pool)
+        .await?;
+    sqlx::query(
+        "UPDATE audit_log SET created_at=created_at-interval '6 minutes'
+         WHERE actor=$1 AND action='console.command.totp_verified'",
+    )
+    .bind(requester.account)
+    .execute(&f.db.pool)
+    .await?;
+    assert!(matches!(execute(id).await, Err(CommandError::Sudo)));
+    assert!(f.store.get(id).await?.is_none());
+    record_test_totp(&f.db.pool, requester).await?;
+
+    // The dry run is no longer current.
+    let preview = f
+        .service
+        .initial_preview_id(id, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let expire = |seconds: i32| {
+        sqlx::query("UPDATE admin_control_requests SET expires_at=clock_timestamp()+make_interval(secs => $2) WHERE request_id=$1")
+            .bind(preview)
+            .bind(seconds)
+            .execute(&f.db.pool)
+    };
+    expire(0).await?;
+    assert!(matches!(
+        execute(id).await,
+        Err(CommandError::Store(Error::Unavailable))
+    ));
+    expire(60).await?;
+
+    // Permission withdrawn, then the operation switched off, after the preview.
+    let removed = sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(requester.account)
+        .execute(&f.db.pool)
+        .await?;
+    assert_eq!(removed.rows_affected(), 1);
+    assert!(matches!(
+        execute(id).await,
+        Err(CommandError::Authorization(rbac::Error::Denied))
+    ));
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_operator'")
+        .bind(requester.account)
+        .execute(&f.db.pool)
+        .await?;
+    sqlx::query("UPDATE admin_control_agents SET advertised_operations='[]'")
+        .execute(&f.db.pool)
+        .await?;
+    assert!(matches!(
+        execute(id).await,
+        Err(CommandError::Unavailable("commands-agent-unavailable"))
+    ));
+    // The rename taken off the allowlist, then the whole command surface switched off.
+    let pool = f.db.pool.clone();
+    for (operation, enabled) in [(catalog::COMPENSATE, true), (catalog::RENAME, false)] {
+        let store = Store::new(pool.clone(), Config { enabled: true })
+            .with_phase2_allowlist(Phase2Allowlist::new(vec![operation.into()])?);
+        let off = Commands::new(pool.clone(), store, None, enabled);
+        assert!(matches!(
+            off.advance(requester, id, Action::Execute, Review::default())
+                .await,
+            Err(CommandError::Store(Error::Disabled))
+        ));
+    }
+    assert!(f.store.get(id).await?.is_none());
+    sqlx::query("UPDATE admin_control_agents SET advertised_operations=$1")
+        .bind(json!([{"operation":catalog::RENAME,"operation_version":1,"kind":"command"}]))
+        .execute(&f.db.pool)
+        .await?;
+
+    // An intent lives for 15 minutes.
+    let age = |minutes: i32| {
+        sqlx::query("UPDATE admin_control_command_intents SET created_at=clock_timestamp()-make_interval(mins => $2) WHERE id=$1")
+            .bind(id)
+            .bind(minutes)
+            .execute(&f.db.pool)
+    };
+    age(16).await?;
+    assert!(matches!(execute(id).await, Err(CommandError::Expired)));
+    age(1).await?;
+
+    r.publish("Test Character", 8).await?;
+    execute(id).await?;
+    let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+    let wire: Value = serde_json::from_slice(&request.canonical_envelope)?;
+    let step = OffsetDateTime::parse(
+        wire["actor"]["step_up_at"]
+            .as_str()
+            .ok_or(Error::NotFound)?,
+        &Rfc3339,
+    )?;
+    let age = request.issued_at - step;
+    assert!(
+        (Duration::ZERO..Duration::minutes(5)).contains(&age),
+        "{age}"
+    );
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// The state that the command history shows its requester.
+async fn history_state(f: &Fixture, viewer: CheckContext, id: Uuid) -> Result<String, Error> {
+    let rows: Vec<(Uuid, Uuid, String, Value, String)> =
+        sqlx::query_as(include_str!("../console/command_history.sql"))
+            .bind(viewer.account)
+            .bind(vec![catalog::RENAME])
+            .bind(catalog::RENAME)
+            .bind(None::<Uuid>)
+            .bind("")
+            .bind("")
+            .bind(None::<Uuid>)
+            .bind(catalog::RENAME)
+            .fetch_all(&f.db.pool)
+            .await?;
+    rows.into_iter()
+        .find(|row| row.0 == id)
+        .map(|row| row.4)
+        .ok_or(Error::NotFound)
+}
+
+#[tokio::test]
+async fn postgres_staff_rename_can_be_cancelled_by_its_requester() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, other) = (f.staff(91).await?, f.staff(92).await?);
+    r.publish("Test Character", 8).await?;
+    let early = r.preview(requester, &rename("Aldric", 8)).await?;
+    let late = previewed_rename(&r, requester).await?;
+    assert_eq!(
+        history_state(f, requester, late).await?,
+        "pending-execution"
+    );
+    for id in [early, late] {
+        assert!(matches!(
+            advance_test(&f.service, other, id, Action::Cancel).await,
+            Err(CommandError::Store(Error::NotFound))
+        ));
+        assert!(!f.service.intent(id).await?.cancelled);
+        for _ in 0..2 {
+            assert_eq!(
+                advance_test(&f.service, requester, id, Action::Cancel).await?,
+                id
+            );
+        }
+        assert!(f.service.intent(id).await?.cancelled);
+        assert_eq!(
+            f.audits("console.command.cancelled", Some(id)).await?.len(),
+            1
+        );
+        for action in [staff_reason(), Action::Execute] {
+            assert!(matches!(
+                advance_test(&f.service, requester, id, action).await,
+                Err(CommandError::Store(Error::Conflict))
+            ));
+        }
+        assert!(f.store.get(id).await?.is_none());
+    }
+    assert_eq!(history_state(f, requester, late).await?, "cancelled");
+    // Cancelling and carrying out at the same time never does both.
+    let raced = previewed_rename(&r, requester).await?;
+    let (cancelled, executed) = tokio::join!(
+        advance_test(&f.service, requester, raced, Action::Cancel),
+        advance_test(&f.service, requester, raced, Action::Execute),
+    );
+    assert_ne!(cancelled.is_ok(), executed.is_ok());
+    assert_eq!(f.store.get(raced).await?.is_some(), executed.is_ok());
+    assert_eq!(f.service.intent(raced).await?.cancelled, cancelled.is_ok());
+    r.f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_item_corrections_keep_two_people() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(93).await?, f.staff(94).await?);
+    for (operation, params) in [
+        (catalog::COMPENSATE, compensation()),
+        (catalog::CONFISCATE, confiscation()),
+    ] {
+        let id = correct(&r, requester, operation, Some(params)).await?;
+        advance_test(&f.service, requester, id, staff_reason()).await?;
+        r.game_preview(id).await?;
+        r.publish("Test Character", 8).await?;
+        for (actor, action) in [
+            (requester, Action::Execute),
+            (approver, Action::Execute),
+            (requester, Action::Cancel),
+        ] {
+            assert!(matches!(
+                advance_test(&f.service, actor, id, action).await,
+                Err(CommandError::Store(Error::NotFound))
+            ));
+        }
+        assert!(matches!(
+            advance_test(&f.service, requester, id, Action::Approve).await,
+            Err(CommandError::Store(Error::SelfApproval))
+        ));
+        assert!(f.store.get(id).await?.is_none(), "{operation}");
+        // Even past the decision checks, nothing goes out without a second person.
+        let op = f.service.command(operation)?;
+        let intent = f.service.intent(id).await?;
+        let mut tx = f.db.pool.begin().await?;
+        assert!(matches!(
+            f.service.dispatch(&mut tx, &intent, op, None, id).await,
+            Err(CommandError::Store(Error::SelfApproval))
+        ));
+        tx.rollback().await?;
+        let pending = f.service.pending(approver.account, &[operation]).await?;
+        assert_eq!(pending.iter().map(|i| i.id).collect::<Vec<_>>(), [id]);
+        assert!(f.service.reviewable(&intent, op, approver.account).await?);
+        advance_test(&f.service, approver, id, Action::Approve).await?;
+        let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+        assert_eq!(
+            request.approvals[0]["approver"],
+            json!(approver.account),
+            "{operation}"
+        );
+        assert_eq!(
+            f.service.intent(id).await?.approved_by,
+            Some(approver.account)
+        );
+    }
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// Every operation a browser can store: only the rename runs with one person,
+/// and it keeps the dry run and the step-up.
+#[test]
+fn only_the_rename_drops_the_second_person() {
+    let mut single = Vec::new();
+    for op in all_definitions() {
+        if op.minimum >= signer::RiskClass::R3 || op.name == "node.drain" {
+            assert!(requires_preview(op), "{}", op.name);
+            if !requires_second_person(op) {
+                single.push(op.name);
+            }
+        } else {
+            assert!(!requires_second_person(op), "{}", op.name);
+        }
+    }
+    assert_eq!(single, [catalog::RENAME]);
 }
 
 #[tokio::test]

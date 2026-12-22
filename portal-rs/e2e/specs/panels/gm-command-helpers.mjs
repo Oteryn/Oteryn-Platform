@@ -239,13 +239,18 @@ export async function confirm(page, receipt, subject, game, target) {
   await clickDecision(page, decision.getByRole('button'), receipt.path);
 }
 
-/** Second person: checks the Game preview, then sends the command. */
-export async function approve(reviewer, account, receipt, subject, game) {
+/** Game answers the dry run of this receipt with a preview. */
+export async function answerDryRun(receipt, subject, game) {
   const [dryRun, ...rest] = await game.poll();
   expect(rest).toEqual([]);
   expect(dryRun).toMatchObject({ dry_run: true, target: { character_id: subject.character, account_ref: subject.account } });
   expect(dryRun.request_id).not.toBe(receipt.id);
   await game.answer(dryRun, 'success');
+}
+
+/** Second person: checks the Game preview, then sends the command. */
+export async function approve(reviewer, account, receipt, subject, game) {
+  await answerDryRun(receipt, subject, game);
   await proveIdentity(reviewer, account, receipt, subject, game);
   const decision = reviewer.locator('main form:has(button[value=approve])');
   await decision.locator('[name=acknowledge]').check();

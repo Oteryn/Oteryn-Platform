@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 644 | 631 |
+| admin | 650 | 637 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
@@ -109,7 +109,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/command_receipt.html:50` · `POST /console/commands/{id}/sudo` · `password`, `totp`
 - `templates/admin/command_receipt.html:57` · `POST /console/commands/{id}` · `acknowledge`, `action`, `binding`, `code`, `confirmation`, `reason`, `receipt`, `review_digest`, `ticket_ref`
 - `templates/admin/command_receipt.html:78` · `POST /console/commands/{id}` · `acknowledge`, `action`, `approve_binding`, `confirmation`, `receipt`, `reject_binding`, `review_digest`, `reviewed_intent`, `reviewed_preview`
-- `templates/admin/command_receipt.html:99` · `POST /console/commands/{id}` · `action`
+- `templates/admin/command_receipt.html:98` · `POST /console/commands/{id}` · `acknowledge`, `action`, `binding`, `confirmation`, `receipt`, `review_digest`
+- `templates/admin/command_receipt.html:113` · `POST /console/commands/{id}` · `action`
 - `templates/admin/commands.html:37` · `POST /console/commands` · `account_ref`, `character_id`, `due_at`, `node_id`, `null.{{ field.name }}`, `operation`, `param.{{ field.name }}`, `params`, `world_id`
 - `templates/admin/commands.html:37` · `POST /console/integrity/commands` · `account_ref`, `character_id`, `due_at`, `node_id`, `null.{{ field.name }}`, `operation`, `param.{{ field.name }}`, `params`, `world_id`
 - `templates/admin/commands_typed.html:17` · `POST /console/commands/typed` · `account_ref`, `character_id`, `node_id`, `operation`, `param.{{ field.path }}`, `world_id`
