@@ -314,6 +314,7 @@ pub(super) async fn browse<A: AccountStateReader + 'static>(
     rbac::mutation_budget(&mut tx).await?;
     let table = catalog::table(&mut tx, &name, panel.reviewed).await?;
     page.at_table(&table.name);
+    page.may_manage &= table.editable();
     let mut rows = match sql::browse(&mut tx, &table, &selection, &proof.session_hash).await {
         Ok(rows) => rows,
         Err(Error::Invalid(key)) => {
@@ -385,6 +386,10 @@ async fn load_record<A>(
     rbac::mutation_budget(&mut tx).await?;
     let table = catalog::table(&mut tx, name, panel.reviewed).await?;
     page.at_table(&table.name);
+    page.may_manage &= table.editable();
+    if insert && !page.may_manage {
+        return Err(Error::Denied);
+    }
     let row = if insert {
         page.location.row_url = format!("{}/insert?lang={}", page.location.table_url, page.lang);
         None

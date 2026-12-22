@@ -469,6 +469,83 @@ async fn exercise_added_column(db: &Fixture) -> TestResult {
 }
 
 #[tokio::test]
+async fn a_table_without_listed_columns_takes_no_change() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open().await?;
+    let name = format!("unlisted_{}", db.name);
+    let result = exercise_unlisted_table(&db, &name).await;
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE IF EXISTS public.{name}")))
+        .execute(&db.root)
+        .await?;
+    db.close().await?;
+    result
+}
+
+async fn exercise_unlisted_table(db: &Fixture, name: &str) -> TestResult {
+    let listed = format!("/admin/data/{}/row?lang=en&pk.id=1&pk.shard=north", db.name);
+    let browser = confirmed(db, &listed).await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TABLE public.{name} (id int PRIMARY KEY DEFAULT 5, note text DEFAULT 'kept-fixture')"
+    )))
+    .execute(&db.root)
+    .await?;
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO public.{name} DEFAULT VALUES"
+    )))
+    .execute(&db.root)
+    .await?;
+    let table = format!("/admin/data/{name}");
+    let listing = html(browser.get(&format!("{table}?lang=en")).await?).await?;
+    assert!(!listing.contains("kept-fixture"));
+    assert!(!listing.contains(&format!("{table}/insert")));
+    // The key is masked, so the row link carries a session-bound locator.
+    let link = listing
+        .split("href=\"")
+        .filter_map(|part| part.split('"').next())
+        .find(|link| link.contains("/row?"))
+        .ok_or("missing row link")?
+        .replace("&amp;", "&")
+        .replace("&#38;", "&");
+    let record = html(browser.get(&link).await?).await?;
+    assert!(!record.contains("kept-fixture"));
+    assert!(!record.contains("confirm-table"));
+    let version: String = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT xmin::text FROM public.{name}"
+    )))
+    .fetch_one(&db.root)
+    .await?;
+    let delete = [
+        ("action", "delete"),
+        ("version", version.as_str()),
+        ("reason", "testing"),
+        ("confirm-table", name),
+    ];
+    assert_eq!(
+        browser.post(&link, &delete).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let insert = format!("{table}/insert?lang=en");
+    assert_eq!(browser.get(&insert).await?.status(), StatusCode::FORBIDDEN);
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE public.{name} ALTER COLUMN id SET DEFAULT 6"
+    )))
+    .execute(&db.root)
+    .await?;
+    assert_eq!(
+        browser
+            .post(&insert, &[("reason", "testing")])
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let ids: Vec<i32> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT id FROM public.{name}")))
+        .fetch_all(&db.root)
+        .await?;
+    assert_eq!(ids, [5]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_edit_never_overwrites_a_concurrent_change() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Fixture::open().await?;

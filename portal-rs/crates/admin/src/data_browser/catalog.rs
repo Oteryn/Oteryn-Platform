@@ -107,6 +107,13 @@ impl Table {
             .ok_or(Error::NotFound)
     }
 
+    /// A table without a reviewed column takes no edit, insert or delete.
+    pub fn editable(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| (self.reviewed)(&self.name, &column.name))
+    }
+
     pub fn masked(&self, column: &Column) -> bool {
         // The name and storage rules still apply to listed columns.
         !(self.reviewed)(&self.name, &column.name)

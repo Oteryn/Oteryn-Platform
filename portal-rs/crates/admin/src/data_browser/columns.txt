@@ -1,5 +1,6 @@
 # Columns the data browser may show and edit: `table: column ...`.
 # Any table or column that is not listed here is masked and read-only.
+# A table with no listed column also refuses inserts and deletes.
 # Add a column only after checking that it holds no credential, bearer link or
 # session material. Names matched by catalog::sensitive stay masked even if listed.
 account_backup_emails: account_id email verified_at created_at updated_at

@@ -133,6 +133,9 @@ pub(super) async fn mutate(
     rbac::mutation_budget(&mut tx).await?;
     authorize(&mut tx, authority, context).await?;
     let table = catalog::table(&mut tx, request.table, request.reviewed).await?;
+    if !table.editable() {
+        return Err(Error::Denied);
+    }
     if credentials::sudo_account(&mut *tx, &proof.session_hash).await? != Some(context.account) {
         return Err(Error::ConfirmationRequired);
     }
