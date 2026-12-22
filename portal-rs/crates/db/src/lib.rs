@@ -127,6 +127,15 @@ fn pool_options(max_connections: u32, check_after: Duration) -> PgPoolOptions {
         })
 }
 
+/// The same database and limits, with every connection tested before reuse, for
+/// a long-running loop that ends on a database error. Use it before the first query.
+pub fn tested_pool(pool: &PgPool) -> PgPool {
+    pool.options()
+        .clone()
+        .test_before_acquire(true)
+        .connect_lazy_with((*pool.connect_options()).clone())
+}
+
 /// A connection that answered just now, for work that must not be lost to one
 /// the server has already closed.
 pub async fn tested_connection(pool: &PgPool) -> Result<PoolConnection<Postgres>, sqlx::Error> {
@@ -562,10 +571,18 @@ mod tests {
         url: &str,
         check_after: Duration,
     ) -> Result<PgPool, Box<dyn std::error::Error>> {
+        let pool = pool_options(1, check_after).connect_lazy(url)?;
+        close_pooled_connection(&pool, url).await?;
+        Ok(pool)
+    }
+
+    async fn close_pooled_connection(
+        pool: &PgPool,
+        url: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let admin = PgPool::connect(url).await?;
-        let pool = pool_options(1, check_after).connect(url).await?;
         let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&pool)
+            .fetch_one(pool)
             .await?;
         tokio::time::timeout(Duration::from_secs(10), async {
             while pool.num_idle() != 1 {
@@ -586,7 +603,20 @@ mod tests {
         })
         .await??;
         admin.close().await;
-        Ok(pool)
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_tested_pool_replaces_a_recently_used_closed_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let pool = tested_pool(&pool_options(1, Duration::from_secs(3600)).connect_lazy(&url)?);
+        close_pooled_connection(&pool, &url).await?;
+        ping(&pool).await?;
+        pool.close().await;
+        Ok(())
     }
 
     #[tokio::test]
