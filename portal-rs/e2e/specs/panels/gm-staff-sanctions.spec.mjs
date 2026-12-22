@@ -12,12 +12,12 @@ const copy = {
   en: {
     title: 'Staff sanctions', permission: 'Your role does not permit this operation.',
     noBans: 'There is no ban from this panel to lift.', invalid: 'Check the target and parameters',
-    receipt: 'Game receipt', superseded: 'A newer sanction decision exists for this account.',
+    receipt: 'Game receipt', again: 'Open a new preview for confirmation and approval', superseded: 'A newer sanction decision exists for this account.',
   },
   pl: {
     title: 'Sankcje personelu', permission: 'Twoja rola nie zezwala na tę operację.',
     noBans: 'Nie ma blokady z tego panelu, którą można zdjąć.', invalid: 'Sprawdź cel i parametry',
-    receipt: 'Odpowiedź serwera gry', superseded: 'To konto ma już nowszą decyzję o sankcji.',
+    receipt: 'Odpowiedź serwera gry', again: 'Otwórz nowy podgląd do potwierdzenia i zatwierdzenia', superseded: 'To konto ma już nowszą decyzję o sankcji.',
   },
 };
 
@@ -64,9 +64,10 @@ commandTest(operations)('staff record a warning and lock a name on their own con
       await expect(page.getByRole('heading', { name: copy[lang].receipt, exact: true }).locator('+ pre'))
         .toContainText(request.params.sanction_id);
       expect(await stored(receipt.id)).toEqual([{ status: 'succeeded' }]);
-      const [admitted] = await audits(receipt.id, 'console.command.staff_admitted');
-      expect(admitted.actor).toBe(actor.id);
-      expect(admitted.after.sanction_revision).toBe(admitted.before.sanction_revision + 1);
+      expect((await audits(receipt.id, 'console.command.staff_admitted')).map(row => row.actor)).toEqual([actor.id]);
+      const [numbered] = await audits(receipt.id, 'console.command.staff_numbered');
+      expect(numbered.after.sanction_revision).toBe(numbered.before.sanction_revision + 1);
+      expect(request.params.sanction_revision).toBe(numbered.after.sanction_revision);
       expect(await audits(receipt.id, 'console.command.staff_dispatched')).toHaveLength(1);
     }
   } finally {
@@ -124,6 +125,70 @@ commandTest(operations)('a permanent ban needs a second person and can be lifted
   }
 });
 
+commandTest(operations)('only a confirmed command supersedes a waiting ban, and a refused preview can be redone @i18n', async ({
+  page, browser, commandHarness: settings,
+}, info) => {
+  const lang = info.project.metadata.locale;
+  const game = adminAgent(settings);
+  try {
+    await withReviewer(browser, settings, info, async reviewer => {
+      const subject = await ownedCharacter(settings, lang);
+      const requester = await operator(page, lang, 'game_master_senior');
+      const approver = await operator(reviewer, lang, 'game_master_senior');
+      await game.hello();
+      const counter = async () => (await query(
+        'SELECT revision::int FROM support_sanction_counters WHERE account_id=$1', [subject.account],
+      ))[0]?.revision ?? 0;
+
+      const refused = await preview(page, subject, game, 'staff.ban', 'permanent');
+      await proveIdentity(page, requester, refused, subject, game);
+      await confirm(page, refused, subject, game, subject.character);
+      const [dryRun] = await game.poll();
+      await game.answer(dryRun, 'refusal');
+      expect((await page.goto(refused.url)).status()).toBe(200);
+      const again = page.getByRole('link', { name: copy[lang].again, exact: true });
+      await expect(again).toHaveAttribute('href', subject.path);
+      await subject.refresh();
+      await game.heartbeat();
+      await again.click();
+      await expect(page.locator(form('staff.ban', 'permanent'))).toBeVisible();
+      expect(await counter()).toBe(1);
+
+      const waiting = await preview(page, subject, game, 'staff.ban', 'permanent');
+      await proveIdentity(page, requester, waiting, subject, game);
+      await confirm(page, waiting, subject, game, subject.character);
+      const [checked] = await game.poll();
+      await game.answer(checked, 'success');
+      // An abandoned preview takes no revision.
+      await preview(page, subject, game, 'staff.notation', 'record');
+      expect(await counter()).toBe(2);
+      await proveIdentity(reviewer, approver, waiting, subject, game);
+      const decision = reviewer.locator('main form:has(button[value=approve])');
+      await decision.locator('[name=acknowledge]').check();
+      await decision.locator('[name=confirmation]').fill(subject.character);
+
+      const newer = await preview(page, subject, game, 'staff.notation', 'record');
+      await proveIdentity(page, requester, newer, subject, game);
+      await confirm(page, newer, subject, game, subject.character);
+      expect(await counter()).toBe(3);
+      await game.answer(await execution(game, newer, subject, { operation: 'staff.notation' }), 'success');
+      await subject.refresh();
+      await game.heartbeat();
+      const [response] = await Promise.all([
+        reviewer.waitForResponse(candidate => candidate.request().method() === 'POST'
+          && new URL(candidate.url()).pathname === `/console/commands/${waiting.id}`),
+        decision.locator('button[value=approve]').click(),
+      ]);
+      expect(response.status()).toBe(409);
+      await expect(reviewer.locator('main')).toContainText(copy[lang].superseded);
+      expect(await stored(waiting.id)).toEqual([]);
+      expect(await game.poll()).toEqual([]);
+    });
+  } finally {
+    game.close();
+  }
+});
+
 commandTest(operations)('refusals leave nothing in the Game queue @i18n', async ({
   page, browser, commandHarness: settings,
 }, info) => {
@@ -149,17 +214,6 @@ commandTest(operations)('refusals leave nothing in the Game queue @i18n', async 
     expect(await query(
       "SELECT after->>'reason' AS reason FROM audit_log WHERE actor=$1 AND action='console.command.staff_refused'", [actor.id],
     )).toEqual(Array(4).fill({ reason: 'invalid_input' }));
-
-    // A newer decision for the account supersedes an unsent preview.
-    const older = await preview(page, subject, game, 'staff.warning', 'record');
-    await proveIdentity(page, actor, older, subject, game);
-    await preview(page, subject, game, 'staff.notation', 'record');
-    expect((await page.goto(older.url)).status()).toBe(200);
-    const decision = page.locator('main form:has(input[name=action][value=confirm])');
-    const stale = await decision.evaluate(node => Object.fromEntries(new FormData(node)));
-    const superseded = await post(page, older.path, { ...stale, code: 'RULE_BREAK', reason: 'Verified report', ticket_ref: 'CASE-42' });
-    expect(superseded.status()).toBe(409);
-    expect(await superseded.text()).toContain(copy[lang].superseded);
 
     // Support may warn but not ban.
     await withReviewer(browser, settings, info, async support => {

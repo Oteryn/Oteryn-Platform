@@ -338,7 +338,7 @@ pub(crate) const PHASE3_VERSION: i32 = 1;
 
 /// A pinned phase-3 operation. Hello and the operation allowlist know these so
 /// that an agent advertising one still registers. Only `CORRECTIONS` execute,
-/// each through its own typed form; replay selects phase-2 operations only.
+/// each through its own typed form.
 pub(super) fn phase3_operation(name: &str) -> Option<&'static GameOperation> {
     GAME_OPERATIONS
         .iter()

@@ -227,6 +227,9 @@ impl Commands {
         rbac::mutation_budget(&mut tx).await?;
         let account = staff::owner_of(&mut tx, character).await?;
         staff::authorize(self, &mut tx, context, &[account], &permissions).await?;
+        if account == context.account {
+            return Err(CommandError::Denied);
+        }
         let target = Target {
             world_id: Some(world.to_string()),
             character_id: Some(character.to_string()),
