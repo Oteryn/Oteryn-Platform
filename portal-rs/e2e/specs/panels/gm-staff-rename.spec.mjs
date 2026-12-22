@@ -5,19 +5,12 @@ import { uuid7 } from '../../game-sim-helpers.mjs';
 import { submit } from '../../helpers.mjs';
 import { query } from '../../staff-rbac-helpers.mjs';
 import {
-  approve, audits, commandTest, confirm, execution, operator, ownedCharacter, proveIdentity, publishedCharacter, stored,
-  withReviewer,
+  approve, audits, commandTest, confirm, execution, operator, ownedCharacter, projection, proveIdentity, publishedCharacter,
+  stored, withReviewer,
 } from './gm-command-helpers.mjs';
 
 const operation = 'character.rename.staff';
 const selector = `main form[action$="?operation=${operation}"]`;
-const projection = {
-  OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED: 'true',
-  OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY: 'oteryn-game-e2e',
-  OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '0',
-  PORTAL_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '0',
-  PORTAL_CHARACTER_SERVICES_FRESHNESS_SECONDS: '30',
-};
 const test = commandTest([operation], true, projection);
 const copy = {
   en: {

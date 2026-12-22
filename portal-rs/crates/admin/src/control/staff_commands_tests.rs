@@ -812,7 +812,7 @@ async fn postgres_staff_limit_reads_only_recent_audit_rows() -> TestResult {
     sqlx::query("ANALYZE audit_log").execute(&f.db.pool).await?;
     let explain = format!("EXPLAIN {}", staff::RECENT);
     let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
-        .bind(staff::ADMITTED)
+        .bind([staff::ADMITTED])
         .bind(Uuid::now_v7())
         .fetch_all(&f.db.pool)
         .await?;

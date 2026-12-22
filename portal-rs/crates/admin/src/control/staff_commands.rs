@@ -227,16 +227,28 @@ pub(super) async fn owner_of(
 
 // The statement time is stable, so the index on `created_at` bounds the scan.
 pub(super) const RECENT: &str = "SELECT count(*) FILTER (WHERE actor=$2), count(*) FROM audit_log
-     WHERE action=$1 AND created_at>statement_timestamp()-interval '1 minute'";
+     WHERE action=ANY($1) AND created_at>statement_timestamp()-interval '1 minute'";
 
-pub(super) async fn within_limits(
+/// Sanctions and corrections of one operator count together.
+const ADMISSIONS: [&str; 2] = [ADMITTED, correction::ADMITTED];
+const DISPATCHES: [&str; 2] = [DISPATCHED, correction::DISPATCHED];
+
+pub(super) async fn admission_limit(tx: &mut Tx<'_>, actor: Uuid) -> Result<(), CommandError> {
+    within_limits(tx, ADMISSIONS, actor).await
+}
+
+pub(super) async fn dispatch_limit(tx: &mut Tx<'_>, actor: Uuid) -> Result<(), CommandError> {
+    within_limits(tx, DISPATCHES, actor).await
+}
+
+async fn within_limits(
     tx: &mut Tx<'_>,
-    action: &str,
+    actions: [&str; 2],
     actor: Uuid,
 ) -> Result<(), CommandError> {
     // The RBAC fence is held, so concurrent staff commands cannot both pass.
     let (own, all): (i64, i64) = sqlx::query_as(RECENT)
-        .bind(action)
+        .bind(actions)
         .bind(actor)
         .fetch_one(&mut **tx)
         .await?;
@@ -398,7 +410,7 @@ impl Commands {
             node_id: None,
         };
         prove_owner(&mut tx, &target).await?;
-        within_limits(&mut tx, ADMITTED, context.account).await?;
+        admission_limit(&mut tx, context.account).await?;
         self.check_live_agent(&mut tx, op, &target).await?;
         let sanction = match input.sanction {
             Some(sanction) => {
@@ -513,7 +525,7 @@ impl Commands {
         op: &catalog::GameOperation,
         approver: Option<Uuid>,
     ) -> Result<(), CommandError> {
-        within_limits(tx, DISPATCHED, intent.requester).await?;
+        dispatch_limit(tx, intent.requester).await?;
         staff_audit(
             tx,
             intent.id,

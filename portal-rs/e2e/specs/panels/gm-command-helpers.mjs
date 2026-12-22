@@ -162,6 +162,15 @@ export async function ownedCharacter(settings, lang) {
   };
 }
 
+/** Settings under which the portal takes the published character state. */
+export const projection = {
+  OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED: 'true',
+  OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY: 'oteryn-game-e2e',
+  OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '0',
+  PORTAL_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '0',
+  PORTAL_CHARACTER_SERVICES_FRESHNESS_SECONDS: '30',
+};
+
 /** An owned character that Game also publishes with its exact name and revision. */
 export async function publishedCharacter(settings, lang, name, characterRevision = 8) {
   const subject = await ownedCharacter(settings, lang);
