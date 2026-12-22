@@ -1585,6 +1585,39 @@ async fn finalization_releases_former_primary_address_for_registration() -> Test
 }
 
 #[tokio::test]
+async fn a_refused_closure_releases_its_account_before_the_worker_returns() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let boundary = Arc::new(BoundaryFixture::default());
+    let service = service(&db, boundary.clone())?;
+    let termination = request(&service, account).await?;
+    db.due(termination.id).await?;
+    boundary.blocked.store(true, Ordering::SeqCst);
+    let mut rotated: OffsetDateTime =
+        sqlx::query_scalar("SELECT updated_at FROM account_terminations WHERE id=$1")
+            .bind(termination.id)
+            .fetch_one(&db.pool)
+            .await?;
+    for _ in 0..20 {
+        assert_eq!(service.run_worker(1).await?.blocked, 1);
+        let mut tx = db.pool.begin().await?;
+        let next: OffsetDateTime = sqlx::query_scalar(
+            "SELECT t.updated_at FROM account_terminations t JOIN accounts a ON a.id=t.account_id
+             WHERE t.id=$1 FOR UPDATE OF a,t NOWAIT",
+        )
+        .bind(termination.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        assert!(next > rotated, "a refused row must move to the end");
+        rotated = next;
+    }
+    boundary.blocked.store(false, Ordering::SeqCst);
+    assert_eq!(service.run_worker(1).await?.finalized, 1);
+    db.close().await
+}
+
+#[tokio::test]
 async fn contested_closure_allows_later_account_to_finalize() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let first = db.account().await?;

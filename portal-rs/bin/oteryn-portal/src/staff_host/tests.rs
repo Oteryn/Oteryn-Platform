@@ -1722,7 +1722,7 @@ async fn enroll_confirmation_totp(
         .ok_or("enrollment")?;
     let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
     let totp = totp_rs::Builder::new().with_secret(secret).build()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let now = oteryn_db::test_support::unix_seconds_early_in_totp_step().await;
     let code = totp.generate(now.saturating_sub(30)).to_string();
     let codes = mfa
         .confirm(account, "test password", &code)
