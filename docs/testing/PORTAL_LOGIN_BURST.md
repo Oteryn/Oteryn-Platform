@@ -31,8 +31,8 @@ node --test login-burst/login-burst.test.mjs
 
 Each size (50, 200, 500, 1000) runs on both paths and with two admission budgets:
 
-- **120 requests a minute**, the default. The setting is left out, as in a deployment that does not set it. The budget is shared by all players, so a burst of more than 120 gets refusals by construction and cannot meet the target.
-- **600 requests a minute**, the highest value that `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` accepts. At least 400 of 1000 players who arrive within one window are refused here too. They have to wait for the next window, which starts up to a minute after the first request. No setting lets 1000 players through in one window; that needs a change of the limit in the code.
+- **120 requests a minute**, set explicitly, as a deployment that wants a lower limit does. The budget is shared by all players, so a burst of more than 120 gets refusals by construction and cannot meet the target.
+- **600 requests a minute**, the default and the highest value that `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` accepts. The setting is left out, as in a deployment that does not set it. At least 400 of 1000 players who arrive within one window are refused here too. They have to wait for the next window, which starts up to a minute after the first request. No setting lets 1000 players through in one window; that needs a change of the limit in the code.
 
 The bursts of 50, 200 and 500 use different accounts; 1000 uses all of them again.
 

@@ -21,8 +21,8 @@ import { now } from './player.mjs';
 import { openFileLimit, ownConnections, running, sampleDatabase, sampleProcesses, servicePids } from './sampler.mjs';
 import { markdown, summarize, target } from './stats.mjs';
 
-// Undefined leaves the setting out, so the portal uses its own default of 120.
-const budgets = [{ limit: 120, setting: undefined }, { limit: 600, setting: '600' }];
+// Undefined leaves the setting out, so the portal uses its own default of 600.
+const budgets = [{ limit: 120, setting: '120' }, { limit: 600, setting: undefined }];
 // The first account of each size: only the last burst repeats the accounts of the others.
 const sizes = [{ players: 50, first: 0 }, { players: 200, first: 50 }, { players: 500, first: 250 }, { players: 1000, first: 0 }];
 const accounts = Math.max(...sizes.map(size => size.first + size.players));
