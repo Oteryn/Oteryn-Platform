@@ -12,6 +12,24 @@ const sandboxCoins = coinPackage('019a0000-0000-7000-8000-000000003001', 1234, 1
 const webhookSecret = randomBytes(32).toString('hex');
 const oauthCallback = ['https://localhost:18443/__oauth/callback'];
 
+// `authz/run.mjs all` takes over an hour per project, so each project runs in five legs of its own.
+// `matrix` and `sessions` take 40 to 50 minutes each on a hosted runner; a leg stops after 60.
+const authzSpecs = {
+  actors: ['actor-cases'],
+  access: ['browser-boundaries', 'credentials', 'package-panels', 'store-codes', 'termination', 'wiki'],
+  matrix: ['matrix'],
+  protected: ['protected'],
+  sessions: ['sessions'],
+};
+const authzAll = ['en-390', 'pl-390', 'en-1440', 'pl-1440'].flatMap(project =>
+  Object.entries(authzSpecs).map(([group, specs]) => {
+    const args = [...specs.map(spec => `authz/${spec}.spec.mjs`), '--project', project];
+    return {
+      name: `authz ${group} ${project}`, config: 'authz/all.config.mjs',
+      command: ['authz/run.mjs', 'all', ...args], args,
+    };
+  }));
+
 // A profile runs one Playwright config. Without `command` the runner starts `launch`
 // (local.mjs by default), waits for it, and passes its env.json to run.mjs. A `command`
 // starts its own stack and Playwright. `args` selects the tests; a command already
@@ -35,6 +53,7 @@ export const profiles = [
     },
   },
   { name: 'api', config: 'api/playwright.config.mjs', command: ['api/run.mjs'] },
+  ...authzAll,
   { name: 'authz unavailable', config: 'authz/checkout-unavailable.config.mjs', command: ['authz/run.mjs', 'unavailable'] },
   { name: 'authz bazaar', config: 'authz/bazaar.config.mjs', command: ['authz/run.mjs', 'bazaar'] },
   { name: 'authz gateway', config: 'authz/gateway-credentials.config.mjs', command: ['authz/run.mjs', 'gateway'] },
@@ -152,30 +171,15 @@ export const profiles = [
   { name: 'worker-jobs', config: 'worker-jobs/playwright.config.mjs', command: ['worker-jobs/run.mjs'], privateOutput: true },
 ];
 
-// Open work in issue #2002: these ten need the stack of `authz/run.mjs all`.
-const staleAuthz = 'Open in #2002: its fixtures still expect earlier answers from the portal.';
-const staleRoutes = 'Open in #2002: needs a correction in authz/generate.py and its routes.json.';
-const partlyGreen = 'Open in #2002: not yet green in all four projects.';
-
 // Spec files that this workflow does not start, by path or directory, each with its reason.
 export const notInCi = {
-  'authz/actor-cases.spec.mjs': 'Open in #2002: needs about 25 minutes per project and is green in pl-1440 only so far.',
-  'authz/browser-boundaries.spec.mjs': staleAuthz,
-  'authz/credentials.spec.mjs': partlyGreen,
-  'authz/matrix.spec.mjs': staleRoutes,
-  'authz/package-panels.spec.mjs': partlyGreen,
-  'authz/protected.spec.mjs': staleAuthz,
-  'authz/sessions.spec.mjs': staleRoutes,
-  'authz/store-codes.spec.mjs': partlyGreen,
-  'authz/termination.spec.mjs': partlyGreen,
-  'authz/wiki.spec.mjs': staleAuthz,
   'live/': 'Reads the public production site.',
   'prod/monitor.spec.mjs': 'Checks the production site; prod-synthetic-monitor.yml runs it.',
   'prod/privacy.seeded.spec.mjs': 'Needs an account seeded by hand on a running portal (prod/README.md).',
   'staging/': 'Needs the staging deployment and its test accounts.',
 };
 
-// The profiles of one leg run one after another; a leg took at most about 20 minutes locally.
+// The profiles of one leg run one after another; a leg took at most about 40 minutes locally.
 export const legs = {
   'public-flows': ['public-flows', 'collection', 'collection read-disabled', 'staff-host', 'authz gateway'],
   crawl: ['crawl', 'admin-wallet'],
@@ -185,4 +189,5 @@ export const legs = {
   expiry: ['expiry', 'worker-jobs'],
   abuse: ['abuse', 'game-reads', 'ownership'],
   authz: ['authz bazaar', 'authz unavailable', 'double-submit'],
+  ...Object.fromEntries(authzAll.map(({ name }) => [name.replaceAll(' ', '-'), [name]])),
 };

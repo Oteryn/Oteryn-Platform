@@ -26,7 +26,7 @@ QUOTED_STRING = re.compile(STRING, re.S)
 ATTRIBUTES = r'(?:#\[[^\n]*\][ \t]*\n\s*)*(?:#\[[^\n]*\][ \t]*)?'
 MODULE = re.compile(rf'(?m)^[ \t]*({ATTRIBUTES})(?:pub(?:\([^)]*\))?\s+)?mod (\w+)\s*;')
 TEST_ITEM = re.compile(
-    rf'#\[cfg\(test\)\]\s*{ATTRIBUTES}'
+    rf'#\[(?:cfg\(test\)|(?:tokio::)?test(?:\([^\n]*\))?)\]\s*{ATTRIBUTES}'
     r'(?:mod \w+\s*|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn \w+[^;{]*?)\{'
 )
 
@@ -507,6 +507,79 @@ def panel_permissions(files, file, path, method):
     return []
 
 
+def function_body(source, name, parameters=""):
+    """The body of the only function with this name whose parameters start like this."""
+    found = list(re.finditer(rf'\bfn {name}\b(?:<[^(]*>)?\(\s*{parameters}', source))
+    if len(found) != 1:
+        raise ValueError(f"expected exactly one function {name}, got {len(found)}")
+    opening = source.index("{", found[0].end())
+    depth = 1
+    for token, _, end in tokens(source, opening + 1):
+        depth += (token == "{") - (token == "}")
+        if depth == 0:
+            return source[opening + 1:end - 1]
+    raise ValueError(f"unterminated function {name}")
+
+
+def checked_permission(source, name):
+    """The first permission a service method checks, itself or in the helper it delegates to."""
+    body = function_body(source, name, r"&self,\s*context: CheckContext\b")
+    call = re.search(r'\bself\s*\.\s*(\w+)\(\s*context\s*,\s*(?:Permission::(\w+))?', body)
+    if not call:
+        raise ValueError(f"{name} checks no permission")
+    return call[2] if call[1] == "check" else checked_permission(source, call[1])
+
+
+def player_guard(files, file, method, permissions):
+    """Resolve the read alternatives and the command permissions of a player's staff page."""
+    module = str(Path(file).with_name("mod.rs"))
+    players = files[module]
+    if method == "get":
+        return {"any": list(dict.fromkeys(
+            permissions[checked_permission(players, handler)] for handler in ("account", "kick_view")))}
+    change = function_body(files[file], "change")
+    commands = section(change, r"match form\.action\.as_str\(\) \{(.*?)\n\s*_ =>")
+    arms = re.split(r'"([a-z-]+)"\s*=>', commands)
+    handlers = [(action, re.findall(r'\bs\s*\.\s*(\w+)\s*\(', arm)) for action, arm in zip(arms[1::2], arms[2::2])]
+    handlers += [(action, [handler]) for action, handler in re.findall(
+        r'if form\.action == "([a-z-]+)"[^{]*\{\s*match s\s*\.\s*(\w+)\(', change)]
+    if change.count("form.action ==") != len(handlers) - len(arms[1::2]):
+        raise ValueError("unresolved player command comparison")
+    actions = {}
+    for action, called in handlers:
+        if len(called) != 1:
+            raise ValueError(f"unresolved player command {action}")
+        actions[action] = permissions[checked_permission(players, called[0])]
+    approval = section(players, r'pub async fn approve_reset\(.*?&self.auth,\s*context,\s*&\[(.*?)\]')
+    action_all = {"approve-reset": [
+        permissions[p] for p in re.findall(r"Permission::(\w+)", approval)
+    ]}
+
+    # Two further command families name a field. Both also need the ticket permission.
+    edits = files[str(Path(file).with_name("edits.rs"))]
+    parsed = re.findall(r'"([a-z-]+)" => Some\(Self::(\w+)\)', function_body(edits, "parse"))
+    required = dict(re.findall(r'Self::(\w+) => Permission::(\w+)', function_body(edits, "permission")))
+    view = section(change, r'view_authority\s*\.check\(db, context, Permission::(\w+)\)')
+    for action, field in parsed:
+        granted = permissions[required[field]]
+        if actions.setdefault(action, granted) != granted:
+            raise ValueError(f"{action} has two permissions")
+        action_all[action] = [permissions[view]]
+
+    edit = files[str(Path(file).with_name("edit.rs"))]
+    prefix = section(change, r'form\.action\.strip_prefix\("([^"]+)"\)')
+    field_source = files["crates/identity/src/staff_account.rs"]
+    keys = dict(re.findall(r'Self::(\w+) => "([^"]+)"', function_body(field_source, "key")))
+    required = dict(re.findall(r'Field::(\w+) => Permission::(\w+)', function_body(edit, "permission")))
+    if keys.keys() != required.keys():
+        raise ValueError("player account fields and their permissions disagree")
+    view = checked_permission(edit, "edit")
+    for field, key in keys.items():
+        actions[prefix + key] = permissions[required[field]]
+        action_all[prefix + key] = [permissions[view]]
+    return {"actions": actions, "actionAll": action_all}
+
+
 def guard_for(files, file, url, method, permission, permissions):
     """Resolve listener credentials and explicit staff router boundaries."""
     group = file.removeprefix("crates/")
@@ -744,39 +817,18 @@ def guard_for(files, file, url, method, permission, permissions):
             required = section(files[file], r'async fn search.*?s.check\(context, Permission::(\w+)')
             result["all"].append(permissions[required])
         if group == "admin/src/players/http.rs" and path == "/admin/players/{id}":
-            players = files["crates/admin/src/players/mod.rs"]
-            for_read = ("account", "kick_view")
-            def player_permission(handler):
-                visibility = "" if handler.endswith("_impl") else "pub "
-                kind = section(players, rf"{visibility}async fn {handler}\(.*?self.check\(context, Permission::(\w+)")
-                return permissions[kind]
-            if method == "get":
-                result["any"] = [player_permission(handler) for handler in for_read]
-            else:
-                commands = section(files[file], r"match form\.action\.as_str\(\) \{(.*?)\n\s*_ =>")
-                arms = re.split(r'"([a-z-]+)"\s*=>', commands)
-                actions = {}
-                for action, arm in zip(arms[1::2], arms[2::2]):
-                    handlers_in_arm = re.findall(r'\bs\s*\.\s*(\w+)\s*\(', arm)
-                    if len(handlers_in_arm) != 1:
-                        raise ValueError(f"unresolved player command {action}")
-                    handler, = handlers_in_arm
-                    if handler == "attest_reset_evidence_for":
-                        handler = section(players, r'pub async fn attest_reset_evidence_for\(.*?self\.(\w+)\(')
-                    actions[action] = player_permission(handler)
-                result["actions"] = actions
-                approval = section(players, r'pub async fn approve_reset\(.*?&self.auth,\s*context,\s*&\[(.*?)\]')
-                result["actionAll"] = {"approve-reset": [
-                    permissions[p] for p in re.findall(r"Permission::(\w+)", approval)
-                ]}
+            result.update(player_guard(files, file, method, permissions))
         if group == "world/src/admin.rs":
             required = section(files[file], r'if let Err\(status\) = authorize\(&s, context, Permission::(\w+)')
             result["all"].append(permissions[required])
             if method == "post":
                 actions = section(files[file], r'let permission = match form.action.as_str\(\) \{(.*?)_ =>')
+                arms = re.findall(r'((?:"[^"]+"\s*\|\s*)*"[^"]+")\s*=>\s*Permission::(\w+)', actions)
+                if len(arms) != actions.count("=>"):
+                    raise ValueError("unresolved world action permission arm")
                 result["actions"] = {
                     action: permissions[name]
-                    for action, name in re.findall(r'"([^"]+)" => Permission::(\w+)', actions)
+                    for alternatives, name in arms for action in re.findall(r'"([^"]+)"', alternatives)
                 }
         if group == "admin/src/console/mod.rs" and path != "/console":
             feature = path.rsplit("/", 1)[1]

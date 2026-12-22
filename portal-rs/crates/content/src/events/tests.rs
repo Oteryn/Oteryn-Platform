@@ -1178,9 +1178,10 @@ async fn postgres_scheduled_event_becomes_public_at_start() {
     assert_eq!(events.load(id).await.unwrap().0.lock_version, 1);
 
     // Set the fixture's time before approval and let the database clock cross it
-    // without any later write to the schedule.
+    // without any later write to the schedule. The remaining migrations and the
+    // first round of reads have to end before it, on a busy runner too.
     let (starts_at, month): (OffsetDateTime, String) = sqlx::query_as(
-        "UPDATE events SET starts_at=statement_timestamp()+interval '5 seconds'
+        "UPDATE events SET starts_at=statement_timestamp()+interval '20 seconds'
          WHERE id=$1 RETURNING starts_at, to_char(starts_at AT TIME ZONE 'UTC', 'YYYY-MM')",
     )
     .bind(id)
