@@ -1,6 +1,7 @@
 // Many players sign in at the same moment, through the real services. See
 // docs/testing/PORTAL_LOGIN_BURST.md for what the numbers mean and what they leave out.
 import { test, expect } from '@playwright/test';
+import { SMTPServer } from 'smtp-server';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFileSync, readFileSync, writeFileSync, appendFileSync, mkdirSync } from 'node:fs';
@@ -13,6 +14,7 @@ import { withGatewayHarness } from '../harness-gateway.mjs';
 import { password } from '../helpers.mjs';
 import { fixtureDatabasePool } from '../local-database.mjs';
 import { localPostgresUrl } from '../postgres-url.mjs';
+import { mailSinkOptions } from '../support/mail-sink.mjs';
 import { uuid7 } from '../support/bazaar-game.mjs';
 import { startGame } from './game.mjs';
 import { now } from './player.mjs';
@@ -41,13 +43,19 @@ async function freePorts(count) {
   return ports;
 }
 
-// The harness passes on only the variables it knows. The deployment sets these two on the
-// services, so a launcher adds them; `exec` keeps the process id for the sampling.
-function writeLauncher(file, setting) {
+// The harness passes on only the variables it knows. The deployment sets the others on the
+// services, so a launcher adds them; `exec` keeps the process id for the sampling. The worker
+// does not start with account login on and no mail server.
+function writeLauncher(file, setting, mail) {
   const quote = value => `'${value.replaceAll("'", `'\\''`)}'`;
   writeFileSync(file, [
     '#!/bin/sh',
     'export TRUSTED_PROXIES=127.0.0.1',
+    'export SSL_CERT_FILE="$OTERYN_INTERNAL_TLS_CLIENT_CA_FILE"',
+    'export OTERYN_SMTP_HOST=localhost OTERYN_SMTP_TLS_MODE=implicit',
+    `export OTERYN_SMTP_PORT=${mail.port}`,
+    `export OTERYN_SMTP_USERNAME=${quote(mail.username)} OTERYN_SMTP_PASSWORD=${quote(mail.password)}`,
+    'export OTERYN_SMTP_FROM=portal@local.test OTERYN_MAIL_FROM=portal@local.test',
     ...setting ? [`export PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE=${setting}`] : [],
     `exec ${quote(process.env.PORTAL_E2E_BINARY)} "$@"`, '',
   ].join('\n'), { mode: 0o755 });
@@ -125,7 +133,7 @@ async function measure({ budget, path: kind, players, fleet, database, sampling,
   };
 }
 
-async function runStack({ budget, ports: [portalPort, gatewayPort], callback, secret, report, result, save }) {
+async function runStack({ budget, ports: [portalPort, gatewayPort], mail, callback, secret, report, result, save }) {
   const phases = {};
   result.phaseSeconds[budget.limit] = phases;
   const timed = async (name, work) => {
@@ -152,8 +160,15 @@ async function runStack({ budget, ports: [portalPort, gatewayPort], callback, se
     `${portalPort}=${port('public')}`, `${gatewayPort}=${port('gateway')}`,
   ]);
   const fleet = Array.from({ length: generators }, () => helper('players.mjs'));
+  const mailSink = new SMTPServer(mailSinkOptions({
+    tls: { cert: readFileSync(path.join(secrets, 'internal-server.pem')), key: readFileSync(path.join(secrets, 'internal-server.key')) },
+    secure: true, username: mail.username, password: mail.password, messages: [],
+  }));
+  // A failed delivery is retried by the worker and does not stop the measurement.
+  mailSink.on('error', () => {});
   let game;
   try {
+    await new Promise(resolve => mailSink.listen(mail.port, '127.0.0.1', resolve));
     const { pids } = await edge.answer();
     const groups = { ...Object.fromEntries(Object.entries(services).map(([role, pid]) => [role, [pid]])), edge: pids, players: fleet.map(({ pid }) => pid) };
     if (!['serve', 'worker', 'gateway'].every(role => groups[role])) throw new Error('A service process is missing');
@@ -198,6 +213,7 @@ async function runStack({ budget, ports: [portalPort, gatewayPort], callback, se
   } finally {
     game?.stop();
     for (const process of [edge, ...fleet]) process.stop();
+    mailSink.close();
     sampling.release();
     await database.end().catch(() => {});
     if (result.violations.length) keepLogs(budget, report);
@@ -226,10 +242,11 @@ test('players that start together all reach their admission', async ({}, info) =
 
   try {
     for (const budget of budgets) {
-      const ports = await freePorts(2);
+      const [mailPort, ...ports] = await freePorts(3);
+      const mail = { port: mailPort, username: 'local', password: password() };
       const secret = password();
       const binary = info.outputPath(`portal-${budget.limit}`);
-      writeLauncher(binary, budget.setting);
+      writeLauncher(binary, budget.setting, mail);
       const steps = [
         { name: 'player', entity: 'account', args: { email: 'burst-template@example.invalid', password: secret, locale: 'en' } },
         { entity: 'oauth-native-client', args: { clientId } },
@@ -239,7 +256,7 @@ test('players that start together all reach their admission', async ({}, info) =
       try {
         await withGatewayHarness({
           steps, worldId, channelId, locale: 'en', origin: `https://localhost:${ports[0]}`, binary, worker: true,
-        }, ({ callback, report }) => runStack({ budget, ports, callback, secret, report, result, save }));
+        }, ({ callback, report }) => runStack({ budget, ports, mail, callback, secret, report, result, save }));
       } catch (error) {
         // The other budget still runs, and the numbers so far are kept.
         result.violations.push(`budget ${budget.limit}: ${error.message}`);

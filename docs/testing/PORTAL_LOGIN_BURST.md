@@ -1,6 +1,6 @@
 # Portal login burst
 
-The burst test starts many players at the same moment and takes each of them through the whole Platform part of a game login. It runs the real `serve`, `worker` and `gateway` processes on a disposable PostgreSQL database. The [performance harness](PORTAL_PERF_HARNESS.md) sends requests at a fixed rate instead; this test answers what a crowd sees when a world opens.
+The burst test starts many players at the same moment and takes each of them through the whole Platform part of a game login. It runs the real `serve`, `worker` and `gateway` processes on a disposable PostgreSQL database. The [performance harness](PORTAL_PERF_HARNESS.md) sends requests at a fixed rate instead; this test answers what a crowd sees when a world opens. The notices that the worker sends go to a local mail receiver.
 
 The owner's target is 200 players at once, 95% of them through within 3 seconds for the whole path including Game, with no refusals. **The test records this target as met or not met. It does not assert it yet.** The change that reaches the target must also turn it into an assertion: `target.asserted` in the result file is `false` until then.
 
