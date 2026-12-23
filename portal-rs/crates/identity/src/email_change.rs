@@ -710,7 +710,9 @@ impl Service {
         if !self.ready() || !valid_token(token) {
             return Ok(Outcome::Refused);
         }
-        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        // The caller counted this attempt; start on a connection that answers now.
+        let mut tx = oteryn_db::begin_tested(&self.pool).await?;
+        oteryn_db::transaction::arm_mutation_budget(&mut tx).await?;
         let id: Option<(Uuid, String, bool, Uuid)> = sqlx::query_as("SELECT account_id,CASE WHEN $2 THEN old_email ELSE new_email END,kind='primary',id FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1)").bind(token_hash(token)).bind(revert).fetch_optional(&mut *tx).await?;
         let Some((account, address, primary, change)) = id else {
             return Ok(Outcome::Refused);

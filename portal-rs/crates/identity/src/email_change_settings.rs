@@ -83,12 +83,13 @@ impl Service {
             return Ok(Outcome::Refused);
         }
         let account = actor.account;
+        // The caller counted this attempt; start on a connection that answers now.
         let hash: Option<String> = sqlx::query_scalar(
             "SELECT password_hash FROM accounts WHERE id=$1 AND status='active'
                AND email_verified_at IS NOT NULL",
         )
         .bind(account)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *oteryn_db::tested_connection(&self.pool).await?)
         .await?;
         let Some(hash) = hash else {
             return Ok(Outcome::Refused);

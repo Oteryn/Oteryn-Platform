@@ -152,6 +152,8 @@ services:
         required: false
     cpus: 0.125
     mem_limit: 256m
+    # The worker exits when it loses the database; start it again.
+    restart: on-failure
     command: [worker]
   sample-feed:
     <<: *confined

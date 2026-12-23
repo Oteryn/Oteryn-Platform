@@ -231,7 +231,24 @@ impl Sessions {
     }
     /// Observe only an actual successful login response, before releasing its cookie.
     /// Account locking makes first-device detection deterministic under concurrent logins.
+    /// One session has at most one record, so a closed connection repeats the
+    /// attempt even when the first commit gave no answer.
     pub async fn record_login(&self, actor: &Actor) -> Result<()> {
+        let Err(error) = self.try_record_login(actor).await else {
+            return Ok(());
+        };
+        let reconnected = match error.downcast_ref::<sqlx::Error>() {
+            Some(error) => oteryn_db::reconnected(&self.pool, error).await,
+            None => false,
+        };
+        if reconnected {
+            self.try_record_login(actor).await
+        } else {
+            Err(error)
+        }
+    }
+
+    async fn try_record_login(&self, actor: &Actor) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         self.record_login_in(&mut tx, actor).await?;
         tx.commit().await?;

@@ -1592,3 +1592,173 @@ async fn postgres_localized_legacy_email_recovery_renews_and_confirms() -> TestR
     drop(presence);
     db.close().await
 }
+
+async fn charged(pool: &PgPool, policy: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT max(count)::bigint FROM web_rate_limits WHERE limiter_name=$1")
+        .bind(policy)
+        .fetch_one(pool)
+        .await
+}
+
+/// The waiting connections close when an attempt is counted. Its proof is still
+/// checked, and it is counted once.
+#[tokio::test]
+async fn postgres_closed_connection_does_not_lose_a_counted_email_recovery() -> TestResult {
+    use oteryn_db::test_support::{
+        ConnectionLoss, connections_lost, lose_connections, untested_pool,
+    };
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = database::Database::open_ready().await? else {
+        return Ok(());
+    };
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'old@example.invalid',$2,'active','en',now())").bind(account).bind(oteryn_identity::password::hash("test-password")?).execute(&db.pool).await?;
+    let mut keys = oteryn_identity::recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled = oteryn_identity::recovery_key::Enabled(true);
+    let key = keys.generate(account, "test-password").await?;
+    keys.confirm(account, "test-password", &key).await?;
+    let pool = untested_pool(&db.pool).await?;
+    let service = Service {
+        pool: pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
+            pool.clone(),
+            [9; 32],
+        ))),
+    };
+    let app = test_router(service, SessionLayer::new(pool.clone()));
+    let path = "/en/email-change/recover";
+    let response = app.clone().oneshot(req("GET", path, "", "")?).await?;
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("empty cookie")?
+        .to_owned();
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .ok_or("missing CSRF")?;
+    let form = serde_urlencoded::to_string([
+        ("_csrf", csrf),
+        ("current_email", "old@example.invalid"),
+        ("email", "new@example.invalid"),
+        ("email_confirmation", "new@example.invalid"),
+        ("proof", key.as_str()),
+    ])?;
+    // The source-wide budget is charged first and the address second.
+    lose_connections(
+        &pool,
+        ConnectionLoss::Waiting,
+        2,
+        "AFTER INSERT OR UPDATE ON web_rate_limits FOR EACH ROW
+         WHEN (NEW.limiter_name='identity-recovery-key-use')",
+    )
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(req("POST", path, &cookie, &form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(connections_lost(&pool, 2).await?);
+    assert_eq!(
+        charged(&db.pool, "identity-recovery-key-use").await?,
+        Some(1)
+    );
+    let mail: String = sqlx::query_scalar(
+        "SELECT body FROM account_email_change_mail WHERE recipient='new@example.invalid'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let token = mail.rsplit('/').next().ok_or("missing token")?;
+
+    lose_connections(
+        &pool,
+        ConnectionLoss::Waiting,
+        1,
+        "AFTER INSERT OR UPDATE ON web_rate_limits FOR EACH ROW
+         WHEN (NEW.limiter_name='identity-email-token')",
+    )
+    .await?;
+    let response = app
+        .oneshot(req(
+            "POST",
+            &format!("/en/email-change/confirm/{token}"),
+            &cookie,
+            &format!("_csrf={csrf}"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(connections_lost(&pool, 1).await?);
+    assert_eq!(charged(&db.pool, "identity-email-token").await?, Some(1));
+    let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(email, "new@example.invalid");
+    pool.close().await;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_closed_connection_does_not_lose_a_counted_email_cancellation() -> TestResult {
+    use oteryn_db::test_support::{
+        ConnectionLoss, connections_lost, lose_connections, untested_pool,
+    };
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = database::Database::open_ready().await? else {
+        return Ok(());
+    };
+    let (account, cookie, csrf, proof) =
+        email_owner(&db.pool, "owner@example.invalid", 'a').await?;
+    let (change, _) = legacy_pending(
+        &db.pool,
+        account,
+        "owner@example.invalid",
+        "blocked@example.invalid",
+        "primary",
+    )
+    .await?;
+    let pool = untested_pool(&db.pool).await?;
+    let service = Service {
+        pool: pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
+            pool.clone(),
+            [9; 32],
+        ))),
+    };
+    let app = test_router(service, SessionLayer::new(pool.clone()));
+    lose_connections(
+        &pool,
+        ConnectionLoss::Waiting,
+        1,
+        "AFTER INSERT OR UPDATE ON web_rate_limits FOR EACH ROW
+         WHEN (NEW.limiter_name='identity-email-change')",
+    )
+    .await?;
+    let response = app
+        .oneshot(req(
+            "POST",
+            "/en/account/security/email/manage",
+            &cookie,
+            &owner_action(&csrf, "cancel", &change.to_string(), &proof)?,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(connections_lost(&pool, 1).await?);
+    assert_eq!(charged(&db.pool, "identity-email-change").await?, Some(1));
+    let cancelled: bool = sqlx::query_scalar(
+        "SELECT cancelled_at IS NOT NULL FROM account_email_changes WHERE id=$1",
+    )
+    .bind(change)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(cancelled);
+    pool.close().await;
+    db.close().await
+}

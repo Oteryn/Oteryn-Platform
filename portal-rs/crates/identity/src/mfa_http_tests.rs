@@ -3915,30 +3915,38 @@ fn browser_cookie<'a>(
         .ok_or_else(|| format!("missing {name} cookie").into())
 }
 
+/// Sign-in with MFA is configured from the environment, so `test` runs its body
+/// in a child process that carries it. Returns whether this is the child.
+fn configured_login_child(test: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_TEST_CLOSED_CONNECTION_LOGIN_CHILD";
+    if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+        return Ok(false);
+    }
+    if std::env::var_os(CHILD).is_some() {
+        return Ok(true);
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test])
+        .env(CHILD, "1")
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
+        .env("OTERYN_ACCOUNT_MFA", "true")
+        .env("OTERYN_MFA_KEY", "07".repeat(32))
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(false)
+}
+
 #[tokio::test]
 async fn postgres_closed_connection_is_not_a_login_attempt()
 -> Result<(), Box<dyn std::error::Error>> {
-    const CHILD: &str = "OTERYN_TEST_CLOSED_CONNECTION_LOGIN_CHILD";
-    if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
-        return Ok(());
-    }
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "mfa_http::tests::postgres_closed_connection_is_not_a_login_attempt",
-            ])
-            .env(CHILD, "1")
-            .env("OTERYN_ACCOUNT_LOGIN", "true")
-            .env("OTERYN_ACCOUNT_MFA", "true")
-            .env("OTERYN_MFA_KEY", "07".repeat(32))
-            .output()?;
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !configured_login_child(
+        "mfa_http::tests::postgres_closed_connection_is_not_a_login_attempt",
+    )? {
         return Ok(());
     }
     let db = database::Database::open()
@@ -3951,5 +3959,175 @@ async fn postgres_closed_connection_is_not_a_login_attempt()
     )
     .await?;
     crate::login_http::tests::closed_connection_is_no_attempt(&db.pool, app).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_closed_connection_keeps_the_rotated_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    if !configured_login_child(
+        "mfa_http::tests::postgres_closed_connection_keeps_the_rotated_session",
+    )? {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = oteryn_db::test_support::untested_pool(&db.pool).await?;
+    let app = configured(
+        crate::login_http::configured_router(pool.clone()),
+        pool.clone(),
+        None,
+    )
+    .await?;
+    crate::login_http::tests::rotated_session_reaches_the_browser(&pool, app).await?;
+    pool.close().await;
+    db.close().await
+}
+
+async fn charged(pool: &PgPool, policy: NamedPolicy) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(sum(count),0)::bigint FROM web_rate_limits WHERE limiter_name=$1",
+    )
+    .bind(policy.name())
+    .fetch_one(pool)
+    .await
+}
+
+/// The waiting connections close when an attempt is counted. Its code is still
+/// checked, and it is counted once.
+#[tokio::test]
+async fn postgres_closed_connection_does_not_lose_a_counted_challenge()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{body, cookie, csrf, location, request};
+    use oteryn_db::test_support::{
+        ConnectionLoss, connections_lost, lose_connections, untested_pool,
+    };
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = untested_pool(&db.pool).await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let (id, codes) = enroll_browser_account(&db, &mfa).await?;
+    let app = compose(
+        Router::new(),
+        pool.clone(),
+        mfa,
+        SessionLayer::new(pool.clone()),
+        false,
+    );
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let form = format!(
+        "_csrf={}&email=browser%40example.test&password=test+password",
+        csrf(&body(response).await?)?
+    );
+    let response = app
+        .clone()
+        .oneshot(request("POST", "/en/login", &guest, &form)?)
+        .await?;
+    let path = "/en/mfa/challenge";
+    assert_eq!(location(&response)?, path);
+    let pending = browser_cookie(&response, session::COOKIE_NAME)?.to_owned();
+    let response = app
+        .clone()
+        .oneshot(request("GET", path, &pending, "")?)
+        .await?;
+    let token = csrf(&body(response).await?)?.to_owned();
+    let policy = NamedPolicy::IdentityMfaChallengeIdentity;
+    for (attempts, code, accepted) in [(1, "wrong", false), (2, codes[0].as_str(), true)] {
+        lose_connections(
+            &pool,
+            ConnectionLoss::Waiting,
+            1,
+            "AFTER INSERT OR UPDATE ON web_rate_limits FOR EACH ROW
+             WHEN (NEW.limiter_name='identity-mfa-challenge-identity')",
+        )
+        .await?;
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                path,
+                &pending,
+                &format!("_csrf={token}&code={code}"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(connections_lost(&pool, 1).await?);
+        assert_eq!(charged(&pool, policy).await?, attempts);
+        let state: (i64, bool) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mfa.refused'),
+                    EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(state, (1, accepted));
+    }
+    pool.close().await;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_closed_connection_does_not_lose_a_counted_mfa_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{body, cookie, csrf, request};
+    use oteryn_db::test_support::{
+        ConnectionLoss, connections_lost, lose_connections, untested_pool,
+    };
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = untested_pool(&db.pool).await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let (id, _) = enroll_browser_account(&db, &mfa).await?;
+    let mut keys = oteryn_identity::recovery_key::RecoveryKeys::new(pool.clone());
+    keys.enabled = oteryn_identity::recovery_key::Enabled(true);
+    let key = keys.generate(id, "test password").await?;
+    keys.confirm(id, "test password", &key).await?;
+    let app = compose(
+        Router::new(),
+        pool.clone(),
+        mfa.clone(),
+        SessionLayer::new(pool.clone()),
+        false,
+    )
+    .layer(Extension(FeatureFlags::from([RECOVERY_FEATURE.into()])));
+    let path = "/en/mfa/disable";
+    let response = app.clone().oneshot(request("GET", path, "", "")?).await?;
+    let guest = cookie(&response)?;
+    let token = csrf(&body(response).await?)?.to_owned();
+    for (attempts, proof, enrolled) in [(1, "wrong", true), (2, key.as_str(), false)] {
+        lose_connections(
+            &pool,
+            ConnectionLoss::Waiting,
+            1,
+            "AFTER INSERT OR UPDATE ON web_rate_limits FOR EACH ROW
+             WHEN (NEW.limiter_name='identity-recovery-key-use')",
+        )
+        .await?;
+        let form = serde_urlencoded::to_string([
+            ("_csrf", token.as_str()),
+            ("email", "browser@example.test"),
+            ("recovery_key", proof),
+        ])?;
+        let response = app
+            .clone()
+            .oneshot(request("POST", path, &guest, &form)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(connections_lost(&pool, 1).await?);
+        assert_eq!(
+            charged(&pool, NamedPolicy::IdentityRecoveryKeyUse).await?,
+            attempts
+        );
+        assert_eq!(mfa.enrolled(id).await?, enrolled);
+    }
+    pool.close().await;
     db.close().await
 }

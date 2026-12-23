@@ -151,6 +151,14 @@ pub async fn tested_connection(pool: &PgPool) -> Result<PoolConnection<Postgres>
     pool.acquire().await
 }
 
+/// [`PgPool::begin`] on a [`tested_connection`]. The transaction owns the
+/// connection, so commit and rollback return it to the pool.
+pub async fn begin_tested(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
+    sqlx::Transaction::begin(tested_connection(pool).await?, None).await
+}
+
 /// The server closed the connection or is restarting: the statement has no
 /// answer, and a new attempt on another connection can succeed.
 pub fn connection_lost(error: &sqlx::Error) -> bool {
@@ -161,6 +169,13 @@ pub fn connection_lost(error: &sqlx::Error) -> bool {
             .is_some_and(|code| code.starts_with("08") || code.starts_with("57P0")),
         _ => false,
     }
+}
+
+/// Whether work that failed with `error` may run again: its connection was lost
+/// and the database answers now. The closed connections waiting in the pool are
+/// discarded first. Only for work that is safe to repeat after an unknown result.
+pub async fn reconnected(pool: &PgPool, error: &sqlx::Error) -> bool {
+    connection_lost(error) && tested_connection(pool).await.is_ok()
 }
 
 /// Run database work within one acquisition and execution deadline, then
@@ -656,6 +671,39 @@ mod tests {
         let mut connection = tested_connection(&pool).await?;
         sqlx::query("SELECT 1").execute(&mut *connection).await?;
         drop(connection);
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_tested_transaction_replaces_a_closed_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let pool = pool_with_closed_connection(&url, Duration::from_secs(3600)).await?;
+        let mut tx = begin_tested(&pool).await?;
+        sqlx::query("SELECT 1").execute(&mut *tx).await?;
+        tx.commit().await?;
+        // The only connection is back in the pool.
+        ping(&pool).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_repeatable_work_runs_again_after_a_closed_connection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let pool = pool_with_closed_connection(&url, Duration::from_secs(3600)).await?;
+        let Err(lost) = ping(&pool).await else {
+            return Err("the closed connection answered".into());
+        };
+        assert!(reconnected(&pool, &lost).await);
+        ping(&pool).await?;
+        assert!(!reconnected(&pool, &sqlx::Error::RowNotFound).await);
         pool.close().await;
         Ok(())
     }

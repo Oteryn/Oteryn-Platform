@@ -1,10 +1,12 @@
 //! `SERVICE` units: `OTERYN_V2_STORE_SERVICE_KIND_AMENDMENT_2026-12-22.md`.
 use super::*;
+use crate::catalog::Offer;
 use crate::delivery::{
     Delivery, ServiceRefundError, ServiceRefundPaid, ServiceRefundRefusal, ServiceReversal,
 };
 use oteryn_characters::commands::services as commands;
 use oteryn_wallet::MAX_BALANCE;
+use std::collections::BTreeMap;
 
 const CHARACTER: &str = "0192b6a0-4c00-7000-8000-000000000201";
 const WORLD: &str = "0192b6a0-4c00-7000-8000-000000000301";
@@ -16,6 +18,19 @@ const WILDCARDS: &str = "store:prey-wildcards-20";
 const PRICE: i64 = 250;
 const NEW_PRICE: i64 = 400;
 const FUNDS: i64 = 10_000;
+/// Game's published price list, byte for byte. `SOURCE.md` beside it names the commit.
+const PINNED: &[u8] =
+    include_bytes!("../tests/fixtures/game-platform-catalogue/platform-catalogue.json");
+/// The offers of section 1 of the amendment: key prefix and number of offers.
+const GROUPS: [(&str, usize); 7] = [
+    ("store:blessing:", 8),
+    ("store:hireling:", 15),
+    ("store:xp-boost-", 5),
+    ("store:prey-wildcards-", 2),
+    ("store:permanent-prey-slot", 1),
+    ("store:charm-expansion", 1),
+    ("store:character-", 2),
+];
 
 fn contract(name: &str) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2203,5 +2218,106 @@ async fn portal_command_and_store_change_race_to_one_winner() {
         let sold = shop.db.count("store_orders").await - orders;
         assert_eq!(sold, i64::from(store_first));
     }
+    shop.db.finish().await;
+}
+
+#[test]
+fn pinned_game_price_list_holds_the_services_of_the_amendment() {
+    let catalog = Catalog::parse(PINNED).unwrap();
+    assert_eq!(catalog.canonical_bytes(), PINNED);
+    assert_eq!(catalog.revision(), hex::encode(Sha256::digest(PINNED)));
+    let mut found = BTreeMap::new();
+    for offer in catalog.offers() {
+        let key = offer.offer_key.as_str();
+        assert!(offer.has_supported_grants(), "{key}");
+        // No offer of section 1 is left under its old kind.
+        assert!(!offer.is_outdated_service(), "{key}");
+        if !offer.is_service() {
+            continue;
+        }
+        let (group, _) = GROUPS
+            .iter()
+            .find(|(prefix, _)| key.starts_with(prefix))
+            .unwrap_or_else(|| panic!("{key} is not in section 1"));
+        *found.entry(*group).or_insert(0) += 1;
+        let grant = offer.units[0].grant_key.as_str();
+        match *group {
+            "store:blessing:" => {
+                assert!(
+                    grant.starts_with("store-blessing:oteryn:blessing."),
+                    "{key}"
+                );
+            }
+            "store:permanent-prey-slot" => assert_eq!(grant, "permanent-prey-slot"),
+            "store:charm-expansion" => assert_eq!(grant, "charm-expansion"),
+            _ => assert_eq!(grant, key),
+        }
+    }
+    assert_eq!(found, BTreeMap::from(GROUPS));
+}
+
+/// Key and price of the first offer of the list that `wanted` picks.
+fn first_offer(catalog: &Catalog, wanted: impl Fn(&Offer) -> bool) -> (String, i64) {
+    let offer = catalog.offers().iter().find(|offer| wanted(offer)).unwrap();
+    (offer.offer_key.clone(), offer.unit_price.parse().unwrap())
+}
+
+#[tokio::test]
+async fn pinned_game_price_list_sells_each_service_group() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let settings = kinds(&["ITEM", "COSMETIC", "SERVICE"]);
+    let Some(mut shop) = Shop::open(settings).await else {
+        return;
+    };
+    let catalog = Catalog::parse(PINNED).unwrap();
+    let store = CatalogStore::new(shop.db.pool.clone(), CatalogFlags { enabled: true });
+    let actor = uuid(ACCOUNT).unwrap();
+    // Neither an imported revision that is not active nor an unknown one sells.
+    shop.revision = store.import(PINNED, actor, &TestAccounts).await.unwrap();
+    assert_eq!(shop.revision, catalog.revision());
+    let (key, price) = first_offer(&catalog, |offer| offer.is_service());
+    let early = change(&shop.request(&key), "unit_price", text(price));
+    let unknown = change(&unique(&early), "catalog_revision", text("0".repeat(64)));
+    for request in [&early, &unknown] {
+        assert_eq!(shop.result(request).await, "STALE_QUOTE");
+    }
+    assert_eq!(shop.db.count("store_orders").await, 0);
+    assert_eq!(shop.db.count("wallet_operations").await, 1);
+
+    shop.sell(PINNED).await;
+    let mut paid = 0;
+    for (group, _) in GROUPS {
+        let (key, price) = first_offer(&catalog, |offer| {
+            offer.is_service() && offer.offer_key.starts_with(group)
+        });
+        let request = change(&shop.request(&key), "unit_price", text(price));
+        let bytes = shop.service.purchase(&request).await.unwrap();
+        let answer = value(&bytes);
+        assert_eq!(string(&answer, "result"), "ACCEPTED", "{key}");
+        // A retry gets the stored answer and pays nothing more.
+        assert_eq!(shop.service.purchase(&request).await.unwrap(), bytes);
+        let operation = uuid(string(&array(&answer, "units")[0], "delivery_operation_id")).unwrap();
+        let intent = value(&shop.intent(operation).await);
+        assert_eq!(string(&intent, "unit_kind"), "SERVICE", "{key}");
+        assert_eq!(string(&intent, "offer_key"), key);
+        assert_eq!(string(&intent, "catalog_revision"), shop.revision);
+        paid += price;
+    }
+    for product in ["oteryn.store.outfit_unlock", "oteryn.store.mount_unlock"] {
+        let (key, price) = first_offer(&catalog, |offer| {
+            offer
+                .units
+                .iter()
+                .any(|unit| unit.unit_kind == "COSMETIC" && unit.product_id == product)
+        });
+        let request = change(&shop.request(&key), "unit_price", text(price));
+        assert_eq!(shop.result(&request).await, "PURCHASE_DISABLED", "{key}");
+    }
+    let balance = shop.db.wallet().balance(actor).await.unwrap();
+    assert_eq!(balance.available, FUNDS - paid);
+    assert_eq!(
+        shop.db.count("store_orders").await,
+        i64::try_from(GROUPS.len()).unwrap()
+    );
     shop.db.finish().await;
 }

@@ -419,12 +419,12 @@ async fn observe_login(State(pool): State<PgPool>, request: Request, next: Next)
     let Some(hash) = hash else {
         return response;
     };
-    let account: Result<Option<uuid::Uuid>, _> = sqlx::query_scalar(
-        "SELECT account_id FROM web_sessions WHERE id_hash=$1 AND account_id IS NOT NULL",
-    )
-    .bind(&hash)
-    .fetch_optional(&pool)
-    .await;
+    let account = match signed_in_account(&pool, &hash).await {
+        Err(error) if oteryn_db::reconnected(&pool, &error).await => {
+            signed_in_account(&pool, &hash).await
+        }
+        account => account,
+    };
     let result = match account {
         Ok(Some(account)) => {
             Sessions { pool: pool.clone() }
@@ -452,6 +452,15 @@ async fn observe_login(State(pool): State<PgPool>, request: Request, next: Next)
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     response
+}
+
+async fn signed_in_account(pool: &PgPool, hash: &[u8]) -> Result<Option<uuid::Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT account_id FROM web_sessions WHERE id_hash=$1 AND account_id IS NOT NULL",
+    )
+    .bind(hash)
+    .fetch_optional(pool)
+    .await
 }
 
 pub fn delivery(

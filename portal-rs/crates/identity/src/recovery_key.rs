@@ -138,11 +138,12 @@ impl RecoveryKeys {
         current: &str,
         argon2: &Argon2Slot,
     ) -> Result<String, Error> {
+        // The caller counted this attempt; start on a connection that answers now.
         let hash: Option<String> = sqlx::query_scalar(
             "SELECT password_hash FROM accounts WHERE id=$1 AND status IN ('active','pending_verification')",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *oteryn_db::tested_connection(&self.pool).await?)
         .await?;
         let hash = hash.ok_or(Error::Rejected)?;
         let current = current.to_owned();
@@ -348,6 +349,9 @@ impl RecoveryKeys {
             return Err(Error::InvalidInput);
         }
         validate_key(raw)?;
+        // The caller counted this attempt. Discard closed connections now, so the
+        // reads below do not lose it before the key is checked.
+        drop(oteryn_db::tested_connection(&self.pool).await?);
         // Check every well-formed request before any account read or transaction.
         crate::breach::check(&self.breach, new_password)
             .await
