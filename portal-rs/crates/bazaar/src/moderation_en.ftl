@@ -59,3 +59,6 @@ listing-state-expired = Expired
 invalidation-history = Approved invalidation history
 invalidation-superseded-history = Superseded invalidation history
 invalidation-next = More pending requests
+seller-profile = Seller profile
+insufficient-coins = You do not have enough coins to feature this listing. Nothing was charged.
+coins-pending = Your coins cannot be spent yet. Nothing was charged.

@@ -373,6 +373,15 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
                 Err(Error::IdempotencyConflict)
             };
         }
+        // The promotion ID keys the debit; it cannot pay for a second listing.
+        let used: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE id=$1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if used {
+            return Err(Error::IdempotencyConflict);
+        }
         if !self.can_feature(&mut tx, listing, state).await? {
             return Err(Error::Denied);
         }

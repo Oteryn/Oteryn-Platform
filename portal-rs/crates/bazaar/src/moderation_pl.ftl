@@ -59,3 +59,6 @@ listing-state-expired = Wygasła
 invalidation-history = Historia zatwierdzonych unieważnień
 invalidation-superseded-history = Historia nieaktualnych wniosków o unieważnienie
 invalidation-next = Więcej oczekujących wniosków
+seller-profile = Profil sprzedającego
+insufficient-coins = Masz za mało coinów, aby wyróżnić tę ofertę. Nic nie pobrano.
+coins-pending = Nie możesz jeszcze wydać tych coinów. Nic nie pobrano.

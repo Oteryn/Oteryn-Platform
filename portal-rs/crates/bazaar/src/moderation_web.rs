@@ -4,12 +4,13 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{DefaultBodyLimit, Path, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use fluent_bundle::{FluentBundle, FluentResource};
+use oteryn_characters::profile::authority::Authority as CharacterAuthority;
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use std::sync::Arc;
 
@@ -66,35 +67,53 @@ pub fn configured_router(pool: PgPool, runtime: Option<crate::game::runtime::Run
     configured_router_from(pool, runtime, &|key| std::env::var(key).ok())
 }
 
-#[derive(Clone, Copy)]
+/// The moderation surfaces enabled by configuration. Every flag needs the exact
+/// value `true`; profiles and promotions also need moderation.
+#[derive(Clone)]
 pub(crate) struct Reporting {
     enabled: bool,
+    profiles: Option<CharacterAuthority>,
+    promotions: bool,
+    wallet: bool,
 }
 
 impl Reporting {
-    pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+    pub(crate) fn from_lookup(pool: &PgPool, lookup: &dyn Fn(&str) -> Option<String>) -> Self {
+        let on = |key: &str| lookup(key).as_deref() == Some("true");
+        let enabled = on("OTERYN_BAZAAR_MODERATION");
         Self {
-            enabled: lookup("OTERYN_BAZAAR_MODERATION").as_deref() == Some("true"),
+            enabled,
+            profiles: (enabled && on("OTERYN_BAZAAR_PROFILES"))
+                .then(|| CharacterAuthority::configured(pool.clone())),
+            promotions: enabled && on("OTERYN_BAZAAR_PROMOTIONS"),
+            wallet: on("OTERYN_WALLET_ENABLED"),
         }
     }
 
-    fn accounts(self) -> crate::game::PlatformAccounts {
+    /// Replaces the environment-configured profile authority in tests.
+    #[cfg(test)]
+    pub(crate) fn with_characters(mut self, characters: CharacterAuthority) -> Self {
+        self.profiles = self.profiles.map(|_| characters);
+        self
+    }
+
+    fn accounts(&self) -> crate::game::PlatformAccounts {
         crate::game::PlatformAccounts {
             enabled: self.enabled,
             session_hash: None,
         }
     }
 
-    fn flags(self) -> Flags {
+    fn flags(&self) -> Flags {
         Flags {
             enabled: self.enabled,
-            public_profiles: false,
-            promotions: false,
+            public_profiles: self.profiles.is_some(),
+            promotions: self.promotions,
         }
     }
 
     pub(crate) async fn allows_link(
-        self,
+        &self,
         pool: PgPool,
         runtime: &crate::game::runtime::Runtime,
         actor: Uuid,
@@ -112,6 +131,51 @@ impl Reporting {
             .await
             .is_ok()
     }
+
+    /// The listing's seller, only while their public profile shows this listing.
+    pub(crate) async fn seller_link(
+        &self,
+        runtime: &crate::game::runtime::Runtime,
+        listing: Uuid,
+    ) -> Option<Uuid> {
+        let characters = self.profiles.clone()?;
+        let owner: Uuid = sqlx::query_scalar("SELECT owner FROM bazaar_listings WHERE id=$1")
+            .bind(listing)
+            .fetch_optional(&runtime.pool)
+            .await
+            .ok()??;
+        Moderation::new(
+            runtime.pool.clone(),
+            self.accounts(),
+            runtime.seller_views(Some(characters)),
+            PendingIntegration,
+            self.flags(),
+        )
+        .seller(owner)
+        .await
+        .ok()?
+        .listings
+        .iter()
+        .any(|l| l.id == listing)
+        .then_some(owner)
+    }
+
+    /// Whether this listing carries the paid badge.
+    pub(crate) async fn featured(&self, pool: &PgPool, listing: Uuid) -> bool {
+        self.promotions
+            && sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE listing_id=$1)",
+            )
+            .bind(listing)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Whether to link an owner to the checkout; the checkout itself decides.
+    pub(crate) fn offers_featuring(&self, featured: bool) -> bool {
+        self.promotions && self.wallet && !featured
+    }
 }
 
 pub(crate) fn configured_router_from(
@@ -122,17 +186,21 @@ pub(crate) fn configured_router_from(
     let Some(runtime) = runtime else {
         return Router::new();
     };
-    let reporting = Reporting::from_lookup(lookup);
-    let flags = Flags {
-        promotions: lookup("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Some("true"),
-        ..reporting.flags()
-    };
+    let reporting = Reporting::from_lookup(&pool, lookup);
+    configured_router_with(pool, &runtime, reporting)
+}
+
+pub(crate) fn configured_router_with(
+    pool: PgPool,
+    runtime: &crate::game::runtime::Runtime,
+    reporting: Reporting,
+) -> Router {
     router(
         pool,
         reporting.accounts(),
-        runtime,
-        PendingIntegration,
-        flags,
+        runtime.seller_views(reporting.profiles.clone()),
+        runtime.promotion_ledger(reporting.wallet),
+        reporting.flags(),
     )
 }
 
@@ -193,13 +261,12 @@ mod configured_tests {
     }
 }
 
-pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedger + 'static>(
-    pool: PgPool,
-    accounts: A,
-    views: V,
-    ledger: L,
-    flags: Flags,
-) -> Router {
+pub fn router<A, V, L>(pool: PgPool, accounts: A, views: V, ledger: L, flags: Flags) -> Router
+where
+    A: Accounts + Clone + 'static,
+    V: PublicViews + Clone + 'static,
+    L: PromotionLedger + Clone + 'static,
+{
     if !flags.enabled {
         return Router::new();
     }
@@ -260,7 +327,7 @@ async fn no_store(req: axum::extract::Request, next: middleware::Next) -> Respon
 #[derive(Template)]
 #[template(
     source = r#"<!doctype html><html lang="{{ locale.0 }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ self.text("bazaar") }} · Oteryn</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ self.text("bazaar") }}</h1>
-{% if let Some(p) = profile %}<h2>{{ p.character_name }}</h2><p>{{ self.text("joined") }}: {{ p.joined }}</p><p>{{ self.text("completed") }}: {{ p.completed_transactions }}</p><h2>{{ self.text("active") }}</h2><ul class="op-stack">{% for l in p.listings %}<li><a href="/{{ locale.0 }}/bazaar/{{ l.id }}">{{ l.title }}</a>{% if l.featured %} <span class="op-badge">{{ self.text("featured") }}</span>{% endif %}</li>{% endfor %}</ul>{% else %}
+{% if let Some(n) = notice %}<p role="alert">{{ self.text(n) }}</p>{% elif let Some(p) = profile %}<h2>{{ p.character_name }}</h2><p>{{ self.text("joined") }}: {{ p.joined }}</p><p>{{ self.text("completed") }}: {{ p.completed_transactions }}</p><h2>{{ self.text("active") }}</h2><ul class="op-stack">{% for l in p.listings %}<li><a href="/{{ locale.0 }}/bazaar/{{ l.id }}">{{ l.title }}</a>{% if l.featured %} <span class="op-badge">{{ self.text("featured") }}</span>{% endif %}</li>{% endfor %}</ul>{% else %}
 <h2>{{ self.text(action) }}</h2><form method="post" class="op-panel op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ id }}">
 {% if action == "report" %}<label for="category">{{ self.text("category") }}</label><select class="op-input" id="category" name="category" required><option value="fraud">{{ self.text("fraud") }}</option><option value="inappropriate">{{ self.text("inappropriate") }}</option><option value="other">{{ self.text("other") }}</option></select><label for="detail">{{ self.text("detail") }}</label><textarea class="op-input" id="detail" name="detail" minlength="10" maxlength="{{ MAX_REPORT_DETAIL_CHARS }}" required></textarea>{% else %}<p>{{ self.text("promotion-help") }}</p>{% if let Some(q) = quote %}<p>{{ self.text("promotion-price") }}: {{ q.amount }}</p><input type="hidden" name="fee_revision" value="{{ q.revision }}"><input type="hidden" name="amount" value="{{ q.amount }}">{% endif %}{% endif %}<button type="submit" class="op-button">{{ self.text(action) }}</button></form>{% endif %}</main></body></html>"#,
     ext = "html"
@@ -272,6 +339,7 @@ struct Page {
     csrf: String,
     id: Uuid,
     action: &'static str,
+    notice: Option<&'static str>,
 }
 impl Page {
     fn text(&self, key: &str) -> String {
@@ -285,10 +353,15 @@ impl Page {
 }
 async fn seller<A: Accounts, V: PublicViews, L: PromotionLedger>(
     State(api): State<Arc<Moderation<A, V, L>>>,
-    Path((lang, id)): Path<(String, Uuid)>,
+    Path((lang, id)): Path<(String, String)>,
 ) -> Result<Response, StatusCode> {
     let locale = Locale::parse(&lang)?;
-    let profile = api.seller(id).await.map_err(status)?;
+    // A malformed identifier names no seller.
+    let id = Uuid::parse_str(&id).map_err(|_| StatusCode::NOT_FOUND)?;
+    let profile = api.seller(id).await.map_err(|error| match error {
+        Error::InvalidInput => StatusCode::NOT_FOUND,
+        error => status(error),
+    })?;
     Page {
         locale,
         profile: Some(profile),
@@ -296,6 +369,7 @@ async fn seller<A: Accounts, V: PublicViews, L: PromotionLedger>(
         csrf: String::new(),
         id: Uuid::nil(),
         action: "",
+        notice: None,
     }
     .response()
 }
@@ -320,6 +394,7 @@ async fn form(
         csrf,
         id: Uuid::now_v7(),
         action,
+        notice: None,
     }
     .response()
 }
@@ -335,16 +410,33 @@ async fn report_form<A: Accounts, V: PublicViews, L: PromotionLedger>(
     api.reportable(actor, listing).await.map_err(status)?;
     form(lang, session, "report", None).await
 }
-async fn promotion_form<A: Accounts, V: PublicViews, L: PromotionLedger>(
+/// Binds step-up evidence to the session that sent this request.
+fn bound<A: Accounts + Clone, V: Clone, L: Clone>(
+    api: &Moderation<A, V, L>,
+    headers: &HeaderMap,
+) -> Moderation<A, V, L> {
+    let mut api = api.clone();
+    if let Ok(hash) = crate::game::runtime::browser_session_hash(headers)
+        && let Some(accounts) = api.accounts.for_session(hash)
+    {
+        api.accounts = accounts;
+    }
+    api
+}
+async fn promotion_form<A: Accounts + Clone, V: PublicViews + Clone, L: PromotionLedger + Clone>(
     State(api): State<Arc<Moderation<A, V, L>>>,
     Path((lang, listing)): Path<(String, Uuid)>,
     Extension(session): Extension<BrowserSession>,
+    headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     Locale::parse(&lang)?;
     let Some(actor) = session.account_id().await else {
         return Ok(Redirect::to(&format!("/{lang}/login")).into_response());
     };
-    let quote = api.promotion_quote(actor, listing).await.map_err(status)?;
+    let quote = bound(&api, &headers)
+        .promotion_quote(actor, listing)
+        .await
+        .map_err(status)?;
     form(lang, session, "promote", Some(quote)).await
 }
 #[derive(Deserialize)]
@@ -384,26 +476,46 @@ async fn report<A: Accounts, V: PublicViews, L: PromotionLedger>(
     .map_err(status)?;
     Ok(Redirect::to(&format!("/{lang}/bazaar/{listing}")).into_response())
 }
-async fn promote<A: Accounts, V: PublicViews, L: PromotionLedger>(
+async fn promote<A: Accounts + Clone, V: PublicViews + Clone, L: PromotionLedger + Clone>(
     State(api): State<Arc<Moderation<A, V, L>>>,
     Path((lang, listing)): Path<(String, Uuid)>,
     Extension(session): Extension<BrowserSession>,
+    headers: HeaderMap,
     Form(input): Form<Input>,
 ) -> Result<Response, StatusCode> {
-    Locale::parse(&lang)?;
+    let locale = Locale::parse(&lang)?;
     let actor = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    api.promote_with_session(
-        actor,
-        listing,
-        input.id,
-        PromotionQuote {
-            revision: input.fee_revision.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
-            amount: input.amount.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
-        },
-        Some(&session),
-    )
-    .await
-    .map_err(status)?;
+    let outcome = bound(&api, &headers)
+        .promote_with_session(
+            actor,
+            listing,
+            input.id,
+            PromotionQuote {
+                revision: input.fee_revision.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+                amount: input.amount.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+            },
+            Some(&session),
+        )
+        .await;
+    let notice = match outcome {
+        Ok(()) => None,
+        Err(Error::InsufficientFunds) => Some("insufficient-coins"),
+        Err(Error::CoinsPendingMaturity) => Some("coins-pending"),
+        Err(error) => return Err(status(error)),
+    };
+    if notice.is_some() {
+        let page = Page {
+            locale,
+            profile: None,
+            quote: None,
+            csrf: String::new(),
+            id: Uuid::nil(),
+            action: "",
+            notice,
+        }
+        .response()?;
+        return Ok((StatusCode::CONFLICT, page).into_response());
+    }
     Ok(Redirect::to(&format!("/{lang}/bazaar/{listing}")).into_response())
 }
 
@@ -458,6 +570,7 @@ mod tests {
                     csrf: "fixture-token".into(),
                     id: Uuid::now_v7(),
                     action,
+                    notice: None,
                 }
                 .render()
                 .unwrap();
