@@ -121,6 +121,7 @@ async fn open_command(connection: &mut PgConnection, host_id: &str) -> Result<bo
 }
 
 /// A staff request. `confirmation` is the node identifier typed for `start`.
+#[derive(Debug)]
 pub struct Request<'a> {
     pub action: Action,
     pub reason: &'a str,
@@ -439,7 +440,7 @@ pub async fn receive(pool: &PgPool, settings: &Settings, bytes: &[u8]) -> Result
     Ok(())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Debug, sqlx::FromRow)]
 pub struct HistoryRow {
     pub verb: String,
     pub reason: String,
@@ -450,6 +451,7 @@ pub struct HistoryRow {
     pub error: Option<String>,
 }
 
+#[derive(Debug)]
 pub struct Overview {
     /// State and age in seconds from the newest receipt, if it is still fresh.
     pub observed: Option<(String, i64)>,
