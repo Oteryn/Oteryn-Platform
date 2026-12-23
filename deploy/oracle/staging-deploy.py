@@ -22,6 +22,7 @@ import tempfile
 import time
 import tomllib
 import urllib.request
+import uuid
 
 from portal_assets import STATIC_PATHS
 
@@ -127,7 +128,10 @@ MAIL_TLS_RECEIPT = 'mail-tls-renewed'
 # Features this stack cannot finish stay off:
 # - Bazaar needs its own Game peer, keys and fence files.
 # - The Store refuses services with coin maturity or coin operation
-#   authorization on. Sandbox refunds and staff commerce need coin maturity.
+#   authorization on. Coin refunds need coin maturity, so refunds stay off;
+#   the other staff commerce actions do not read it.
+# - Game login history and the collection journal read need the Game progress
+#   feed, and analytics ingest needs its Game peer.
 # - Sex change is sold through the Store, not as a free portal service.
 OFF = (
     'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
@@ -135,9 +139,9 @@ OFF = (
     'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED',
     'OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED', 'PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY',
     'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED', 'OTERYN_COINS_V2_WIRE',
-    'OTERYN_STORE_ENABLED', 'OTERYN_REFUNDS_ENABLED',
-    'OTERYN_ADMIN_COMMERCE', 'OTERYN_BAZAAR_ENABLED', 'OTERYN_BAZAAR_MODERATION', 'OTERYN_BAZAAR_PROFILES',
-    'OTERYN_BAZAAR_PROMOTIONS', 'OTERYN_GAME_WORLD_EVENT_GUILD_SEASON',
+    'OTERYN_REFUNDS_ENABLED', 'OTERYN_COLLECTION_JOURNAL_READ_ENABLED',
+    'OTERYN_ADMIN_ANALYTICS_INGEST', 'OTERYN_BAZAAR_ENABLED', 'OTERYN_BAZAAR_MODERATION', 'OTERYN_BAZAAR_PROFILES',
+    'OTERYN_BAZAAR_PROMOTIONS',
     'OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED', 'PORTAL_GAME_RESTORE_NOTICE_ENABLED',
     'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED', 'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED',
     'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED',
@@ -228,6 +232,20 @@ CHARACTER_KEYS = frozenset((
     'OTERYN_NATIVE_TLS_MAX_CONNECTIONS',
     *STORE_GAME_KEYS, STORE_KINDS,
 ))
+# Admin-agent transport (ADMIN_CONTROL.md). These keys reach only the services
+# that use them, never the portal.env that every service shares.
+ADMIN_CONTROL = 'PORTAL_ADMIN_CONTROL_ENABLED'
+ADMIN_AGENTS = 'PORTAL_ADMIN_CONTROL_AGENTS_JSON'
+ADMIN_OPERATIONS = 'PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS'
+ADMIN_CATALOG_READS = 'PORTAL_ADMIN_CONTROL_CATALOG_READS'
+ADMIN_LOST_AFTER = 'PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS'
+ADMIN_SIGNER_FILE = 'PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE'
+ADMIN_SIGNER_ID = 'PORTAL_ADMIN_CONTROL_SIGNER_KEY_ID'
+ADMIN_SIGNER_NOT_BEFORE = 'PORTAL_ADMIN_CONTROL_SIGNER_NOT_BEFORE'
+ADMIN_SIGNER_NOT_AFTER = 'PORTAL_ADMIN_CONTROL_SIGNER_NOT_AFTER'
+ADMIN_CONTROL_KEYS = (ADMIN_CONTROL, ADMIN_AGENTS, ADMIN_OPERATIONS, ADMIN_CATALOG_READS,
+                      ADMIN_SIGNER_FILE, ADMIN_SIGNER_ID, ADMIN_SIGNER_NOT_BEFORE,
+                      ADMIN_SIGNER_NOT_AFTER, ADMIN_LOST_AFTER)
 # The deployed staging profile keeps the read-only public features. Sales run
 # on SANDBOX_SALES_FLAGS; the Game side comes only from the host file.
 PUBLIC_FLAGS = (
@@ -259,6 +277,30 @@ ADMIN_FLAGS = (
     'OTERYN_ADMIN_PANEL', 'OTERYN_ADMIN_PLAYERS', 'OTERYN_ADMIN_PLAYER_CHARACTERS',
     'OTERYN_ADMIN_CONSOLE', 'OTERYN_ADMIN_CONTROL', 'OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED',
 )
+# Finished features that need no Game side, switched on for a test host only
+# (owner decision). A host that also holds production state gets them as false.
+TEST_HOST_FLAGS = (
+    'OTERYN_ACCOUNT_CONSENTS_ENABLED', 'OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED',
+    # The device page appears only once the host file also turns on
+    # OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED.
+    'OTERYN_PANEL_NATIVE_DEVICES_ENABLED', 'OTERYN_PANEL_STORE_ORDERS_ENABLED',
+    'PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED', 'OTERYN_PLAYERDATA_JOURNAL_EXPORT_ENABLED',
+    'PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED',
+)
+# The same for staff; like ADMIN_FLAGS they stay off without a staff host.
+TEST_HOST_ADMIN_FLAGS = (
+    'OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED', 'OTERYN_ADMIN_PRIVILEGED_GRANTS',
+    # Analytics shows its unavailable state while ingest is off.
+    'OTERYN_ADMIN_ANALYTICS_PRESENT', 'OTERYN_ADMIN_COMMERCE',
+    'OTERYN_PANEL_PAYMENTS_ENABLED', 'OTERYN_PANEL_STORE_CATALOG_ENABLED',
+)
+# A mode, not a boolean: any value other than read or write is off.
+DATA_BROWSER = 'OTERYN_ADMIN_DATA_BROWSER'
+INTEGRITY_FLAGS = 'OTERYN_ADMIN_INTEGRITY_FLAGS'
+# The staff panel's dummy payment provider, keyed by a file made on each deploy.
+# Only the two serving containers get the file and the setting that names it.
+COMMERCE_COMPOSE = 'commerce.compose.json'
+COMMERCE_KEY = 'commerce-test-provider.key'
 STAFF_ROLES = (
     'platform_admin', 'security_admin', 'content_editor', 'moderator', 'support', 'operations',
     'game_admin', 'game_analyst', 'game_dba', 'game_master_senior', 'game_operator',
@@ -756,7 +798,7 @@ def character_services_environment():
                 key, separator, value = line.partition('=')
                 if not separator or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
                     raise Refusal(f'{name}: expected KEY=VALUE on line {number}')
-                if key not in CHARACTER_KEYS:
+                if key not in CHARACTER_KEYS and key not in ADMIN_CONTROL_KEYS:
                     raise Refusal(f'{name}: key {key} is not allowed')
                 if key in values:
                     raise Refusal(f'{name}: duplicate key {key}')
@@ -999,10 +1041,10 @@ def character_identities(values):
                 yield key, identity
 
 
-def require_distinct_identities(values):
+def require_distinct_identities(values, others=()):
     # One wrong or shared identity switches off every internal route.
     seen = {}
-    for key, identity in character_identities(values):
+    for key, identity in (*character_identities(values), *others):
         if not valid_dns_san(identity):
             raise Refusal(f'character-services.env: each identity in {key} must be one DNS name')
         if identity.lower() in seen:
@@ -1014,6 +1056,42 @@ def require_authority(values, key):
     """The portal's `authority_valid` rule; it rejects anything else without a clear error."""
     if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[key]):
         raise Refusal(f'character-services.env: invalid value for {key}')
+
+
+def require_oauth_clients(values):
+    """The portal finishes a game login only for a canonical RFC 4122 UUID client id."""
+    raw = values.get('PORTAL_OAUTH_CONFIG')
+    if raw is None:
+        return
+    try:
+        identifiers = [client['client_id'] for client in json.loads(raw).get('clients', [])]
+        valid = all(canonical_uuid(value) and uuid.UUID(value).version in range(1, 9)
+                    for value in identifiers)
+    except (ValueError, AttributeError, KeyError, TypeError):
+        valid = False
+    if not valid:
+        raise Refusal('character-services.env: PORTAL_OAUTH_CONFIG needs JSON clients whose '
+                      'client_id is a lowercase RFC 4122 UUID, version 1 to 8')
+
+
+def commerce_provider(directory, test_host):
+    """Writes a new test payment provider key and its overlay, or removes both."""
+    overlay, path = directory / COMMERCE_COMPOSE, directory / COMMERCE_KEY
+    overlay.unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+    if not test_host:
+        return []
+    key = random_hex_key()
+    write(path, key)
+    # The portal reads it as its own user and refuses a wider mode.
+    path.chmod(0o400)
+    if os.geteuid() == 0:
+        os.chown(path, 10001, 10001)
+    service = {'secrets': [COMMERCE_KEY], 'environment': {
+        'OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE': f'/run/secrets/{COMMERCE_KEY}'}}
+    write(overlay, json.dumps({'secrets': {COMMERCE_KEY: {'file': f'./{COMMERCE_KEY}'}},
+                               'services': {'portal': service, 'portal-public': service}}) + '\n')
+    return [key]
 
 
 def require_character_creation(values):
@@ -1044,6 +1122,130 @@ def require_character_creation(values):
     require_distinct_identities(values)
     if not json.loads(values[COMMAND_IDENTITIES]):
         raise Refusal(f'character-services.env: {COMMAND_IDENTITIES} needs at least one identity')
+
+
+def admin_refusal(key, problem):
+    return Refusal(f'character-services.env: {key} {problem}')
+
+
+def current_window(not_before, not_after):
+    # The portal's half-open validity window: not_before <= now < not_after.
+    return (type(not_before) is int and type(not_after) is int
+            and 0 <= not_before <= time.time() < not_after < 2**63)
+
+
+def closed_object(value, members):
+    return isinstance(value, dict) and set(value) == set(members)
+
+
+def canonical_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def require_admin_agent(agent):
+    """One entry of the agents array, as portal-rs reads it; its identity is a DNS SAN only."""
+    if not closed_object(agent, ('cn', 'identity', 'allowed_worlds', 'allowed_nodes', 'result_key')):
+        raise admin_refusal(ADMIN_AGENTS, 'needs exactly cn, identity, allowed_worlds, allowed_nodes '
+                            'and result_key in each agent')
+    if not isinstance(agent['cn'], str) or not re.fullmatch(
+            r'oteryn-admin-agent/[A-Za-z0-9_.-]{1,128}', agent['cn']):
+        raise admin_refusal(ADMIN_AGENTS, 'needs cn as oteryn-admin-agent/<agent_id>')
+    identity = agent['identity']
+    if (not closed_object(identity, ('san',)) or not isinstance(identity['san'], str)
+            or not valid_dns_san(identity['san'])):
+        raise admin_refusal(ADMIN_AGENTS, 'needs identity as {"san": "<one DNS name>"}')
+    worlds, nodes = agent['allowed_worlds'], agent['allowed_nodes']
+    if not isinstance(worlds, list) or not all(map(canonical_uuid, worlds)):
+        raise admin_refusal(ADMIN_AGENTS, 'needs allowed_worlds as an array of lowercase UUIDs')
+    if not isinstance(nodes, list) or not all(isinstance(node, str) and node for node in nodes):
+        raise admin_refusal(ADMIN_AGENTS, 'needs allowed_nodes as an array of node identifiers')
+    result = agent['result_key']
+    if not closed_object(result, ('public_key', 'not_before', 'not_after')):
+        raise admin_refusal(ADMIN_AGENTS, 'needs result_key with public_key, not_before and not_after')
+    # 32 bytes as unpadded base64url; the last character carries four bits.
+    if not isinstance(result['public_key'], str) or not re.fullmatch(
+            r'[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]', result['public_key']):
+        raise admin_refusal(ADMIN_AGENTS, 'needs a 32-byte unpadded base64url public_key')
+    if not current_window(result['not_before'], result['not_after']):
+        raise admin_refusal(ADMIN_AGENTS, 'needs a current result_key window in Unix seconds')
+
+
+def require_admin_agents(raw):
+    """Returns the SAN of every configured agent."""
+    try:
+        agents = json.loads(raw, object_pairs_hook=distinct_members)
+    except (ValueError, RecursionError):
+        agents = None
+    if not isinstance(agents, list) or not agents:
+        raise admin_refusal(ADMIN_AGENTS, 'must be a nonempty JSON array without duplicate names')
+    for agent in agents:
+        require_admin_agent(agent)
+    if len({agent['cn'] for agent in agents}) != len(agents):
+        raise admin_refusal(ADMIN_AGENTS, 'repeats a cn')
+    return [agent['identity']['san'] for agent in agents]
+
+
+def require_admin_operations(raw):
+    # Only the shape: the portal checks each name against its catalogue.
+    try:
+        names = json.loads(raw)
+    except (ValueError, RecursionError):
+        names = None
+    if (not isinstance(names, list)
+            or not all(isinstance(name, str) and re.fullmatch(r'[a-z0-9_]+(\.[a-z0-9_]+)+', name)
+                       for name in names)
+            or len(set(names)) != len(names)):
+        raise admin_refusal(ADMIN_OPERATIONS, 'must be a JSON array of distinct operation names')
+
+
+def admin_control(control, character, listener):
+    """Adds the admin-agent transport to the staff portal, and only its flag to the worker."""
+    enabled = control.get(ADMIN_CONTROL, 'false')
+    if enabled not in ('true', 'false'):
+        raise admin_refusal(ADMIN_CONTROL, 'must be true or false')
+    if enabled == 'false':
+        return
+    require_test_host(ADMIN_CONTROL)
+    require_character_keys(control, ADMIN_CONTROL_KEYS)
+    require_character_keys(character, (CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES))
+    # The portal mounts the agent routes only where the staff panel is on.
+    if not admin_origin(public_origin()):
+        raise admin_refusal(ADMIN_CONTROL, 'needs the staff panel: the file admin-origin')
+    sans = require_admin_agents(control[ADMIN_AGENTS])
+    require_distinct_identities(character, [(ADMIN_AGENTS, san) for san in sans])
+    if not re.fullmatch(r'platform-admin-signer-[0-9]+', control[ADMIN_SIGNER_ID]):
+        raise admin_refusal(ADMIN_SIGNER_ID, 'must be platform-admin-signer-<number>')
+    window = []
+    for key in (ADMIN_SIGNER_NOT_BEFORE, ADMIN_SIGNER_NOT_AFTER):
+        if not re.fullmatch(r'[0-9]{1,12}', control[key]):
+            raise admin_refusal(key, 'must be Unix seconds')
+        window.append(int(control[key]))
+    if not current_window(*window):
+        raise admin_refusal(ADMIN_SIGNER_NOT_AFTER, 'and _NOT_BEFORE need a current signer window')
+    require_admin_operations(control[ADMIN_OPERATIONS])
+    if control[ADMIN_CATALOG_READS] not in ('true', 'false'):
+        raise admin_refusal(ADMIN_CATALOG_READS, 'must be true or false')
+    if not re.fullmatch(r'[1-9][0-9]{0,8}', control[ADMIN_LOST_AFTER]):
+        raise admin_refusal(ADMIN_LOST_AFTER, 'must be positive whole seconds')
+    mount = character_mount_file(control, ADMIN_SIGNER_FILE, private=True)
+    # The portal reads a raw seed. Its size comes from metadata; it is never opened here.
+    if staging_character_metadata(Path(mount['source']), ADMIN_SIGNER_FILE).st_size != 32:
+        raise admin_refusal(ADMIN_SIGNER_FILE, 'must hold a raw 32-byte Ed25519 seed')
+    services = listener['services']
+    portal = services['portal-public']
+    if mount['target'] in [other['target'] for other in portal['volumes']]:
+        raise Refusal('character-services mount paths must be distinct')
+    portal['volumes'] = [*portal['volumes'], mount]
+    # Compose interpolates "$" in an overlay.
+    portal.setdefault('environment', {}).update(
+        {key: value.replace('$', '$$') for key, value in control.items()})
+    # Account flags from integrity rules need control, so they switch on with it.
+    portal['environment'][INTEGRITY_FLAGS] = 'true'
+    services.setdefault('worker', {}).setdefault('environment', {}).update(
+        {ADMIN_CONTROL: 'true', INTEGRITY_FLAGS: 'true'})
 
 
 def store_kinds(values):
@@ -1331,12 +1533,15 @@ def configure(directory, sha):
     if state and state['state'] == 'complete' and not (ROOT / 'test-accounts.json').exists():
         raise Refusal('test-accounts.json is missing for the kept database')
     character = character_services_environment()
+    control = {key: character.pop(key) for key in ADMIN_CONTROL_KEYS if key in character}
     listener = character_compose(character)
     require_character_creation(character)
+    require_oauth_clients(character)
     if edge:
         edge_attachment(character, listener)
     if tunnel:
         host_tunnel(listener)
+    admin_control(control, character, listener)
     store, catalogue, store_status = store_profile(character)
     write(directory / STORE_STATUS, store_status + '\n')
     catalogue_path = directory / STORE_CATALOG
@@ -1380,6 +1585,12 @@ def configure(directory, sha):
     portal.update({f'OTERYN_ACCOUNT_{flag}': 'true' for flag in ACCOUNT_FLAGS})
     portal.update({flag: 'true' for flag in PUBLIC_FLAGS + ADMIN_FLAGS})
     portal['OTERYN_ADMIN_HOST'] = ORIGIN.split('://', 1)[1]
+    test_host = not os.path.lexists(PRODUCTION_STATE)
+    portal.update(dict.fromkeys(TEST_HOST_FLAGS + TEST_HOST_ADMIN_FLAGS, str(test_host).lower()))
+    portal[DATA_BROWSER] = 'write' if test_host else 'off'
+    if test_host:
+        portal.update(dict.fromkeys((
+            'OTERYN_ADMIN_ANALYTICS_AUTHORITY', 'OTERYN_ADMIN_ANALYTICS_PRIVACY'), 'staging-sample'))
     portal.update({
         'PORTAL_WORLDS_FRESHNESS_SECONDS': '120',
         'PORTAL_WORLD_ENABLED': '1', 'PORTAL_ATLAS_DELIVERY_ENABLED': '1',
@@ -1416,13 +1627,19 @@ def configure(directory, sha):
     # on the admin host, or no staff panel at all.
     staff = dict.fromkeys(ADMIN_FLAGS, 'true' if admin else 'false')
     staff['OTERYN_ADMIN_HOST'] = admin.split('://', 1)[1] if admin else ''
+    staff.update(dict.fromkeys(TEST_HOST_ADMIN_FLAGS, str(bool(admin) and test_host).lower()))
+    staff[DATA_BROWSER] = 'write' if admin and test_host else 'off'
     env_file(directory, 'public.env', {
         **staff,
         'OTERYN_PUBLIC_ORIGIN': origin,
         'OTERYN_WEBAUTHN_RP_ID': host.split(':', 1)[0],
         'OTERYN_NOTIFY_UNSUBSCRIBE_URL': f'{origin}/en/unsubscribe',
     })
-    env_file(directory, 'worker.env', {'OTERYN_PUBLIC_ORIGIN': origin})
+    # No worker job reads these; its file overrides the inherited portal.env.
+    env_file(directory, 'worker.env', {
+        **dict.fromkeys(TEST_HOST_FLAGS + TEST_HOST_ADMIN_FLAGS, 'false'), DATA_BROWSER: 'off',
+        'OTERYN_PUBLIC_ORIGIN': origin,
+    })
     env_file(directory, 'browser-postgres.env', {
         'POSTGRES_USER': 'portal', 'POSTGRES_DB': 'postgres', 'POSTGRES_PASSWORD': browser_password,
     })
@@ -1440,6 +1657,8 @@ def configure(directory, sha):
                  portal['OTERYN_NOTIFY_UNSUBSCRIBE_KEY'], portal['OTERYN_SHOP_TEST_PAYMENT_KEY']]
     sensitive.extend(value for entry in accounts.values() for value in entry.values())
     sensitive.extend(character.values())
+    sensitive.extend(control.values())
+    sensitive.extend(commerce_provider(directory, test_host))
     return smtp_password, test_password, accounts, sensitive
 
 
@@ -1449,6 +1668,9 @@ def compose(directory, *args, qualification=False, **kwargs):
     overlay = directory / CHARACTER_COMPOSE
     if not qualification and overlay.is_file():
         files.extend(['-f', str(overlay)])
+    commerce = directory / COMMERCE_COMPOSE
+    if not qualification and commerce.is_file():
+        files.extend(['-f', str(commerce)])
     limits = directory / LIMITS_COMPOSE
     if not qualification and limits.is_file():
         files.extend(['-f', str(limits)])
@@ -1767,7 +1989,8 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     compose(prepared, 'down', '--remove-orphans', '--timeout', '15',
             env={'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
     # Optional files that the new configuration omits must not survive a replay.
-    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV, STORE_CATALOG, LIMITS_COMPOSE, KEEP_DATABASE):
+    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV, STORE_CATALOG, LIMITS_COMPOSE, KEEP_DATABASE,
+                 COMMERCE_COMPOSE, COMMERCE_KEY):
         if not (prepared / name).exists():
             (directory / name).unlink(missing_ok=True)
     for path in prepared.iterdir():

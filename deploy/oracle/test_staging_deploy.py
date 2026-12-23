@@ -43,6 +43,10 @@ class StagingDeploy(unittest.TestCase):
         architecture = patch.object(self.staging, 'host_architecture', return_value='arm64')
         architecture.start()
         self.addCleanup(architecture.stop)
+        # A test host unless a test says otherwise, whatever this machine holds.
+        production = patch.object(self.staging, 'PRODUCTION_STATE', self.root / 'no-production-state')
+        production.start()
+        self.addCleanup(production.stop)
 
     def cli(self, argv, capture=False, *, ssh=False):
         with patch.object(self.staging.os, 'geteuid', return_value=0), \
@@ -1484,7 +1488,7 @@ class StagingDeploy(unittest.TestCase):
         portal = (self.root / 'portal.env').read_bytes()
         self.assertIn(f'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN={staging.ORIGIN}', portal.decode().splitlines())
         digest = hashlib.sha256(portal).hexdigest()
-        self.assertEqual(digest, '2ca51b81d2c3302e26fcc2792a50a88e76a4bb774459261de18b9f3a9cdafa65')
+        self.assertEqual(digest, '6b2e4c9130ee76439b82ebcbd8de0d83b31510334dc2d5f309a73bbd23d53fe8')
         self.assertFalse((self.root / staging.CHARACTER_COMPOSE).exists())
 
     def test_character_file_applies_values_and_redacts_them(self):
@@ -1606,8 +1610,8 @@ class StagingDeploy(unittest.TestCase):
                 self.assertNotIn('hidden-fixture-value', str(error.exception))
                 self.assertFalse((self.root / 'portal.env').exists())
 
-    def rendered(self):
-        return dict(line.split('=', 1) for line in (self.root / 'portal.env').read_text().splitlines())
+    def rendered(self, name='portal.env'):
+        return dict(line.split('=', 1) for line in (self.root / name).read_text().splitlines())
 
     def test_sandbox_sales_run_without_host_files(self):
         staging = self.staging
@@ -1621,7 +1625,7 @@ class StagingDeploy(unittest.TestCase):
                      'OTERYN_SEASON_PASS_REWARDS_ENABLED', 'OTERYN_PREMIUM_ENABLED'):
             self.assertEqual(portal[flag], 'true', flag)
         for flag in ('OTERYN_BAZAAR_ENABLED', 'OTERYN_REFUNDS_ENABLED',
-                     'OTERYN_ADMIN_COMMERCE', 'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED',
+                     'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED',
                      'OTERYN_COINS_V2_WIRE', 'OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED',
                      'PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY',
                      'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED',
@@ -1639,6 +1643,92 @@ class StagingDeploy(unittest.TestCase):
         for path in self.root.glob('*.env'):
             if path.name != 'portal.env':
                 self.assertNotIn(key, path.read_text())
+
+    def test_finished_features_switch_on_for_a_test_host_only(self):
+        staging = self.staging
+        flags = staging.TEST_HOST_FLAGS + staging.TEST_HOST_ADMIN_FLAGS
+        self.assertFalse(set(flags) & set(staging.OFF))
+        analytics = ('OTERYN_ADMIN_ANALYTICS_AUTHORITY', 'OTERYN_ADMIN_ANALYTICS_PRIVACY')
+        production = self.root / 'production-state'
+        production.mkdir()
+        for test_host in (True, False):
+            (self.root / 'admin-origin').write_text('https://staging-admin.example.com\n')
+            with self.subTest(test_host=test_host), \
+                    patch.object(staging, 'PRODUCTION_STATE',
+                                 self.root / 'none' if test_host else production):
+                *_, sensitive = staging.configure(self.root, SHA)
+                portal, public = self.rendered(), self.rendered('public.env')
+                for env in (portal, public):
+                    for flag in staging.TEST_HOST_ADMIN_FLAGS:
+                        self.assertEqual(env[flag], str(test_host).lower(), flag)
+                    self.assertEqual(env['OTERYN_ADMIN_DATA_BROWSER'], 'write' if test_host else 'off')
+                for flag in staging.TEST_HOST_FLAGS:
+                    self.assertEqual(portal[flag], str(test_host).lower(), flag)
+                self.assertEqual([portal.get(key) for key in analytics],
+                                 ['staging-sample' if test_host else None] * 2)
+                self.assertEqual(portal['OTERYN_ADMIN_ANALYTICS_INGEST'], 'false')
+                worker = self.rendered('worker.env')
+                for flag in flags:
+                    self.assertEqual(worker[flag], 'false', flag)
+                self.assertEqual(worker['OTERYN_ADMIN_DATA_BROWSER'], 'off')
+                self.assertNotIn('OTERYN_ADMIN_INTEGRITY_FLAGS', portal)
+                overlay = self.root / staging.COMMERCE_COMPOSE
+                key = self.root / staging.COMMERCE_KEY
+                self.assertEqual((overlay.exists(), key.exists()), (test_host, test_host))
+                if not test_host:
+                    continue
+                self.assertRegex(key.read_text(), r'^[0-9a-f]{64}$')
+                self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o400)
+                if os.geteuid() == 0:
+                    self.assertEqual(key.stat().st_uid, 10001)
+                self.assertIn(key.read_text(), sensitive)
+                # Only the two serving containers get the key and the setting naming it.
+                content = json.loads(overlay.read_text())
+                self.assertEqual(set(content['services']), {'portal', 'portal-public'})
+                for name in ('portal.env', 'public.env', 'worker.env'):
+                    self.assertNotIn('TEST_PROVIDER_KEY_FILE', (self.root / name).read_text())
+                for service in content['services'].values():
+                    self.assertEqual(service['secrets'], [staging.COMMERCE_KEY])
+                    self.assertEqual(service['environment']['OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE'],
+                                     f'/run/secrets/{staging.COMMERCE_KEY}')
+                (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+                resolved = json.loads(staging.compose(self.root, 'config', '--format', 'json', output=True))
+                self.assertEqual(resolved['secrets'][staging.COMMERCE_KEY]['file'], str(key))
+                self.assertNotIn('secrets', resolved['services']['worker'])
+                self.assertNotIn('OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE',
+                                 resolved['services']['worker']['environment'])
+
+    def test_staff_features_stay_off_without_a_staff_host(self):
+        staging = self.staging
+        staging.configure(self.root, SHA)
+        public = self.rendered('public.env')
+        for flag in staging.TEST_HOST_ADMIN_FLAGS:
+            self.assertEqual(public[flag], 'false', flag)
+        self.assertEqual(public['OTERYN_ADMIN_DATA_BROWSER'], 'off')
+
+    def test_oauth_client_id_must_be_a_uuid(self):
+        staging = self.staging
+        config = '{"enabled":true,"clients":[{"client_id":"%s","redirect_uris":[]}]}'
+        for client in ('desktop-client', '019A0000-0000-7000-8000-0000000C11E7',
+                       '019a0000000070008000000000000001', '00000000-0000-0000-0000-000000000000'):
+            with self.subTest(client=client), \
+                    self.root_character_file(f'PORTAL_OAUTH_CONFIG={config % client}\n'):
+                with self.assertRaisesRegex(staging.Refusal, 'RFC 4122'):
+                    staging.configure(self.root, SHA)
+        for content in ('not-json', '[]', '{"clients":[{}]}'):
+            with self.subTest(content=content):
+                with self.assertRaisesRegex(staging.Refusal, 'RFC 4122'):
+                    staging.require_oauth_clients({'PORTAL_OAUTH_CONFIG': content})
+        staging.require_oauth_clients(
+            {'PORTAL_OAUTH_CONFIG': config % '019a0000-0000-7000-8000-0000000c11e7'})
+
+    def test_custody_block_checks_the_keys_before_its_cleanup_trap(self):
+        text = (HERE / 'CHARACTER_SERVICES.md').read_text()
+        source = text.index('test -s character-services-tls/admission-wrapping.key')
+        target = text.index('test ! -e "$state/custody/admission-wrapping.key"')
+        trap = text.index("trap 'rm -f \"$state/custody/admission-wrapping.key\"' EXIT")
+        self.assertLess(source, trap)
+        self.assertLess(target, trap)
 
     def test_sandbox_packages_follow_the_portal_rules(self):
         # The portal switches the feature off without an error when a list is
@@ -2435,7 +2525,8 @@ class StagingDeploy(unittest.TestCase):
         tls = staging.CHARACTER_TLS_DIRECTORY
         state = staging.CHARACTER_STATE_DIRECTORY
         values = {
-            'PORTAL_OAUTH_CONFIG': '{"enabled":true,"clients":[{"client_id":"$literal","redirect_uris":[]}]}',
+            'PORTAL_OAUTH_CONFIG': '{"enabled":true,"clients":[{"client_id":"019a0000-0000-7000-8000-0000000c11e7",'
+                                   '"redirect_uris":["http://127.0.0.1/$literal"]}]}',
             'GATEWAY_NATIVE_LOGIN_ENABLED': 'true', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED': 'true',
             'PORTAL_NATIVE_PROTOCOL3_ENABLED': 'true', 'PORTAL_GAME_TICKETS_ENABLED': 'true',
             'PORTAL_NATIVE_ADMISSIONS_ENABLED': 'true', 'PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED': 'true',
@@ -2528,6 +2619,213 @@ class StagingDeploy(unittest.TestCase):
         staging.configure(self.root, SHA)
         self.assertFalse(overlay.exists())
         self.assertFalse((self.root / staging.CHARACTER_GATEWAY_ENV).exists())
+
+    def control_agent(self, name='game-1', **changes):
+        agent = {
+            'cn': f'oteryn-admin-agent/{name}', 'identity': {'san': f'{name}.agent.fixture.invalid'},
+            'allowed_worlds': ['019a0000-0000-7001-8000-000000000001'], 'allowed_nodes': ['node-a$b'],
+            'result_key': {'public_key': 'A' * 43, 'not_before': 1, 'not_after': 4102444800},
+        }
+        agent.update(changes)
+        return {key: value for key, value in agent.items() if value is not None}
+
+    def control_values(self):
+        staging = self.staging
+        tls = staging.CHARACTER_TLS_DIRECTORY
+        return {
+            'PORTAL_ADMIN_CONTROL_ENABLED': 'true',
+            'PORTAL_ADMIN_CONTROL_AGENTS_JSON': json.dumps([self.control_agent()]),
+            'PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE': f'{tls}/admin-signer.seed',
+            'PORTAL_ADMIN_CONTROL_SIGNER_KEY_ID': 'platform-admin-signer-1',
+            'PORTAL_ADMIN_CONTROL_SIGNER_NOT_BEFORE': '1',
+            'PORTAL_ADMIN_CONTROL_SIGNER_NOT_AFTER': '4102444800',
+            'PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS': '["world.broadcast"]',
+            'PORTAL_ADMIN_CONTROL_CATALOG_READS': 'true',
+            'PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS': '45',
+            'PORTAL_LCFA_INTERNAL_IDENTITY': 'lcfa.fixture.invalid',
+            'OTERYN_LCFA_SOURCE_AUTHORITY': 'fixture-portfolio',
+            staging.CHARACTER_TLS_BIND: '0.0.0.0:18444',
+            **{key: f'{tls}/{key}.pem' for key in staging.CHARACTER_TLS_FILES},
+        }
+
+    def configure_control(self, values, *, admin=True, seed=None):
+        staging = self.staging
+        (self.root / 'public-origin').write_text('https://portal.fixture.invalid\n')
+        if admin:
+            (self.root / 'admin-origin').write_text('https://staff.fixture.invalid\n')
+        else:
+            (self.root / 'admin-origin').unlink(missing_ok=True)
+        key_info = {'st_mode': stat.S_IFREG | 0o400, 'st_uid': 10001, 'st_size': 32, **(seed or {})}
+
+        def metadata(path, key):
+            if key in ('character-services-tls', 'character-services-state'):
+                return Mock(st_mode=stat.S_IFDIR | 0o700, st_uid=0, st_gid=0)
+            if key == 'PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE':
+                return Mock(**key_info)
+            if key.endswith('_KEY_FILE'):
+                return Mock(st_mode=stat.S_IFREG | 0o600, st_uid=10001, st_size=1)
+            return Mock(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_size=1)
+
+        content = ''.join(f'{k}={v}\n' for k, v in values.items())
+        with self.root_character_file(content), \
+                patch.object(staging, 'staging_character_metadata', side_effect=metadata), \
+                patch.object(staging, 'test_accounts', return_value={}), \
+                patch.object(staging.secrets, 'token_urlsafe', return_value='fixed'), \
+                patch.object(staging, 'random_hex_key', return_value='0' * 64):
+            return staging.configure(self.root, SHA)[-1]
+
+    def generated_files(self):
+        names = ('portal.env', 'public.env', 'worker.env', self.staging.CHARACTER_COMPOSE)
+        return {name: (self.root / name).read_bytes() if (self.root / name).exists() else None
+                for name in names}
+
+    def test_admin_control_reaches_only_the_staff_portal_and_the_worker_flag(self):
+        staging = self.staging
+        values = self.control_values() | {
+            # Other peers of the same listener keep their own identities.
+            'GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY': 'evidence.fixture.invalid',
+            'GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES': '{"scope.fixture.invalid":["scope"]}',
+        }
+        sensitive = self.configure_control(values)
+        control = {key: values[key] for key in staging.ADMIN_CONTROL_KEYS}
+        self.assertTrue(set(control.values()).issubset(sensitive))
+        for name in ('portal.env', 'public.env', 'worker.env'):
+            self.assertNotIn('PORTAL_ADMIN_CONTROL', (self.root / name).read_text(), name)
+        services = json.loads((self.root / staging.CHARACTER_COMPOSE).read_text())['services']
+        public = services['portal-public']
+        # Compose reads "$$" in an overlay as one "$".
+        self.assertEqual(public['environment'], {k: v.replace('$', '$$') for k, v in control.items()}
+                         | {'OTERYN_ADMIN_INTEGRITY_FLAGS': 'true'})
+        target = values['PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE']
+        mount = next(m for m in public['volumes'] if m['target'] == target)
+        self.assertTrue(mount['read_only'])
+        self.assertEqual(mount['source'], str(self.root / 'character-services-tls' / 'admin-signer.seed'))
+        self.assertEqual(services['worker'], {'environment': {
+            'PORTAL_ADMIN_CONTROL_ENABLED': 'true', 'OTERYN_ADMIN_INTEGRITY_FLAGS': 'true'}})
+        for name, service in services.items():
+            if name != 'portal-public':
+                self.assertNotIn(target, [m['target'] for m in service.get('volumes', [])], name)
+                self.assertNotIn('SIGNER', json.dumps(service), name)
+
+        (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+        resolved = json.loads(staging.compose(self.root, 'config', '--format', 'json', output=True))['services']
+        self.assertEqual(resolved['portal-public']['environment']['PORTAL_ADMIN_CONTROL_AGENTS_JSON']
+                         .replace('$$', '$'), values['PORTAL_ADMIN_CONTROL_AGENTS_JSON'])
+        self.assertNotIn('PORTAL_ADMIN_CONTROL_ENABLED', resolved['portal']['environment'])
+        self.assertEqual(resolved['worker']['environment']['PORTAL_ADMIN_CONTROL_ENABLED'], 'true')
+
+    def test_admin_control_is_refused_on_a_production_host(self):
+        production = self.root / 'production-state'
+        production.mkdir()
+        with patch.object(self.staging, 'PRODUCTION_STATE', production):
+            with self.assertRaisesRegex(self.staging.Refusal, 'PORTAL_ADMIN_CONTROL_ENABLED is for a test host'):
+                self.configure_control(self.control_values())
+
+    def test_admin_control_keeps_the_host_tunnel_settings(self):
+        with patch.object(self.staging, 'host_settings', return_value=(False, {}, False, True)):
+            self.configure_control(self.control_values())
+        overlay = json.loads((self.root / self.staging.CHARACTER_COMPOSE).read_text())
+        environment = overlay['services']['portal-public']['environment']
+        self.assertEqual(environment['OTERYN_TRUSTED_PROXY_MODE'], 'cloudflare-tunnel')
+        self.assertEqual(environment['PORTAL_ADMIN_CONTROL_ENABLED'], 'true')
+
+    def test_admin_control_off_leaves_the_configuration_unchanged(self):
+        staging = self.staging
+        values = self.control_values()
+        rest = {key: value for key, value in values.items() if key not in staging.ADMIN_CONTROL_KEYS}
+        self.configure_control(rest)
+        absent = self.generated_files()
+        self.configure_control(values)
+        self.assertNotEqual(self.generated_files(), absent)
+        off = values | {'PORTAL_ADMIN_CONTROL_ENABLED': 'false',
+                        'PORTAL_ADMIN_CONTROL_AGENTS_JSON': 'not read while off'}
+        for settings in (off, {k: v for k, v in off.items() if k != 'PORTAL_ADMIN_CONTROL_ENABLED'}):
+            self.configure_control(settings)
+            self.assertEqual(self.generated_files(), absent)
+
+    def test_admin_control_refuses_an_incomplete_or_unsafe_configuration(self):
+        staging = self.staging
+        base = self.control_values()
+        agents = 'PORTAL_ADMIN_CONTROL_AGENTS_JSON'
+        signer = 'PORTAL_ADMIN_CONTROL_SIGNER_'
+        required = [*(key for key in staging.ADMIN_CONTROL_KEYS if key != 'PORTAL_ADMIN_CONTROL_ENABLED'),
+                    staging.CHARACTER_TLS_BIND, *staging.CHARACTER_TLS_FILES]
+        cases = [({key: None}, 'missing') for key in required]
+        cases += [
+            ({'PORTAL_ADMIN_CONTROL_ENABLED': 'TRUE'}, 'must be true or false'),
+            ({signer + 'KEY_ID': 'platform-admin-signer-x'}, 'KEY_ID'),
+            ({signer + 'NOT_BEFORE': '+1'}, 'NOT_BEFORE'),
+            ({signer + 'NOT_AFTER': '2'}, 'current signer window'),
+            ({signer + 'NOT_BEFORE': '4102444799'}, 'current signer window'),
+            ({signer + 'KEY_FILE': '/tmp/hidden'}, 'invalid container path'),
+            ({signer + 'KEY_FILE': base[staging.CHARACTER_TLS_FILES[1]]}, 'distinct'),
+            ({'PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS': 'world.broadcast'}, 'PHASE2'),
+            ({'PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS': '["World.Broadcast"]'}, 'PHASE2'),
+            ({'PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS': '["world.drain","world.drain"]'}, 'PHASE2'),
+            ({'PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS': '[1]'}, 'PHASE2'),
+            ({'PORTAL_ADMIN_CONTROL_CATALOG_READS': 'yes'}, 'CATALOG_READS'),
+            ({'PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS': '0'}, 'LOST_AFTER'),
+        ]
+        good = self.control_agent()
+        key = good['result_key']
+        documents = [
+            'hidden{', '{}', '[]', '[1]',
+            '[{"cn":"oteryn-admin-agent/a","cn":"oteryn-admin-agent/a"}]',
+            *(json.dumps([self.control_agent(**change)]) for change in (
+                {'extra': 1}, {'cn': None}, {'result_key': None}, {'allowed_nodes': None},
+                {'cn': 'oteryn-admin-agent/'}, {'cn': 'hidden-agent'},
+                {'identity': {'spki': 'A' * 43}},
+                {'identity': {'san': 'a.fixture.invalid', 'spki': 'A' * 43}},
+                {'identity': {'san': '*.fixture.invalid'}}, {'identity': {'san': ['a.invalid']}},
+                {'allowed_worlds': ['world-a']}, {'allowed_worlds': 'x'},
+                {'allowed_worlds': ['019A0000-0000-7001-8000-000000000001']},
+                {'allowed_nodes': ['']},
+                {'result_key': key | {'extra': 1}}, {'result_key': key | {'public_key': 'A' * 42}},
+                {'result_key': key | {'public_key': 'A' * 43 + '='}},
+                {'result_key': key | {'public_key': 'A' * 42 + 'B'}},
+                {'result_key': key | {'not_before': True}}, {'result_key': key | {'not_after': 2}},
+                {'result_key': key | {'not_before': 4102444799}},
+                {'result_key': key | {'not_after': 4102444800.0}},
+            )),
+        ]
+        cases += [({agents: document}, agents) for document in documents]
+        cases += [
+            ({agents: json.dumps([good, good])}, 'repeats'),
+            ({agents: json.dumps([good, self.control_agent('game-2', identity=good['identity'])])},
+             'repeats an identity'),
+            ({agents: json.dumps([self.control_agent(identity={'san': 'LCFA.fixture.invalid'})])},
+             'repeats an identity'),
+        ]
+        for change, message in cases:
+            values = {k: v for k, v in (base | change).items() if v is not None}
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(staging.Refusal, message) as error:
+                    self.configure_control(values)
+                for secret in ('hidden', 'fixture.invalid', 'A' * 42):
+                    self.assertNotIn(secret, str(error.exception))
+                self.assertFalse((self.root / 'portal.env').exists())
+        with self.assertRaisesRegex(staging.Refusal, 'admin-origin'):
+            self.configure_control(base, admin=False)
+
+    def test_admin_control_signer_key_must_be_private_and_is_never_read(self):
+        staging = self.staging
+        for seed in ({'st_mode': stat.S_IFREG | 0o640}, {'st_uid': 0}, {'st_mode': stat.S_IFLNK | 0o400},
+                     {'st_size': 0}, {'st_size': 33}):
+            with self.subTest(seed=seed), self.assertRaisesRegex(staging.Refusal, 'PORTAL_ADMIN|mount'):
+                self.configure_control(self.control_values(), seed=seed)
+        directory = self.root / 'character-services-tls'
+        directory.mkdir()
+        content = b'k' * 32
+        (directory / 'admin-signer.seed').write_bytes(content)
+        self.configure_control(self.control_values())
+        for path in self.root.iterdir():
+            if path.is_file():
+                self.assertNotIn(content, path.read_bytes(), path.name)
+
+    def test_admin_control_guide_matches_the_accepted_keys(self):
+        lines = (HERE / 'ADMIN_CONTROL.md').read_text().splitlines()
+        documented = [line.split('`', 2)[1] for line in lines if line.startswith('| `')]
+        self.assertCountEqual(documented, self.staging.ADMIN_CONTROL_KEYS)
 
     def test_character_staff_authority_stays_sample_without_lcfa_handoff(self):
         staging = self.staging
@@ -3460,7 +3758,8 @@ class StagingDeploy(unittest.TestCase):
                     calls.append('head')
                     return f'{head}\trefs/heads/codex/staging\n'
                 if args[:2] == ['docker', 'compose']:
-                    step = args[10]
+                    # The command follows the last "-f <file>" pair.
+                    step = args[max(i for i, arg in enumerate(args) if arg == '-f') + 2]
                     calls.append(step)
                     if step == 'pull' and advanced:
                         change_head()

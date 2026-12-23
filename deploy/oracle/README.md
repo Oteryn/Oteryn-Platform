@@ -1344,6 +1344,8 @@ and Store purchase through the root-owned `character-services.env` host file. Th
 helper regenerates the service configuration on each deploy and publishes any
 configured Game listener ports to host loopback. Configure desktop access at
 the staging edge. [Host file, allowlist and networking](CHARACTER_SERVICES.md)
+A test host can also connect the staff panel to the Game's admin agent:
+[admin control](ADMIN_CONTROL.md).
 
 ### Retained staging fixtures
 

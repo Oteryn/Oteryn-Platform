@@ -24,9 +24,22 @@ The CLI owns these switches and refuses them in the host file. Still off:
 - Bazaar: it needs its own Game peer, keys and fence files.
 - Coin maturity and coin operation authorization: with either on, the Store
   refuses services.
-- Refunds and the staff commerce panel: sandbox refunds need coin maturity.
+- Refunds: sandbox coin refunds need coin maturity.
+- Game login history and the collection journal read: they need the Game
+  progress feed. Analytics ingest needs its Game peer.
 - Cosmetic Store products: the portal refuses them.
 - Free sex change in the portal: the Store sells it.
+
+### Features on a test host only
+
+On a host without production state the CLI also turns on account consents,
+signup email correction, the native-device and store-order pages, public profile
+details, the journal export and the entitlement ledger. With a staff host it adds
+account security edits, privileged grants, analytics (shown as unavailable
+without ingest), the data browser in `write` mode, staff commerce with the dummy
+provider, payment review and the store catalogue panel. Each deploy makes a new
+dummy-provider key in the run directory. A host with production state keeps all
+of these off.
 
 ### Store purchase and delivery
 
@@ -249,6 +262,8 @@ database and prints it with its key ID, no secret. It takes up to a minute:
 set -euo pipefail
 cd /opt/oteryn-staging
 state=$PWD/character-services-state
+test -s character-services-tls/admission-wrapping.key || { echo 'wrapping key is missing or empty' >&2; exit 1; }
+test ! -e "$state/custody/admission-wrapping.key" || { echo 'custody already holds a wrapping key' >&2; exit 1; }
 trap 'rm -f "$state/custody/admission-wrapping.key"' EXIT
 install -m 0600 -o 10001 -g 10001 character-services-tls/admission-wrapping.key "$state/custody/"
 docker run --rm --network oteryn-staging_net --env-file "run/$(cat run/current)/portal.env" \
