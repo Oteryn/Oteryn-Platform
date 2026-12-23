@@ -4006,6 +4006,29 @@ async fn postgres_refused_sign_in_record_leaves_no_session()
     db.close().await
 }
 
+#[tokio::test]
+async fn postgres_changed_credentials_leave_no_session() -> Result<(), Box<dyn std::error::Error>> {
+    if !configured_login_child("mfa_http::tests::postgres_changed_credentials_leave_no_session")? {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = configured(
+        crate::login_http::configured_router(db.pool.clone()),
+        db.pool.clone(),
+        None,
+    )
+    .await?;
+    crate::login_http::tests::changed_credentials_leave_no_session(
+        &db.pool,
+        app,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await?;
+    db.close().await
+}
+
 async fn charged(pool: &PgPool, policy: NamedPolicy) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT coalesce(sum(count),0)::bigint FROM web_rate_limits WHERE limiter_name=$1",

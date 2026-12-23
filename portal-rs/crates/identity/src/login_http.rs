@@ -582,7 +582,8 @@ impl PasswordProof<'_> {
 pub(super) enum SignIn {
     /// Session, sign-in record and consumed destination are durable.
     Completed(Option<String>),
-    /// The account changed since the password check; nothing was written.
+    /// The account changed since the password check; nobody was signed in. A
+    /// fresh guest session may already be stored, so the caller retires it.
     Stale,
 }
 
