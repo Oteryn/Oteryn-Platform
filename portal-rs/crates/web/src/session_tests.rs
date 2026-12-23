@@ -2046,7 +2046,7 @@ async fn only_an_anonymous_sign_in_shares_the_ingress_fence() -> TestResult {
         "CREATE FUNCTION record_held_fences() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              INSERT INTO held_fences
-             SELECT array_agg(mode ORDER BY mode) FROM pg_locks
+             SELECT COALESCE(array_agg(mode ORDER BY mode),'{}') FROM pg_locks
              WHERE locktype='advisory' AND granted AND pid=pg_backend_pid();
              RETURN NEW;
          END $$",
