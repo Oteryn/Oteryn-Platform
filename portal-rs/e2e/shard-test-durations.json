@@ -1,6 +1,6 @@
 {
   "mutation/matrix.spec.mjs › Bazaar coin bid and seller controls apply one hold, one resume and one Game return": 66,
-  "mutation/matrix.spec.mjs › Bazaar report admits healthy foreign players while promotion refuses unavailable settlement": 36,
+  "mutation/matrix.spec.mjs › Bazaar report admits healthy foreign players while owner promotion charges coins once": 36,
   "mutation/matrix.spec.mjs › Game player search refuses unqualified actors and exposes the unavailable agent state": 14,
   "mutation/matrix.spec.mjs › MFA locale aliases bind enrollment, emailed proof and remembered-device removal to the owner": 126,
   "mutation/matrix.spec.mjs › MFA unprefixed aliases bind enrollment, emailed proof and remembered-device removal to the owner": 126,

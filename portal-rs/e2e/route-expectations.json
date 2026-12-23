@@ -701,7 +701,7 @@
     "actor": "player",
     "method": "GET",
     "status": 403,
-    "reason": "the promotion handler refuses checkout without a qualified ledger"
+    "reason": "the promotion handler refuses checkout without the MFA step-up"
   },
   {
     "crate": "characters",
