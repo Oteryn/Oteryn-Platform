@@ -313,6 +313,19 @@ async fn finish(
     }
     Ok(redirect(path))
 }
+/// Runs after the attempt is counted, so it takes a connection that answers now;
+/// the proof is then not lost to one the server has already closed.
+async fn require_agreed(service: &Service) -> Result<(), StatusCode> {
+    let agreed = async {
+        let mut connection = oteryn_db::tested_connection(&service.pool).await?;
+        readiness::agreed(&mut *connection, &service.origin).await
+    };
+    match agreed.await {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
 async fn request(
     State(service): State<Service>,
     (Extension(l), Extension(login)): (Extension<Language>, Extension<BrowserLogin>),
@@ -332,12 +345,7 @@ async fn request(
     if let Err(r) = limit(l, &limiter, peer, &headers, Some(account), None).await {
         return Ok(*r);
     }
-    if !readiness::agreed(&service.pool, &service.origin)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    require_agreed(&service).await?;
     let (outcome, recovery) = match form {
         Ok(Form(input)) => {
             let recovery = input.recovery;
@@ -456,12 +464,7 @@ async fn recover(
             }
         }
     }
-    if !readiness::agreed(&service.pool, &service.origin)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    require_agreed(&service).await?;
     let outcome = match form {
         Ok(Form(input)) => service
             .recover(input)

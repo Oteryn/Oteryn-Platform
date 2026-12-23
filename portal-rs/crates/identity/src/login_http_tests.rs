@@ -2801,3 +2801,91 @@ async fn postgres_login_after_database_restart_is_retryable() -> TestResult {
     pool.close().await;
     db.close().await
 }
+
+/// The server closes connections after the session rotation committed. The
+/// browser must receive that session, and only with its durable sign-in record.
+pub(crate) async fn rotated_session_reaches_the_browser(pool: &PgPool, app: Router) -> TestResult {
+    use oteryn_db::test_support::{ConnectionLoss, connections_lost, lose_connections};
+    let target = "/en/account/journal/reports";
+    let losses = [
+        // Every waiting connection, before the new session's proof is read.
+        (
+            ConnectionLoss::Waiting,
+            "AFTER UPDATE ON web_sessions FOR EACH ROW
+             WHEN (NEW.id_hash<>OLD.id_hash AND NEW.account_id IS NOT NULL)",
+        ),
+        // The connection that writes the sign-in record.
+        (
+            ConnectionLoss::Own,
+            "BEFORE INSERT ON security_events FOR EACH ROW",
+        ),
+        // The connection that clears the stored destination.
+        (
+            ConnectionLoss::Own,
+            "BEFORE UPDATE ON web_sessions FOR EACH ROW
+             WHEN (OLD.account_id IS NOT NULL AND jsonb_exists(OLD.data,'oauth_return')
+                   AND NOT jsonb_exists(NEW.data,'oauth_return'))",
+        ),
+    ];
+    for (signed_in, (loss, trigger)) in (1_i64..).zip(losses) {
+        let email = format!("rotated-{signed_in}@example.test");
+        active_account(pool, &email).await?;
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/en/login", "", "")?)
+            .await?;
+        let guest = cookie(&response)?;
+        let form = format!(
+            "_csrf={}&email={email}&password=test+password",
+            csrf(&body(response).await?)?
+        );
+        sqlx::query(
+            "UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)
+             WHERE account_id IS NULL",
+        )
+        .bind(target)
+        .execute(pool)
+        .await?;
+        lose_connections(pool, loss, 1, trigger).await?;
+        let response = app
+            .clone()
+            .oneshot(request("POST", "/en/login", &guest, &form)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND, "{trigger}");
+        assert!(connections_lost(pool, 1).await?, "{trigger}");
+        assert_eq!(location(&response)?, target);
+        let rotated = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok()?.split(';').next()?.split_once('='))
+            .find(|(name, _)| *name == session::COOKIE_NAME)
+            .map(|(_, token)| token.as_bytes().to_vec())
+            .ok_or("missing session cookie")?;
+        let recorded: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM web_sessions s
+             JOIN accounts a ON a.id=s.account_id
+             JOIN security_events e ON e.session_id=s.session_id AND e.kind='login_succeeded'
+             WHERE s.id_hash=sha256($1::bytea) AND a.email=$2",
+        )
+        .bind(rotated)
+        .bind(&email)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(recorded, 1, "{trigger}");
+        assert_eq!(login_attempts(pool).await?, (0, 0, signed_in));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_closed_connection_keeps_the_rotated_session() -> TestResult {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = oteryn_db::test_support::untested_pool(&db.pool).await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    rotated_session_reaches_the_browser(&pool, app).await?;
+    pool.close().await;
+    db.close().await
+}

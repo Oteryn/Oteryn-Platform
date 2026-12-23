@@ -974,7 +974,11 @@ async fn oauth_step_up(
         return Ok(*response);
     }
     let input = form.map(|form| form.0).unwrap_or_default();
-    let mut tx = context.mfa.pool().begin().await.map_err(unavailable)?;
+    // The attempt is counted. A closed connection would lose it before the code
+    // is checked, so check it on a connection that answers now.
+    let mut tx = oteryn_db::begin_tested(&context.mfa.pool())
+        .await
+        .map_err(unavailable)?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
         .await
         .map_err(unavailable)?;
@@ -1062,7 +1066,14 @@ async fn validate_rotated_session(
     session: &BrowserSession,
     authorization: &oteryn_identity::mfa::SessionAuthorization,
 ) -> Result<(), StatusCode> {
-    let valid = authorization.current(&context.mfa).await;
+    // The rotation is durable and its cookie is not sent yet: read the proof
+    // again when a closed connection gave no answer.
+    let valid = match authorization.current(&context.mfa).await {
+        Err(error) if oteryn_db::reconnected(&context.mfa.pool(), &error).await => {
+            authorization.current(&context.mfa).await
+        }
+        valid => valid,
+    };
     if matches!(valid, Ok(true)) {
         return Ok(());
     }
@@ -1404,6 +1415,7 @@ async fn login(
             return Ok(staff_host::login_destination(staff.destination()));
         }
         return crate::login_http::complete_return(
+            &context.mfa.pool(),
             language,
             &session,
             native_target
@@ -1466,6 +1478,8 @@ async fn challenge(
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
+    // Read the destination before counting: it does not depend on the code.
+    let selected = challenge_target(attempt, &session, Some(id)).await?;
     if let Err(r) = charge(
         &limiter,
         peer,
@@ -1482,9 +1496,11 @@ async fn challenge(
         return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
-    let selected = challenge_target(attempt, &session, Some(id)).await?;
-    let pool = context.mfa.pool();
-    let mut tx = pool.begin().await.map_err(unavailable)?;
+    // The attempt is counted. A closed connection would lose it before the code
+    // is checked, so check it on a connection that answers now.
+    let mut tx = oteryn_db::begin_tested(&context.mfa.pool())
+        .await
+        .map_err(unavailable)?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
         .await
         .map_err(unavailable)?;

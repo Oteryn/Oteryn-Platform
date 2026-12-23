@@ -527,7 +527,12 @@ async fn establish(
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let valid = proof.current(pool).await;
+    // The rotation is durable and its cookie is not sent yet: read the proof
+    // again when a closed connection gave no answer.
+    let valid = match proof.current(pool).await {
+        Err(error) if oteryn_db::reconnected(pool, &error).await => proof.current(pool).await,
+        valid => valid,
+    };
     if !matches!(valid, Ok(true)) {
         if valid.is_err() {
             session
@@ -551,7 +556,7 @@ async fn establish(
     if let Some(staff) = staff {
         return Ok(staff_host::login_destination(staff.destination()));
     }
-    complete_return(language, session, target, checkout).await
+    complete_return(pool, language, session, target, checkout).await
 }
 
 /// Complete rotation from the guest session admitted by CSRF. Verification
@@ -818,15 +823,22 @@ pub(crate) async fn selected_return(
     }
 }
 
+/// The last step of a recorded sign-in. Clearing the stored destination is safe
+/// to repeat, so a closed connection does not cost the browser its new session.
 pub(crate) async fn complete_return(
+    pool: &PgPool,
     language: Language,
     session: &BrowserSession,
     target: Option<String>,
     checkout: CheckoutAvailability,
 ) -> Result<Response, StatusCode> {
-    let target = selected_return(session, target, checkout)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let selected = match selected_return(session, target.clone(), checkout).await {
+        Err(error) if oteryn_db::reconnected(pool, &error).await => {
+            selected_return(session, target, checkout).await
+        }
+        selected => selected,
+    };
+    let target = selected.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(login_destination(language, target))
 }
 

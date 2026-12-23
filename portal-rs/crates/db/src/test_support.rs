@@ -352,3 +352,78 @@ pub async fn seed_signup_editions(
     .await?;
     Ok(())
 }
+
+/// Which connections [`lose_connections`] closes.
+#[derive(Clone, Copy, Debug)]
+pub enum ConnectionLoss {
+    /// The one that runs the statement.
+    Own,
+    /// The ones that wait in the pool.
+    Waiting,
+}
+
+/// A pool on the fixture's schema that, like the deployed one, reuses a recent
+/// connection without a test. Its application name is the schema, so
+/// [`lose_connections`] closes no other connection.
+pub async fn untested_pool(fixture: &PgPool) -> Result<PgPool, sqlx::Error> {
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(fixture)
+        .await?;
+    let options = (*fixture.connect_options())
+        .clone()
+        .application_name(&schema)
+        .options([("search_path", format!("{schema},pg_catalog"))]);
+    Ok(crate::pool_options(4, Duration::from_secs(3600)).connect_lazy_with(options))
+}
+
+/// Close connections of an [`untested_pool`] once, at the `nth` firing of `trigger`
+/// (timing, table and condition). Call it right before the request under test.
+pub async fn lose_connections(
+    pool: &PgPool,
+    loss: ConnectionLoss,
+    nth: i64,
+    trigger: &str,
+) -> Result<(), sqlx::Error> {
+    let close = match loss {
+        ConnectionLoss::Own => "pg_terminate_backend(pg_backend_pid())",
+        ConnectionLoss::Waiting => {
+            "pg_terminate_backend(pid,5000) FROM pg_stat_activity
+             WHERE application_name=current_schema() AND pid<>pg_backend_pid()"
+        }
+    };
+    // A sequence keeps its value when the closed connection rolls back.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP FUNCTION IF EXISTS lose_connections() CASCADE;
+         DROP SEQUENCE IF EXISTS connection_losses;
+         CREATE SEQUENCE connection_losses;
+         CREATE FUNCTION lose_connections() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF nextval('connection_losses')={nth} THEN PERFORM {close}; END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER lose_connections {trigger} EXECUTE FUNCTION lose_connections()"
+    )))
+    .execute(&mut *crate::tested_connection(pool).await?)
+    .await?;
+    let size = pool.options().get_max_connections();
+    let mut waiting = Vec::new();
+    for _ in 0..size {
+        waiting.push(pool.acquire().await?);
+    }
+    drop(waiting);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.num_idle() != size as usize {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| sqlx::Error::PoolTimedOut)
+}
+
+/// Whether the `nth` firing that closes the connections was reached.
+pub async fn connections_lost(pool: &PgPool, nth: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT is_called AND last_value>=$1 FROM connection_losses")
+        .bind(nth)
+        .fetch_one(&mut *crate::tested_connection(pool).await?)
+        .await
+}

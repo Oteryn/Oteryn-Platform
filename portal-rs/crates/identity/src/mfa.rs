@@ -717,6 +717,7 @@ impl Mfa {
             return Ok(false);
         }
         let permit = RECOVERY_HASH_SLOTS.acquire().await.map_err(|_| error())?;
+        // The caller counted this attempt; start on a connection that answers now.
         let stored: Option<(AccountId, String)> = sqlx::query_as(
             "SELECT a.id,k.key_hash FROM accounts a
              JOIN account_recovery_keys k ON k.account_id=a.id
@@ -725,7 +726,7 @@ impl Mfa {
              AND k.confirmed_at IS NOT NULL AND k.used_at IS NULL AND k.revoked_at IS NULL",
         )
         .bind(&email)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *oteryn_db::tested_connection(&self.pool).await?)
         .await?;
         // Every other account does the same work before the same refusal.
         let hash = stored

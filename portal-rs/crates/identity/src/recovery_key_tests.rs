@@ -2153,3 +2153,82 @@ async fn backup_reset_reissue_confirm_refuses_a_key_confirmed_after_issue() -> R
     assert_eq!(stored, confirmed);
     db.close().await
 }
+
+/// The waiting connections close when an attempt is counted. Its proof is still
+/// checked, and it is counted once.
+#[tokio::test]
+async fn postgres_closed_connection_does_not_lose_a_counted_key_attempt() -> Result {
+    use oteryn_db::test_support::{
+        ConnectionLoss, connections_lost, lose_connections, untested_pool,
+    };
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let cookie = db.session(Some(id)).await?;
+    let pool = untested_pool(&db.pool).await?;
+    let app = Database {
+        pool: pool.clone(),
+        admin: db.admin.clone(),
+        schema: db.schema.clone(),
+    }
+    .app();
+    let charged = |policy: &'static str| {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT max(count)::bigint FROM web_rate_limits WHERE limiter_name=$1",
+        )
+        .bind(policy)
+        .fetch_one(&db.pool)
+    };
+
+    lose_connections(
+        &pool,
+        ConnectionLoss::Waiting,
+        1,
+        "AFTER INSERT OR UPDATE ON web_rate_limits FOR EACH ROW
+         WHEN (NEW.limiter_name='identity-recovery-key-manage')",
+    )
+    .await?;
+    let form = serde_urlencoded::to_string([
+        ("_csrf", "b".repeat(64)),
+        ("current_password", CURRENT.into()),
+        ("step_up", key.clone()),
+    ])?;
+    let response = app
+        .clone()
+        .oneshot(post("/en/account/recovery-key", &cookie, &form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(connections_lost(&pool, 1).await?);
+    assert_eq!(charged("identity-recovery-key-manage").await?, Some(1));
+
+    // The source-wide budget is charged first and the address second.
+    lose_connections(
+        &pool,
+        ConnectionLoss::Waiting,
+        2,
+        "AFTER INSERT OR UPDATE ON web_rate_limits FOR EACH ROW
+         WHEN (NEW.limiter_name='identity-recovery-key-use')",
+    )
+    .await?;
+    let form = serde_urlencoded::to_string([
+        ("_csrf", "b".repeat(64)),
+        ("email", "owner@example.test".into()),
+        ("recovery_key", key),
+        ("password", NEW.into()),
+        ("password_confirmation", NEW.into()),
+    ])?;
+    app.oneshot(post("/en/recovery-key", &cookie, &form)?)
+        .await?;
+    assert!(connections_lost(&pool, 2).await?);
+    assert_eq!(charged("identity-recovery-key-use").await?, Some(1));
+    let hash: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(password::verify(NEW, &hash));
+    pool.close().await;
+    db.close().await
+}

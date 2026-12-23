@@ -606,3 +606,58 @@ async fn failed_login_observer_revokes_session_after_waiting_for_ingress() -> Te
     assert!(!exists);
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_login_observer_survives_a_closed_connection() -> TestResult {
+    use oteryn_db::test_support::{
+        ConnectionLoss, connections_lost, lose_connections, untested_pool,
+    };
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let (account, cookie, csrf, _) = fixture(&db.pool, "Observer browser").await;
+    let pool = untested_pool(&db.pool).await?;
+    let sign_in = move |Extension(session): Extension<BrowserSession>| async move {
+        session::rotate(&session, session::PrivilegeChange::Login(account))
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok::<_, StatusCode>(redirect("/en/"))
+    };
+    let app = Router::new()
+        .route("/en/login", get(|| async { StatusCode::OK }).post(sign_in))
+        .route_layer(axum::middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            session::middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            pool.clone(),
+            observe_login,
+        ));
+    lose_connections(
+        &pool,
+        ConnectionLoss::Waiting,
+        1,
+        "AFTER UPDATE ON web_sessions FOR EACH ROW WHEN (NEW.id_hash<>OLD.id_hash)",
+    )
+    .await?;
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/en/login",
+            &cookie,
+            &format!("_csrf={csrf}"),
+        ))
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(response.headers().contains_key(header::SET_COOKIE));
+    assert!(connections_lost(&pool, 1).await?);
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(recorded, 1);
+    pool.close().await;
+    db.close().await
+}
