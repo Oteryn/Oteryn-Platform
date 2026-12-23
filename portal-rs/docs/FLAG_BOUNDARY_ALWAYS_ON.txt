@@ -267,6 +267,8 @@ shared-internal P /internal/v1/game-public/character-profile
 shared-internal P /internal/v1/game-public/guild
 shared-internal P /internal/v1/game-public/highscores
 shared-internal P /internal/v1/game-public/watermark
+shared-internal P /internal/v1/host-commands/pending
+shared-internal P /internal/v1/host-commands/receipts
 shared-internal P /internal/v2/game-public/character-deaths
 shared-internal P /internal/v2/game-public/guild
 shared-internal P /internal/v2/game-public/house

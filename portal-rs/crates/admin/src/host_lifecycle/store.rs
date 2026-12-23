@@ -1,0 +1,498 @@
+//! Command, receipt and sequence state. A command is `requested` until the relay
+//! first asks for it; only then is it given the next sequence and signed, so a
+//! command nobody collects consumes nothing. One command per host is open at a
+//! time, and every writer holds the host row.
+use super::{
+    Error,
+    config::Settings,
+    wire::{self, Action, Controls, Envelope, HostError, ReceiptStatus},
+};
+use crate::{
+    audit::{self, AuditContext, Entry},
+    control::controls::http::enforcement_step_up,
+    rbac::{self, CheckContext, MutationCheck, Permission},
+};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+/// A request the relay has not collected within this time is dropped.
+const REQUEST_SECONDS: i64 = 120;
+/// A receipt older than this no longer describes the host.
+pub const STATE_FRESH_SECONDS: i64 = 300;
+/// Tolerated host clock lead.
+const CLOCK_SKEW_SECONDS: i64 = 30;
+
+async fn now(connection: &mut PgConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+        .fetch_one(connection)
+        .await
+}
+
+async fn record(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: Option<Uuid>,
+    action: &str,
+    command_id: &str,
+    after: Value,
+) -> Result<(), Error> {
+    audit::append(
+        tx,
+        Entry {
+            context: AuditContext {
+                actor,
+                request_id: Uuid::now_v7(),
+            },
+            action,
+            target: command_id,
+            before: Value::Null,
+            after,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Lock the host row and return its highest consumed sequence.
+async fn lock_host(tx: &mut Transaction<'_, Postgres>, host_id: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO admin_host_lifecycle_hosts(host_id) VALUES($1) ON CONFLICT DO NOTHING",
+    )
+    .bind(host_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query_scalar(
+        "SELECT consumed_seq FROM admin_host_lifecycle_hosts WHERE host_id=$1 FOR UPDATE",
+    )
+    .bind(host_id)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+/// Close uncollected requests and signed commands past their lifetime.
+async fn expire(tx: &mut Transaction<'_, Postgres>, host_id: &str, at: i64) -> Result<(), Error> {
+    let expired: Vec<String> = sqlx::query_scalar(
+        "UPDATE admin_host_lifecycle_commands SET state='expired'
+          WHERE host_id=$1 AND ((state='requested' AND requested_at+$3<=$2)
+             OR (state='pending' AND expires_at<=$2))
+         RETURNING command_id",
+    )
+    .bind(host_id)
+    .bind(at)
+    .bind(REQUEST_SECONDS)
+    .fetch_all(&mut **tx)
+    .await?;
+    for command_id in expired {
+        record(
+            tx,
+            None,
+            "admin.host.command.expired",
+            &command_id,
+            json!({ "host_id": host_id }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// A signed `start` expired without a receipt and no later command has reported.
+/// Whether it took effect is unknown, so another `start` is refused.
+async fn unresolved(connection: &mut PgConnection, host_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_host_lifecycle_commands c
+          WHERE c.host_id=$1 AND c.verb='start' AND c.state='expired' AND c.seq IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM admin_host_lifecycle_commands d
+              JOIN admin_host_lifecycle_receipts r ON r.command_id=d.command_id
+              WHERE d.host_id=c.host_id AND d.seq>=c.seq AND r.status<>'rejected'))",
+    )
+    .bind(host_id)
+    .fetch_one(connection)
+    .await
+}
+
+async fn open_command(connection: &mut PgConnection, host_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_host_lifecycle_commands
+          WHERE host_id=$1 AND state IN ('requested','pending'))",
+    )
+    .bind(host_id)
+    .fetch_one(connection)
+    .await
+}
+
+/// A staff request. `confirmation` is the node identifier typed for `start`.
+pub struct Request<'a> {
+    pub action: Action,
+    pub reason: &'a str,
+    pub confirmation: Option<&'a str>,
+}
+
+/// Record a command after live authorization. `start` also needs a fresh
+/// step-up and the typed node identifier.
+pub async fn request(
+    pool: &PgPool,
+    authority: &dyn MutationCheck,
+    context: CheckContext,
+    settings: &Settings,
+    request: Request<'_>,
+) -> Result<String, Error> {
+    let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
+    rbac::authorize_mutation(
+        &mut tx,
+        &[],
+        authority,
+        context,
+        &[Permission::Access, Permission::ManageHostLifecycle],
+    )
+    .await?;
+    if !wire::valid_reason(request.reason) || request.reason.trim().is_empty() {
+        return Err(Error::Reason);
+    }
+    let step_up_at = match request.action {
+        Action::Status(_) => None,
+        Action::Start(_) => {
+            let at = enforcement_step_up::current_timestamp(&mut tx, context)
+                .await?
+                .ok_or(Error::StepUp)?;
+            if request.confirmation != Some(settings.node_id.as_str()) {
+                return Err(Error::Confirmation);
+            }
+            Some(at)
+        }
+    };
+    lock_host(&mut tx, &settings.host_id).await?;
+    let at = now(&mut tx).await?;
+    expire(&mut tx, &settings.host_id, at).await?;
+    if open_command(&mut tx, &settings.host_id).await? {
+        return Err(Error::Busy);
+    }
+    if matches!(request.action, Action::Start(_)) && unresolved(&mut tx, &settings.host_id).await? {
+        return Err(Error::Unresolved);
+    }
+    let command_id = Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO admin_host_lifecycle_commands
+           (command_id,host_id,node_id,verb,reason,requester,step_up_at,requested_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+    )
+    .bind(&command_id)
+    .bind(&settings.host_id)
+    .bind(&settings.node_id)
+    .bind(request.action.verb())
+    .bind(request.reason)
+    .bind(context.account)
+    .bind(step_up_at)
+    .bind(at)
+    .execute(&mut *tx)
+    .await?;
+    record(
+        &mut tx,
+        Some(context.account),
+        "admin.host.command.requested",
+        &command_id,
+        json!({
+            "host_id": settings.host_id,
+            "node_id": settings.node_id,
+            "verb": request.action.verb(),
+            "reason": request.reason,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(command_id)
+}
+
+#[derive(sqlx::FromRow)]
+struct Open {
+    command_id: String,
+    node_id: String,
+    verb: String,
+    reason: String,
+    requester: Uuid,
+    step_up_at: Option<i64>,
+    envelope: Option<String>,
+}
+
+/// The open command's signed envelope, signing it on first collection. The same
+/// bytes are returned until a receipt arrives or the command expires.
+pub async fn pending(pool: &PgPool, settings: &Settings) -> Result<Option<String>, Error> {
+    let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
+    let consumed = lock_host(&mut tx, &settings.host_id).await?;
+    let at = now(&mut tx).await?;
+    expire(&mut tx, &settings.host_id, at).await?;
+    let open: Option<Open> = sqlx::query_as(
+        "SELECT command_id,node_id,verb,reason,requester,step_up_at,envelope
+           FROM admin_host_lifecycle_commands
+          WHERE host_id=$1 AND state IN ('requested','pending')",
+    )
+    .bind(&settings.host_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(open) = open else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    if open.envelope.is_some() {
+        tx.commit().await?;
+        return Ok(open.envelope);
+    }
+    // Authority may have been withdrawn since the request.
+    let permitted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM accounts a WHERE a.id=$1 AND a.status='active'
+            AND a.email_verified_at IS NOT NULL
+            AND (SELECT count(DISTINCT p.permission) FROM account_roles r
+                   JOIN role_permissions p ON p.role_id=r.role_id
+                  WHERE r.account_id=a.id AND p.permission IN ($2,$3))=2)",
+    )
+    .bind(open.requester)
+    .bind(Permission::Access.as_str())
+    .bind(Permission::ManageHostLifecycle.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
+    if !permitted || open.node_id != settings.node_id {
+        sqlx::query(
+            "UPDATE admin_host_lifecycle_commands SET state='withdrawn' WHERE command_id=$1",
+        )
+        .bind(&open.command_id)
+        .execute(&mut *tx)
+        .await?;
+        record(
+            &mut tx,
+            None,
+            "admin.host.command.withdrawn",
+            &open.command_id,
+            json!({ "host_id": settings.host_id }),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let lifetime = i64::try_from(wire::MAX_TTL_SECONDS).map_err(|_| Error::Unavailable)?;
+    let expires_at = at + lifetime;
+    let keys_current = [settings.ops_validity, settings.receipt_validity]
+        .into_iter()
+        .all(|validity| validity.contains(at) && validity.contains(expires_at - 1));
+    if !keys_current {
+        return Err(Error::Unavailable);
+    }
+    let seq = consumed + 1;
+    let number = |value: i64| {
+        u64::try_from(value)
+            .ok()
+            .filter(|value| *value <= wire::MAX_NUMBER)
+            .ok_or(Error::Unavailable)
+    };
+    let action = Action::parse(&open.verb).ok_or(Error::Unavailable)?;
+    let mut envelope = Envelope {
+        contract: wire::CONTRACT.into(),
+        command_id: open.command_id.clone(),
+        host_id: settings.host_id.clone(),
+        node_id: settings.node_id.clone(),
+        action,
+        delegation: (),
+        environment: wire::Environment::Test,
+        seq: number(seq)?,
+        not_before: number(at)?,
+        expires_at: number(expires_at)?,
+        dry_run: false,
+        controls: Controls {
+            requester: open.requester.to_string(),
+            reason: open.reason,
+            step_up_at: open.step_up_at.map(number).transpose()?,
+            approvals: Vec::new(),
+            preview_digest: None,
+            target_confirmation: matches!(action, Action::Start(_))
+                .then(|| settings.node_id.clone()),
+        },
+        signer_key_id: settings.ops_key_id.clone(),
+        signature: String::new(),
+    };
+    if !wire::is_direct(&envelope) {
+        return Err(Error::Unavailable);
+    }
+    wire::sign(&mut envelope, &settings.ops_key).map_err(|_| Error::Unavailable)?;
+    let digest = wire::request_digest(&envelope).map_err(|_| Error::Unavailable)?;
+    let body = serde_json::to_string(&envelope).map_err(|_| Error::Unavailable)?;
+    sqlx::query(
+        "UPDATE admin_host_lifecycle_commands
+            SET state='pending',seq=$2,envelope=$3,request_digest=$4,expires_at=$5
+          WHERE command_id=$1",
+    )
+    .bind(&open.command_id)
+    .bind(seq)
+    .bind(&body)
+    .bind(&digest)
+    .bind(expires_at)
+    .execute(&mut *tx)
+    .await?;
+    record(
+        &mut tx,
+        None,
+        "admin.host.command.signed",
+        &open.command_id,
+        json!({ "host_id": settings.host_id, "seq": seq, "request_digest": digest }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(body))
+}
+
+/// Accept one final, supervisor-signed receipt for a signed command. A repeat of
+/// the stored bytes succeeds; any other body for that command conflicts.
+pub async fn receive(pool: &PgPool, settings: &Settings, bytes: &[u8]) -> Result<(), Error> {
+    let (receipt, value) = wire::decode_receipt(bytes).ok_or(Error::Malformed)?;
+    let body = std::str::from_utf8(bytes).map_err(|_| Error::Malformed)?;
+    if receipt.host_id != settings.host_id {
+        return Err(Error::Denied);
+    }
+    let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
+    lock_host(&mut tx, &settings.host_id).await?;
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT receipt FROM admin_host_lifecycle_receipts WHERE host_id=$1 AND command_id=$2",
+    )
+    .bind(&settings.host_id)
+    .bind(&receipt.command_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(stored) = stored {
+        return if stored == body {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+    let at = now(&mut tx).await?;
+    if receipt.signer_key_id != settings.receipt_key_id
+        || !settings.receipt_validity.contains(at)
+        || !wire::signature_valid(&value, &receipt.signature, &settings.receipt_key)
+    {
+        return Err(Error::Malformed);
+    }
+    if !receipt.status.is_final() {
+        return Err(Error::Mismatch);
+    }
+    let seq = i64::try_from(receipt.seq).map_err(|_| Error::Malformed)?;
+    let recorded_at = i64::try_from(receipt.recorded_at).map_err(|_| Error::Malformed)?;
+    let bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_host_lifecycle_commands
+          WHERE command_id=$1 AND host_id=$2 AND node_id=$3 AND seq=$4 AND request_digest=$5)",
+    )
+    .bind(&receipt.command_id)
+    .bind(&receipt.host_id)
+    .bind(&receipt.node_id)
+    .bind(seq)
+    .bind(&receipt.request_digest)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !bound {
+        return Err(Error::Mismatch);
+    }
+    sqlx::query(
+        "INSERT INTO admin_host_lifecycle_receipts
+           (command_id,host_id,receipt,status,state,error,recorded_at,received_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+    )
+    .bind(&receipt.command_id)
+    .bind(&receipt.host_id)
+    .bind(body)
+    .bind(receipt.status.as_str())
+    .bind(receipt.state.as_str())
+    .bind(receipt.error.map(HostError::as_str))
+    .bind(recorded_at)
+    .bind(at)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE admin_host_lifecycle_commands SET state='final' WHERE command_id=$1")
+        .bind(&receipt.command_id)
+        .execute(&mut *tx)
+        .await?;
+    // A rejected command consumes no sequence, except that `replay` proves the
+    // host has already consumed this one.
+    if receipt.status != ReceiptStatus::Rejected || receipt.error == Some(HostError::Replay) {
+        sqlx::query(
+            "UPDATE admin_host_lifecycle_hosts SET consumed_seq=GREATEST(consumed_seq,$2)
+              WHERE host_id=$1",
+        )
+        .bind(&receipt.host_id)
+        .bind(seq)
+        .execute(&mut *tx)
+        .await?;
+    }
+    record(
+        &mut tx,
+        None,
+        "admin.host.command.receipt",
+        &receipt.command_id,
+        json!({
+            "host_id": receipt.host_id,
+            "status": receipt.status.as_str(),
+            "state": receipt.state.as_str(),
+            "error": receipt.error.map(HostError::as_str),
+            "audit_id": receipt.audit_id,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+pub struct HistoryRow {
+    pub verb: String,
+    pub reason: String,
+    pub requester: Uuid,
+    pub state: String,
+    pub requested_at: i64,
+    pub status: Option<String>,
+    pub error: Option<String>,
+}
+
+pub struct Overview {
+    /// State and age in seconds from the newest receipt, if it is still fresh.
+    pub observed: Option<(String, i64)>,
+    pub open: bool,
+    pub unresolved: bool,
+    pub history: Vec<HistoryRow>,
+}
+
+pub async fn overview(pool: &PgPool, host_id: &str) -> Result<Overview, Error> {
+    let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
+    lock_host(&mut tx, host_id).await?;
+    let at = now(&mut tx).await?;
+    expire(&mut tx, host_id, at).await?;
+    let latest: Option<(String, i64)> = sqlx::query_as(
+        "SELECT state,recorded_at FROM admin_host_lifecycle_receipts
+          WHERE host_id=$1 ORDER BY recorded_at DESC,received_at DESC LIMIT 1",
+    )
+    .bind(host_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let observed = latest.and_then(|(state, recorded_at)| {
+        let age = at.saturating_sub(recorded_at);
+        (-CLOCK_SKEW_SECONDS..=STATE_FRESH_SECONDS)
+            .contains(&age)
+            .then(|| (state, age.max(0)))
+    });
+    let open = open_command(&mut tx, host_id).await?;
+    let unresolved = unresolved(&mut tx, host_id).await?;
+    let history = sqlx::query_as(
+        "SELECT c.verb,c.reason,c.requester,c.state,c.requested_at,r.status,r.error
+           FROM admin_host_lifecycle_commands c
+           LEFT JOIN admin_host_lifecycle_receipts r ON r.command_id=c.command_id
+          WHERE c.host_id=$1 ORDER BY c.requested_at DESC,c.command_id DESC LIMIT 20",
+    )
+    .bind(host_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Overview {
+        observed,
+        open,
+        unresolved,
+        history,
+    })
+}
