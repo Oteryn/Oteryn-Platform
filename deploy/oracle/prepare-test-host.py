@@ -2,7 +2,8 @@
 """Create the character-services files of a test host, each only when absent.
 
 Run as root on the new test host. It prints paths, never values, and changes
-nothing that already exists. The production host is refused. The Game database
+nothing that already exists. An existing path with another type, owner or mode is
+refused, and so is the production host. The Game database
 has its own script, prepare-game-db.py.
 """
 import argparse
@@ -52,27 +53,35 @@ def sync_directory(path):
         os.close(fd)
 
 
-def directory(path, mode, uid=None):
-    """Creates a directory, or checks that an existing one is safe to write to."""
+def metadata(path):
+    return path.lstat()
+
+
+def check_kept(path, is_kind, kind, mode, uid):
+    info = metadata(path)
+    if not is_kind(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != mode:
+        raise Refusal(f'{path} must be a {kind} with owner {uid} and mode {mode:04o}')
+
+
+def directory(path, mode, uid):
+    """Creates a directory, or checks that an existing one is as this script creates it."""
     if not os.path.lexists(path):
         path.mkdir(mode=0o700)
-        if uid is not None:
+        if uid != ROOT_UID:
             os.chown(path, uid, uid)
         path.chmod(mode)
         sync_directory(path.parent)
         print(f'created {path}')
         return
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode):
-        raise Refusal(f'{path} is not a directory')
-    if uid is None and (info.st_uid != ROOT_UID or info.st_mode & 0o022):
-        raise Refusal(f'{path} must be root-owned without group or other write access')
+    check_kept(path, stat.S_ISDIR, 'directory', mode, uid)
 
 
 def create(work, files, make):
     """Publishes the files that make() writes to `work`, all of them or none.
     files maps each target path to (mode, owner)."""
     present = [path for path in files if os.path.lexists(path)]
+    for path in present:
+        check_kept(path, stat.S_ISREG, 'regular file', *files[path])
     if len(present) == len(files):
         for path in files:
             print(f'kept    {path}')
@@ -134,7 +143,7 @@ def prepare(internal_name, native_name, peers):
     tls, state = ROOT / 'character-services-tls', ROOT / 'character-services-state'
     signer, game = ROOT / 'character-services-ca', ROOT / 'game-peers'
     for path, mode in ((ROOT, 0o700), (tls, 0o755), (state, 0o755), (signer, 0o700), (game, 0o700)):
-        directory(path, mode)
+        directory(path, mode, ROOT_UID)
     for child in ('custody', 'witness'):
         directory(state / child, 0o700, PORTAL_UID)
     public, private = (0o644, ROOT_UID), (0o400, PORTAL_UID)

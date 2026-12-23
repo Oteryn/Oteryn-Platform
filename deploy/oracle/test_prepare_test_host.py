@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 PEERS = ('game-lcfa.test-game.oteryn.com', 'game-commands')
+EUID = os.geteuid()
 ARGUMENTS = ('--internal-name', 'portal.test-host.internal', *PEERS)
 
 
@@ -47,6 +48,13 @@ class PrepareTestHost(unittest.TestCase):
             patcher = patch.object(target, attribute, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = patch.object(self.host, 'metadata', side_effect=self.recorded)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def recorded(self, path):
+        info = path.lstat()
+        return Mock(st_mode=info.st_mode, st_uid=self.owners.get(path.name, (info.st_uid,))[0])
 
     def prepare(self, *arguments):
         output = io.StringIO()
@@ -120,7 +128,7 @@ class PrepareTestHost(unittest.TestCase):
     def readme_values(self, staging):
         """The README's test-host command and character-services.env values."""
         section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
-        command = re.search(r'prepare-test-host\.py ((?:[^`]*?\\\n)*[^`]*?)\n *```', section)[1]
+        command = section.split('prepare-test-host.py ', 1)[1].split('```', 1)[0]
         rows = dict(re.findall(r'(?m)^\| `([A-Z_0-9]+)` \| `([^`]+)` \|$', section))
         mounted = staging.CHARACTER_TLS_DIRECTORY
         # Everything the table leaves to its text: files, switches and the issuer.
@@ -135,7 +143,7 @@ class PrepareTestHost(unittest.TestCase):
         return command.replace('\\\n', ' ').split(), rows, values
 
     def configured(self, staging, values, network='172.18.0.0/16 ', edge=True, tunnel=False):
-        """Runs configure() over the files prepare-test-host.py wrote."""
+        """Runs configure() over the files prepare-test-host.py wrote, as the real user."""
         def metadata(path, key):
             info = path.lstat()
             uid, gid = self.owners.get(path.name, (0, 0))
@@ -152,7 +160,8 @@ class PrepareTestHost(unittest.TestCase):
 
         directory = self.root / 'configured'
         directory.mkdir(exist_ok=True)
-        with patch.object(staging, 'ROOT', self.root), patch.object(staging, 'run', side_effect=run), \
+        with patch.object(os, 'geteuid', return_value=EUID), \
+                patch.object(staging, 'ROOT', self.root), patch.object(staging, 'run', side_effect=run), \
                 patch.object(staging, 'host_architecture', return_value='amd64'), \
                 patch.object(staging, 'host_settings', return_value=(False, {}, edge, tunnel)), \
                 patch.object(staging, 'character_services_environment', return_value=values), \
@@ -351,6 +360,9 @@ class PrepareTestHost(unittest.TestCase):
                 self.configured(staging, {}, edge=False, tunnel=True)
         self.origins()
         self.configured(staging, {}, edge=False, tunnel=True)
+        with patch.object(staging, 'PRODUCTION_STATE', self.root), \
+                self.assertRaisesRegex(staging.Refusal, 'tunnel is for a test host'):
+            self.configured(staging, {}, edge=False, tunnel=True)
         (self.root / 'tunnel-token').touch()
         with self.assertRaisesRegex(staging.Refusal, 'tunnel-token'):
             self.configured(staging, {}, edge=False, tunnel=True)
@@ -382,6 +394,65 @@ class PrepareTestHost(unittest.TestCase):
         self.assertIn(('oteryn-staging', '127.0.0.1', '18080'), published)
         self.assertFalse([name for stack in stacks for name, service in stack['services'].items()
                           if service.get('network_mode') == 'host'])
+
+    def test_the_edge_of_a_test_host_has_one_file_that_serves_only_test_names(self):
+        section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
+        command = section[section.index('   docker compose --project-directory /opt/oteryn-oracle'):]
+        command = command[:command.index('```')]
+        environment = section[section.index('   OTERYN_EDGE_PORTAL_HOST='):]
+        environment = environment[:environment.index('```')].replace('   ', '')
+        host = self.root.parent / 'oracle'
+        host.mkdir()
+        target = host / 'edge.compose.yml'
+        clean = {key: value for key, value in os.environ.items() if not key.startswith('OTERYN_')}
+
+        def create(text):
+            (host / '.env').write_text(text)
+            return subprocess.run(['sh', '-ec', command.replace('/opt/oteryn-oracle', str(host))],
+                                  cwd=HERE.parent.parent, env=clean, capture_output=True, text=True).returncode
+
+        # A missing or empty name leaves no file behind to start.
+        for name in ('PORTAL', 'API', 'LOGIN', 'GATEWAY', 'GAME'):
+            line = re.search(rf'(?m)^OTERYN_EDGE_{name}_HOST=.*\n', environment)[0]
+            for wrong in ('', line.partition('=')[0] + '=\n'):
+                with self.subTest(name=name, wrong=wrong):
+                    self.assertNotEqual(create(environment.replace(line, wrong)), 0)
+                    self.assertFalse(target.exists())
+        self.assertEqual(create(environment), 0)
+        (host / '.env').unlink()
+
+        def edge(file, **names):
+            return json.loads(subprocess.run(
+                ['docker', 'compose', '-f', str(file), 'config', '--format', 'json'],
+                env=clean | names, check=True, capture_output=True, text=True).stdout)
+
+        # A plain start with this file, without .env, still has the test configuration.
+        stack = edge(target)
+        service = stack['services']['edge']
+        self.assertEqual(stack['name'], 'oteryn-oracle-edge')
+        self.assertEqual({key: value for key, value in service['environment'].items() if key.endswith('_HOST')}, {
+            'OTERYN_EDGE_PORTAL_HOST': 'test.oteryn.com', 'OTERYN_EDGE_API_HOST': 'test-api.oteryn.com',
+            'OTERYN_EDGE_LOGIN_HOST': 'test-login.oteryn.com', 'OTERYN_EDGE_GATEWAY_HOST': 'test-gateway.oteryn.com',
+            'OTERYN_EDGE_GAME_HOST': 'test-game.oteryn.com'})
+        overlay = (HERE / 'edge-test.compose.yml').read_text().split('      - |\n', 1)[1]
+        script = ''.join(line[8:] or '\n' for line in overlay.splitlines(True))
+        self.assertEqual(service['command'], [script])
+        self.assertEqual({(mount['source'], mount['target']) for mount in service['volumes'] if mount['type'] == 'bind'},
+                         {(str(host / name), f'/etc/caddy/{name}')
+                          for name in ('Caddyfile', 'edge-test.Caddyfile', 'edge-test-redirect.Caddyfile')})
+        # The repository file alone needs an image that a test host never has.
+        base = edge(HERE / 'edge.compose.yml')['services']['edge']['image']
+        self.assertEqual(service['image'], base + '-test')
+        self.assertIn(f'-t {service["image"]} deploy/oracle', section)
+        self.assertNotRegex(section, re.escape(base) + r'(?!-test)')
+
+    def test_the_readme_blocks_the_private_paths_in_the_tunnel(self):
+        section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
+        path = section.split('` and the service `http_status:404`', 1)[0].rpartition('`')[2]
+        for private in ('/metrics', '/metrics/x', '/release/worker', '/release/'):
+            self.assertRegex(private, path)
+        for public in ('/', '/pl/metrics', '/releases', '/metricsx', '/health/ready'):
+            self.assertNotRegex(public, path)
 
     def test_the_readme_values_pass_every_check(self):
         staging = load('staging-deploy')
@@ -470,6 +541,42 @@ class PrepareTestHost(unittest.TestCase):
         self.assertEqual({path.name for path in after.keys() - before.keys()}, {'game-restore.crt', 'game-restore.key'})
         self.assertEqual({path: after[path] for path in before if path.is_file()},
                          {path: before[path] for path in before if path.is_file()})
+
+    def test_a_kept_path_must_be_as_it_was_created(self):
+        self.assertEqual(self.prepare('--native-name', 'test-login.oteryn.com', *ARGUMENTS)[0], 0)
+        kept = [self.root, *(path for path in self.root.rglob('*'))]
+        self.assertEqual(self.prepare('--native-name', 'test-login.oteryn.com', *ARGUMENTS)[0], 0)
+        for path in kept:
+            mode = stat.S_IMODE(path.lstat().st_mode)
+            moved = path.with_name('moved')
+
+            def refused(change):
+                before = self.snapshot()
+                code, output = self.prepare('--native-name', 'test-login.oteryn.com', *ARGUMENTS)
+                with self.subTest(path=path.name, change=change):
+                    self.assertEqual(code, 1, output)
+                    self.assertIn(f'refused: {path} must be a ', output)
+                    self.assertEqual(self.snapshot(), before)
+
+            path.chmod(mode ^ 0o040)
+            refused('mode')
+            path.chmod(mode)
+            with patch.dict(self.owners, {path.name: (4711, 4711)}):
+                refused('owner')
+            path.rename(moved)
+            path.symlink_to(moved)
+            refused('symlink')
+            path.unlink()
+            if moved.is_dir():
+                path.touch(mode)
+            else:
+                path.mkdir(mode)
+            path.chmod(mode)
+            with patch.dict(self.owners, {path.name: self.owners.get(path.name, (EUID, EUID))}):
+                refused('kind')
+            path.unlink() if path.is_file() else path.rmdir()
+            moved.rename(path)
+        self.assertEqual(self.prepare('--native-name', 'test-login.oteryn.com', *ARGUMENTS)[0], 0)
 
     def test_half_a_pair_or_an_unsafe_directory_is_refused(self):
         self.assertEqual(self.prepare()[0], 0)

@@ -1973,6 +1973,49 @@ class StagingDeploy(unittest.TestCase):
         self.kept_deploy(sha=newer, catalogue='{"new": 1}')
         self.assertFalse(self.ran('store-catalog'))
 
+    def test_a_failed_migration_keeps_the_name_of_the_last_migrated_build(self):
+        staging = self.staging
+        self.kept_deploy(volume=False)
+        newer = 'b' * 40
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.kept_deploy(sha=newer, fail='migrate')
+        self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': SHA, 'catalogue': None})
+        # A failure after the migration leaves the newer schema and its name.
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.kept_deploy(sha=newer, fail='install-legal-pages')
+        self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': newer, 'catalogue': None})
+        # A first install still starts over after either failure.
+        for fail in ('migrate', 'install-legal-pages'):
+            (self.root / staging.DATABASE_STATE).unlink()
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.kept_deploy(volume=False, fail=fail)
+            self.assertEqual(staging.database_state()['state'], 'pending')
+
+    def test_a_kept_database_has_a_long_migration_limit_that_also_ends_the_container(self):
+        staging = self.staging
+        self.kept_deploy(volume=False)
+        self.assertFalse(self.ran('oteryn-staging_migrate'))
+        self.kept_deploy(sha='b' * 40)
+        remove = ['docker', 'container', 'rm', '--force', 'oteryn-staging_migrate']
+        migrate, = self.ran('migrate')
+        self.assertEqual(self.commands[migrate][0], [
+            'run', '--rm', '--no-deps', '-T', '--name', 'oteryn-staging_migrate', 'portal', 'migrate'])
+        self.assertEqual([args for args, _ in self.commands].index(remove), migrate - 1)
+        limits = []
+
+        def expire(args, **kwargs):
+            commands.append(args)
+            if args[-1] == 'migrate':
+                limits.append(kwargs['timeout'])
+                raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+
+        commands = []
+        with patch.object(staging, 'run', side_effect=expire), \
+                self.assertRaisesRegex(staging.Refusal, 'not migrated in time'):
+            staging.migrate_kept_database(self.root)
+        self.assertGreaterEqual(limits[0], 3600)
+        self.assertEqual(commands[-1], remove)
+
     def test_failed_dump_stops_before_migrations_and_removes_nothing(self):
         staging = self.staging
         self.kept_deploy(volume=False)
@@ -2269,6 +2312,52 @@ class StagingDeploy(unittest.TestCase):
                 (self.root / 'public-origin').write_text(bad)
                 with self.assertRaises(staging.Refusal):
                     staging.configure(self.root, SHA)
+
+    def test_a_redeploy_of_a_test_host_starts_nothing_beside_the_serving_stack(self):
+        staging = self.staging
+        for name, host in (('public-origin', 'test'), ('admin-origin', 'test-staff')):
+            (self.root / name).write_text(f'https://{host}.oteryn.com\n')
+        overlay = {'services': {'character-services': {'networks': {
+            'net': {'ipv4_address': staging.EDGE_RELAY_NET_ADDRESS},
+            'edge': {'ipv4_address': staging.EDGE_RELAY_ADDRESS}}}}}
+        staging.host_tunnel(overlay)
+        fixed = {name for name, service in overlay['services'].items()
+                 if any('ipv4_address' in network for network in service['networks'].values())}
+        self.assertEqual(fixed, {'portal-public', 'character-services'})
+        directory = self.root / 'run' / SHA
+        prepared = directory / '.prepare'
+        prepared.mkdir(parents=True)
+        # The setting is new here or already served: neither may touch the live stack.
+        (self.root / staging.HOST_FILE).write_text('{"tunnel": "host"}')
+        for attempt in ('switched on', 'redeployed'):
+            staging.write(prepared / staging.CHARACTER_COMPOSE, json.dumps(overlay))
+            commands, torn_down = [], []
+
+            def run(args, **kwargs):
+                if args[:2] == ['docker', 'compose']:
+                    files = [args[index + 1] for index, word in enumerate(args) if word == '-f']
+                    self.assertIn(staging.CHARACTER_COMPOSE, files[-1])
+                    args = args[args.index(files[-1]) + 1:]
+                    if args[0] == 'down':
+                        torn_down.append(True)
+                    elif not torn_down:
+                        # Compose applies networks and fixed addresses for run and up.
+                        self.assertEqual(args, ['config', '--quiet'])
+                    if args[0] == 'run':
+                        self.assertFalse(fixed & set(args), args)
+                commands.append(args)
+                return subprocess.CompletedProcess([], 0)
+
+            with self.subTest(attempt=attempt), patch.object(staging, 'run', side_effect=run), \
+                    patch.object(staging, 'production_idle'), patch.object(staging, 'qualify'), \
+                    patch.object(staging, 'verify_build'), patch.object(staging, 'install_tls'), \
+                    patch.object(staging, 'seed_accounts'), patch.object(staging, 'wait_ready'):
+                staging.replace_stack(directory, SHA, 'smtp', {}, b'sample SQL', prepared=prepared)
+                check, = (args for args in commands if args[-1] == 'check-image')
+                self.assertEqual(check[:5], ['docker', 'run', '--rm', '--network', 'none'])
+                self.assertEqual(check[-2], staging.image_tag(SHA))
+                self.assertLess(commands.index(check), [args[0] for args in commands].index('down'))
+                self.assertTrue([args for args in commands if args[0] == 'run' and args[-1] == 'migrate'])
 
     def test_stack_replaces_only_exact_volumes_and_migrates_seeds_serves(self):
         staging = self.staging

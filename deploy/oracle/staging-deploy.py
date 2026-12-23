@@ -113,6 +113,7 @@ DATABASE_KEYS = 'database-keys.json'
 # Records the installation: pending until every first-install seed has run.
 DATABASE_STATE = 'database-state.json'
 DUMPS = 'dumps'
+MIGRATE_TIMEOUT = 7200
 DUMPS_KEPT = 7
 DUMP_MARGIN = 2 * 1024**3
 MAIL_TLS_RENEWAL_SECONDS = 5 * 24 * 60 * 60
@@ -599,11 +600,15 @@ def build(directory, sha, target):
     run([*args, str(portal)], timeout=7200)
     info = verify_image(image, sha)
     if target == 'runtime':
-        run(['docker', 'run', '--rm', '--network', 'none', '--read-only',
-             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
-             '--cpus', '0.3', '--memory', '512m', image, 'check-image'], timeout=120)
+        check_image(image)
         write(ROOT / 'run' / sha / BUILD_EVIDENCE, json.dumps(
             {'source_sha': sha, 'recipe_sha256': recipe, 'image_id': info['Id']}) + '\n')
+
+
+def check_image(image):
+    run(['docker', 'run', '--rm', '--network', 'none', '--read-only',
+         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+         '--cpus', '0.3', '--memory', '512m', image, 'check-image'], timeout=120)
 
 
 def browser_preflight(sha):
@@ -849,10 +854,14 @@ def character_compose(values):
     return {'services': services, 'x-game-lcfa': game_lcfa} if services or game_lcfa else {}
 
 
+def require_test_host(setting):
+    if os.path.lexists(PRODUCTION_STATE):
+        raise Refusal(f'{HOST_FILE}: {setting} is for a test host, this is the production host')
+
+
 def edge_attachment(values, listener):
     """Adds the listener relay, and nothing else, to the test host's edge network."""
-    if os.path.lexists(PRODUCTION_STATE):
-        raise Refusal(f'{HOST_FILE}: edge is for a test host, this is the production host')
+    require_test_host('edge')
     require_character_keys(values, (GATEWAY_BIND, *CHARACTER_TLS_FILES))
     if 'staging-gateway' not in listener['services'] or values[GATEWAY_BIND] != EDGE_GATEWAY_BIND:
         raise Refusal(f'character-services.env: edge needs the gateway login on {GATEWAY_BIND}={EDGE_GATEWAY_BIND}')
@@ -885,6 +894,7 @@ def edge_attachment(values, listener):
 
 def host_tunnel(listener):
     """Opens portal-public to the cloudflared process that already runs on the host."""
+    require_test_host('tunnel')
     if os.path.lexists(ROOT / 'tunnel-token'):
         raise Refusal(f'{HOST_FILE}: tunnel must not be set together with the file tunnel-token')
     public = public_origin()
@@ -1536,9 +1546,16 @@ def seed(directory, entity, args, *, output=False):
 
 def replace_stack(directory, sha, smtp_password, accounts, sample_sql, *, prepared):
     tunnel = tunnel_environment()
-    for service in ('portal', 'portal-public'):
-        compose(prepared, 'run', '--rm', '--no-deps', '-T', service, 'check-image',
-                env=tunnel or None, timeout=120)
+    if os.path.lexists(ROOT / HOST_FILE):
+        # The serving portal-public can hold a fixed address, and Compose would first
+        # apply changed network settings to the serving stack. The check reads only
+        # files of the image, so run it outside Compose.
+        compose(prepared, 'config', '--quiet', env={'COMPOSE_PROFILES': 'character-services'})
+        check_image(image_tag(sha))
+    else:
+        for service in ('portal', 'portal-public'):
+            compose(prepared, 'run', '--rm', '--no-deps', '-T', service, 'check-image',
+                    env=tunnel or None, timeout=120)
     if tunnel:
         compose(prepared, 'pull', 'cloudflared', env=tunnel)
     # Recheck eligibility after preparation, immediately before teardown. A
@@ -1614,6 +1631,21 @@ def dump_database(directory, sha):
         old.unlink()
 
 
+def migrate_kept_database(directory):
+    """Migrates a database whose size, and so the time this takes, keeps growing."""
+    name = f'{PROJECT}_migrate'
+    remove = ['docker', 'container', 'rm', '--force', name]
+    # An interrupted deploy can leave one behind.
+    run(remove, check=False)
+    try:
+        compose(directory, 'run', '--rm', '--no-deps', '-T', '--name', name, 'portal', 'migrate',
+                timeout=MIGRATE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # Only the Docker client ended; the container would keep migrating.
+        run(remove, check=False)
+        raise Refusal('the kept database was not migrated in time; its dump is in dumps/') from None
+
+
 def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared):
     keep = (prepared / KEEP_DATABASE).exists()
     installed = installed_database(keep)
@@ -1644,9 +1676,11 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'postgres', 'mail')
     if installed:
         dump_database(directory, installed['sha'])
+        migrate_kept_database(directory)
         write_database_state('complete', sha, installed['catalogue'])
     oneoff = ('run', '--rm', '--no-deps', '-T', 'portal')
-    compose(directory, *oneoff, 'migrate')
+    if not installed:
+        compose(directory, *oneoff, 'migrate')
     # Installs only documents that nobody has edited or published yet.
     compose(directory, *oneoff, 'install-legal-pages')
     if not installed:

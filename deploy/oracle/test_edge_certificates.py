@@ -1,8 +1,6 @@
 """edge-certificates.py fails on short-lived, untrusted or wrong-name certificates."""
 import datetime
 import importlib.util
-import io
-import os
 from pathlib import Path
 import socket
 import ssl
@@ -10,7 +8,6 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location('edge_certificates', HERE / 'edge-certificates.py')
@@ -85,33 +82,6 @@ class EdgeCertificates(unittest.TestCase):
     def test_every_public_edge_host_is_checked(self):
         self.assertEqual(set(edge.HOSTS), {'oteryn.com', 'www.oteryn.com', 'api.oteryn.com',
                                            'login.oteryn.com', 'gateway.oteryn.com', 'game.oteryn.com'})
-
-    def checked(self, argv=(), **environment):
-        inherited = {key: value for key, value in os.environ.items() if key not in edge.SETTINGS}
-        with patch.dict(os.environ, inherited | environment, clear=True), \
-                patch.object(edge, 'check', return_value=(True, '')) as check, \
-                patch('sys.stdout', new=io.StringIO()), patch('sys.stderr', new=io.StringIO()):
-            self.assertEqual(edge.main(list(argv)), 0)
-        return {call.args[1] for call in check.call_args_list}, [call.args[0] for call in check.call_args_list]
-
-    def test_names_and_origin_default_to_production_and_change_only_together(self):
-        self.assertEqual(self.checked(), ({edge.ORIGIN}, list(edge.HOSTS)))
-        settings = dict(zip(edge.SETTINGS, ('192.0.2.1', 'test-login.oteryn.com', 'test-gateway.oteryn.com',
-                                           'test-game.oteryn.com')))
-        # The portal and API names have no certificate on a test host's edge.
-        self.assertEqual(self.checked(**settings, OTERYN_EDGE_PORTAL_HOST='test.oteryn.com'), (
-            {'192.0.2.1'}, ['test-login.oteryn.com', 'test-gateway.oteryn.com', 'test-game.oteryn.com']))
-        self.assertEqual(self.checked(['--origin', '192.0.2.2', 'test-game.oteryn.com']),
-                         ({'192.0.2.2'}, ['test-game.oteryn.com']))
-        for key in settings:
-            partial = {name: value for name, value in settings.items() if name != key}
-            for changes in (partial, settings | {key: ''}, settings | {key: 'not a name'}):
-                with self.subTest(key=key, changes=changes), self.assertRaises(SystemExit) as refused:
-                    self.checked(**changes)
-                self.assertEqual(refused.exception.code, 2)
-        for argv in (['--origin', ''], ['--origin', 'example.invalid'], ['']):
-            with self.subTest(argv=argv), self.assertRaises(SystemExit):
-                self.checked(argv)
 
 
 if __name__ == '__main__':

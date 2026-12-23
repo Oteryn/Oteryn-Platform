@@ -1503,9 +1503,13 @@ key. Keep the host's address out of this repository.
    whose `cloudflared` runs on this host, add a rule with the target above for each
    tunnel name, before any rule without a host name. Keep the public Host header and
    the visitor IP header, leave Pseudo IPv4's overwrite mode off, and put the staff
-   name behind Cloudflare Access. The path rules of the `api.oteryn.com` site in the
-   `Caddyfile` do not apply to these names. Do not create `tunnel-token`.
-4. Create the character-services files. Each Game purpose has its own identity:
+   name behind Cloudflare Access. Do not create `tunnel-token`. The `Caddyfile` does
+   not see these requests, so its path rules do not apply: `/metrics` and `/release/*`
+   must be blocked in the tunnel. For each of the three names, put a rule with the path
+   `^/(metrics|release)(/|$)` and the service `http_status:404` before the name's own
+   rule.
+4. Create the character-services files, from the reviewed checkout. Each Game purpose
+   has its own identity:
 
    ```sh
    python3 deploy/oracle/prepare-test-host.py \
@@ -1534,8 +1538,7 @@ key. Keep the host's address out of this repository.
    the same command again. Then write `character-services.env` as described in
    [CHARACTER_SERVICES.md](CHARACTER_SERVICES.md), with the
    [values below](#identities-authorities-and-the-edge).
-5. Install `edge.compose.yml`, `edge-test.compose.yml`, `Caddyfile`,
-   `edge-test.Caddyfile`, `edge-test-redirect.Caddyfile` and
+5. Install `Caddyfile`, `edge-test.Caddyfile`, `edge-test-redirect.Caddyfile` and
    `game-supervisor.py` in `/opt/oteryn-oracle`, with this root-owned
    `/opt/oteryn-oracle/.env`. Leave `game-runtime.compose.yml` out:
    `prepare-game.sh` installs it there with the right image, and only when absent.
@@ -1563,14 +1566,29 @@ key. Keep the host's address out of this repository.
 
    A missing drop-in leaves the supervisor on the production name, so it finds no
    certificate and does not start Game. An empty or malformed name is refused.
+
+   Do not install `edge.compose.yml` from the repository: alone it serves the
+   production names. Create the edge Compose file of this host from the reviewed
+   checkout instead, and again after every change of `.env` or of the two sources:
+
+   ```sh
+   docker compose --project-directory /opt/oteryn-oracle \
+     --env-file /opt/oteryn-oracle/.env \
+     -f deploy/oracle/edge.compose.yml -f deploy/oracle/edge-test.compose.yml \
+     config --output /opt/oteryn-oracle/edge.compose.yml
+   ```
+
+   It is the only edge Compose file there and holds the test names itself, so a plain
+   restart with it cannot serve another name.
 6. After the owner's deploy decision, run the staging deploy with `--deploy-only`,
-   build the edge image, start it with its test overlay, then prepare Game. Run
-   the last command from the reviewed checkout:
+   build the edge image under its test tag, start it, then prepare Game. Run these
+   commands from the reviewed checkout:
 
    ```sh
    python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --deploy-only
-   docker compose -f /opt/oteryn-oracle/edge.compose.yml \
-     -f /opt/oteryn-oracle/edge-test.compose.yml up -d
+   docker build -f deploy/oracle/edge.Dockerfile \
+     -t oteryn-edge:2.11.7-l4-0.1.3-test deploy/oracle
+   docker compose -f /opt/oteryn-oracle/edge.compose.yml up -d
    OTERYN_GAME_DB_MEMORY=3g OTERYN_GAME_IMAGE=oteryn-game:<40-hex sha>-amd64 \
      bash deploy/oracle/prepare-game.sh
    ```
@@ -1578,15 +1596,34 @@ key. Keep the host's address out of this repository.
    Set `OTERYN_GAME_DB_MEMORY` on every later run too; without it the Game database
    is recreated with no limit.
 
-   The overlay refuses to start with a missing, empty or malformed name. Always pass
-   both files; `edge.compose.yml` alone serves the production names. The first Game
-   start follows [Game runtime and restart ownership](#game-runtime-and-restart-ownership).
-7. Check the certificates of the names that point at the host:
+   A missing or empty name stops the command of step 5; the edge refuses to start with
+   a malformed or production name. Never build or tag the image without `-test` on this
+   host: without it, the repository's `edge.compose.yml` cannot start here. The first
+   Game start follows [Game runtime and restart ownership](#game-runtime-and-restart-ownership).
+7. Check the certificates of the names that point at the host. Each must be valid for
+   its name and for 14 more days:
 
    ```sh
-   python3 edge-certificates.py --origin <host address> \
-     test-game.oteryn.com test-login.oteryn.com test-gateway.oteryn.com
+   for name in test-game.oteryn.com test-login.oteryn.com test-gateway.oteryn.com; do
+     if certificate=$(openssl s_client -connect <host address>:443 -servername "$name" \
+          -verify_hostname "$name" -verify_return_error </dev/null 2>/dev/null) &&
+        printf '%s' "$certificate" | openssl x509 -noout -checkend 1209600 >/dev/null
+     then echo "ok     $name"; else echo "FAILED $name"; fi
+   done
    ```
+
+   Then check the tunnel names without signing in:
+
+   ```sh
+   for url in https://test-staff.oteryn.com/ https://test.oteryn.com/metrics \
+              https://test.oteryn.com/release/worker; do
+     curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' "$url"
+   done
+   ```
+
+   The first must be Cloudflare Access: a 302 to `<team>.cloudflareaccess.com`, or its
+   403. If the portal answers, remove that tunnel rule until Access covers the name.
+   The other two must be 404; check `test-api.oteryn.com` the same way when it is used.
 
 ### Identities, authorities and the edge
 
@@ -1657,13 +1694,13 @@ This host also receives production names, from the production tunnel and from DN
 records. `edge-test.Caddyfile` answers 404 over HTTP to every name except the test
 names, to a request without a Host header and to a bare address. On 443 a handshake
 for any other name fails, and only `test-game.oteryn.com` is relayed to Game. No
-certificate is requested for a production name, and the overlay refuses one as a test
+certificate is requested for a production name, and the edge refuses one as a test
 name.
 
 `OTERYN_EDGE_REDIRECT_HOSTS` lists names, separated by commas, that get a temporary
 redirect (302) to the portal test host over plain HTTP, with path and query. Empty or
 absent turns it off. The answer is marked `no-store` and sends no HSTS header. The
-overlay refuses a malformed name, a repeated one and a test name.
+edge refuses a malformed name, a repeated one and a test name.
 
 In the production tunnel, point the rules for `oteryn.com` and `www.oteryn.com` at
 `http://172.18.0.10:80`. A rule to `https://172.18.0.10:443` cannot get the redirect:
@@ -1673,8 +1710,8 @@ an error from Cloudflare (502).
 ### The tunnel of the host
 
 `"tunnel": "host"` in `host.json` is for a host whose own `cloudflared` process serves
-the test names. It cannot be combined with the file `tunnel-token`, and it needs
-`public-origin` and `admin-origin`. The stack then starts no connector and waits for
+the test names. It is refused on the production host and
+together with the file `tunnel-token`, and it needs `public-origin` and `admin-origin`. The stack then starts no connector and waits for
 none. `portal-public` has the fixed address 172.31.254.3 on the internal network
 `tunnel`, with no published port. It trusts `CF-Connecting-IP` only from 172.31.254.1,
 the address that this network has on the host. The setting also gives the public
@@ -1725,7 +1762,9 @@ running stack. Its memory use has not been measured on this host.
 
 `host.json` is optional. It must be a regular `root:root` file that only root can
 write. Unknown keys and wrong values are refused before anything is stopped. Without
-the file, or without a key, the staging stack behaves as described above.
+the file, or without a key, the staging stack behaves as described above. To turn a
+setting off on a test host, remove its key and keep the file: its presence also makes
+the deploy check the new image without touching the serving stack.
 
 ```json
 {
@@ -1781,6 +1820,9 @@ Before migrations, each later deploy writes a checked `pg_dump -Fc` to
 `/opt/oteryn-staging/dumps/<UTC time>-<build>.dump` (root only). The name carries the
 build that last migrated that database. A failed dump stops the deploy before any
 migration; the old stack is already down then, and the database is untouched. The
+migration may take two hours; after that its container is removed and the deploy fails.
+After a failed migration the next dump keeps the older build's name but can hold part
+of the newer schema, so go back with the dump from before that failure. The
 last seven dumps stay. Every retry of a deploy adds one, so copy a dump you may need
 to another place first. The deploy refuses before the teardown when the disk has less
 free space than the size of the volume plus 2 GB.
@@ -1804,7 +1846,10 @@ docker exec -i oteryn-staging-postgres-1 pg_restore -U portal -d portal_e2e_stag
 python3 staging-deploy.py deploy <older full-sha> --deploy-only
 ```
 
-The same steps with the current SHA restore a dump without changing the build. A dump
+The older build writes a dump of its own before it migrates. That dump still carries the
+name of the newer build, although it holds the restored data; dumps after a successful
+deploy carry the older build's name again. The same steps with the current SHA restore
+a dump without changing the build. A dump
 holds only the portal database. The signing custody and evidence witness under
 `character-services-state/` stay as they are and can be ahead of a restored database;
 agree on that with the Game coordinator. An unchanged `store-catalog.json` is not
