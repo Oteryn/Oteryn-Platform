@@ -134,6 +134,25 @@ The world choices are the rows of the portal's `world_status` table, not a key o
 this file. A fresh staging database holds the sample worlds; Game rejects a
 creation for a world that it does not serve.
 
+To register the real test world, publish its route on the host, as root, after a
+deploy. The command uses a staff account with `game.world.admin` and takes the ids,
+host, port and TLS name that the Game coordinator gives:
+
+```sh
+actor=$(docker exec oteryn-staging-postgres-1 psql -U portal -d portal_e2e_staging -tAc \
+  "SELECT id FROM accounts WHERE email='staff-game-admin@staging.invalid'")
+docker exec oteryn-staging-portal-1 /app/oteryn-portal game-route publish --actor "$actor" \
+  '{"worldId":"<Game world UUIDv7>","name":"<world name>","region":"<region>",
+    "channelId":"<Game channel UUIDv7>","host":"<game host name>","port":<port>,
+    "tlsServerName":"<certificate DNS name>","version":1}'
+```
+
+It writes the `world_status` row the creation pages read: `id` is `worldId`, which
+must be Game's world UUIDv7, `name` is the world name and `location` is `region`.
+`pvp_type` stays empty, which the pages accept. An identical rerun changes nothing; a
+changed route needs a higher `version`. Without `keep_database`, the next deploy
+discards the world.
+
 ### Game client login
 
 The owner supplies the OAuth client registration. The shape of the one-line
