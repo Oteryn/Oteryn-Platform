@@ -4501,3 +4501,178 @@ async fn staff_contact_edit_waits_for_delivery(pending: bool) {
     }
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_http_profile_comment_clear_permission_bad_input_stale_and_repeat() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else {
+        return;
+    };
+    for (id, email) in [
+        (db.target, "comment-target@example.invalid"),
+        (db.support, "comment-support@example.invalid"),
+        (db.approver, "comment-admin@example.invalid"),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'fixture','active','en',now())")
+            .bind(id).bind(email).execute(&db.pool).await.unwrap();
+    }
+    let character = Uuid::now_v7();
+    let text = "private comment marker";
+    sqlx::query("INSERT INTO character_profiles(account_id,character_id,comment) VALUES($1,$2,$3)")
+        .bind(db.target)
+        .bind(character)
+        .bind(text)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let app = |account: Uuid| {
+        http::router(
+            db.pool.clone(),
+            Flags {
+                players: true,
+                ..Flags::default()
+            },
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            KickBrowser { account, mfa: true },
+            Staff,
+            Backend { id: db.target },
+        )
+    };
+    let path = format!("/admin/players/{}", db.target);
+    let page = |account: Uuid| {
+        let app = app(account);
+        let path = path.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get(path)
+                        .header("host", "staff.test")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            String::from_utf8(
+                to_bytes(response.into_body(), 100000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        }
+    };
+    // Support staff lack the enforcement permission: no text, no form.
+    let html = page(db.support).await;
+    assert!(!html.contains("value=\"clear-comment\""));
+    assert!(!html.contains(text));
+    let html = page(db.approver).await;
+    assert!(html.contains("value=\"clear-comment\""));
+    let seen = html
+        .split("name=\"seen\" value=\"")
+        .nth(1)
+        .and_then(|part| part.split('"').next())
+        .unwrap()
+        .to_owned();
+    let state = || {
+        let pool = db.pool.clone();
+        async move {
+            let comment: String =
+                sqlx::query_scalar("SELECT comment FROM character_profiles WHERE character_id=$1")
+                    .bind(character)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let audits: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_log WHERE action='players.profile_comment.cleared'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            (comment, audits)
+        }
+    };
+    let session = |account: Uuid| {
+        let app = app(account);
+        let path = path.clone();
+        let pool = db.pool.clone();
+        async move {
+            let (cookie, csrf, _) = kick_session(app, &path).await;
+            crate::test_staff::browser(&pool, account, &cookie)
+                .await
+                .unwrap();
+            (cookie, csrf)
+        }
+    };
+    let form = |csrf: &str, character: Uuid, seen: &str, reason: &str| {
+        format!(
+            "_csrf={csrf}&action=clear-comment&character={character}&seen={seen}&reason={reason}"
+        )
+    };
+    let (cookie, csrf) = session(db.support).await;
+    assert_eq!(
+        kick_post(
+            app(db.support),
+            &path,
+            &cookie,
+            form(&csrf, character, &seen, "support_case")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    let (cookie, csrf) = session(db.approver).await;
+    for (body, status) in [
+        (
+            form("wrong", character, &seen, "support_case"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            form(&csrf, character, &seen, ""),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            form(&csrf, character, "", "support_case"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            form(&csrf, Uuid::now_v7(), &seen, "support_case"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            form(&csrf, character, &"0".repeat(64), "support_case"),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        assert_eq!(
+            kick_post(app(db.approver), &path, &cookie, body).await,
+            status
+        );
+    }
+    assert_eq!(state().await, (text.to_owned(), 0));
+    // A repeated submit of the same form succeeds and writes nothing more.
+    for _ in 0..2 {
+        assert_eq!(
+            kick_post(
+                app(db.approver),
+                &path,
+                &cookie,
+                form(&csrf, character, &seen, "support_case")
+            )
+            .await,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(state().await, (String::new(), 1));
+    }
+    let recorded: String = sqlx::query_scalar(
+        "SELECT before::text || after::text FROM audit_log
+         WHERE action='players.profile_comment.cleared'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!recorded.contains(text));
+    db.close().await;
+}

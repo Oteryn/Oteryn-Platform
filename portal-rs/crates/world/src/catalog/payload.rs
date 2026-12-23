@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const PROFILE: &str = "oteryn:profile.public-content-view-v1";
 const ENTITY_FIELDS: &[&str] = &["payload_revision", "definition_revision"];
 const U32_MAX: i64 = u32::MAX as i64;
+/// The wiki projection's key and name bounds: a longer value would silently
+/// withhold the whole category, so it is refused here instead.
+const SPELL_KEY_BYTES: usize = 512;
+const SPELL_NAME_BYTES: usize = 256;
 
 pub(super) fn validate(snapshot: &Snapshot, entities: &BTreeMap<&str, &str>) -> Result<()> {
     if snapshot.content_profile_id != PROFILE {
@@ -93,6 +97,7 @@ fn validate_entity(entity: &Entity) -> Result<()> {
         }
         "creature" => validate_creature(data),
         "npc" => exact_fields(data, ENTITY_FIELDS, &[]),
+        "spell" => validate_spell(&entity.content_key, data),
         _ => Err(Error::InvalidInput),
     }
 }
@@ -144,6 +149,80 @@ fn validate_creature(data: &Value) -> Result<()> {
     let mut previous = None;
     for immunity in optional_array(data, "immunities")? {
         check_damage_type(immunity, &mut previous)?;
+    }
+    Ok(())
+}
+
+/// The public view of one spell. `groups` keeps the producer's order (primary
+/// first), so it is checked for unique names and never for sorting.
+fn validate_spell(content_key: &str, data: &Value) -> Result<()> {
+    exact_fields(
+        data,
+        &[
+            "payload_revision",
+            "definition_revision",
+            "name",
+            "carrier",
+            "vocations",
+            "level",
+            "soul",
+            "cooldown_ms",
+            "premium",
+            "wheel_unlock",
+            "groups",
+        ],
+        &["words", "magic_level", "mana"],
+    )?;
+    let (prefix, carried, not_carried) = match data["carrier"].as_str() {
+        Some("instant") => ("oteryn:spell.", "words", "magic_level"),
+        Some("rune") => ("oteryn:spell.rune.", "magic_level", "words"),
+        _ => return Err(Error::InvalidInput),
+    };
+    // The rune namespace sits inside `oteryn:spell.`, so only a rune may use it.
+    if content_key.len() > SPELL_KEY_BYTES
+        || !content_key
+            .strip_prefix(prefix)
+            .is_some_and(|slug| !slug.is_empty())
+        || (prefix == "oteryn:spell." && content_key.starts_with("oteryn:spell.rune."))
+        || data.get(carried).is_none()
+        || data.get(not_carried).is_some()
+        || source_text(&data["name"])?.len() > SPELL_NAME_BYTES
+    {
+        return Err(Error::InvalidInput);
+    }
+    if let Some(words) = data.get("words") {
+        source_text(words)?;
+    }
+    for field in ["level", "soul", "cooldown_ms", "magic_level", "mana"] {
+        if let Some(value) = data.get(field) {
+            integer(value, 0, U32_MAX)?;
+        }
+    }
+    if !data["premium"].is_boolean() || !data["wheel_unlock"].is_boolean() {
+        return Err(Error::InvalidInput);
+    }
+
+    let vocations = data["vocations"].as_array().ok_or(Error::InvalidInput)?;
+    let mut previous = None;
+    for vocation in vocations {
+        let vocation = source_text(vocation)?;
+        if previous.is_some_and(|prior| prior >= vocation) {
+            return Err(Error::InvalidInput);
+        }
+        previous = Some(vocation);
+    }
+
+    let groups = data["groups"].as_array().ok_or(Error::InvalidInput)?;
+    let mut names = BTreeSet::new();
+    for group in groups {
+        exact_fields(group, &["group", "cooldown_ms"], &[])?;
+        if !names.insert(source_text(&group["group"])?) {
+            return Err(Error::InvalidInput);
+        }
+        integer(&group["cooldown_ms"], 0, U32_MAX)?;
+    }
+    if vocations.is_empty() || groups.is_empty() {
+        return Err(Error::InvalidInput);
     }
     Ok(())
 }

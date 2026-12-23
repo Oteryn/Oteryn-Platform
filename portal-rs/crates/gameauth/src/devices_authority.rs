@@ -7,6 +7,9 @@ pub struct PlatformAuthority {
     pub oauth: oauth::Config,
     pub projection_authority: String,
 }
+fn client_unregistered(surface: &'static str) {
+    crate::refusal_log::warn(surface, "native_oauth_client_unregistered", None);
+}
 pub(crate) fn check_config(config: &oauth::Config) -> Result<()> {
     if !config.enabled
         || config.clients.iter().any(|entry| {
@@ -52,6 +55,11 @@ impl NativeAuthority for PlatformAuthority {
         Box::pin(async move {
             oauth::native_enrollment(db, &self.oauth, bearer)
                 .await
+                .inspect_err(|e| {
+                    if *e == oauth::Error::InvalidClient {
+                        client_unregistered("device_enroll");
+                    }
+                })
                 .map_err(|e| match e {
                     oauth::Error::Unavailable => Failure::Unavailable,
                     _ => Failure::Denied,
@@ -187,9 +195,10 @@ impl tickets::OAuthAuthority for PlatformAuthority {
                 .map_err(|e| match e {
                     oauth::Error::Unavailable => tickets::Error::Unavailable,
                     oauth::Error::InvalidClient => {
-                        // Only a live token reaches this: the configured client is not
-                        // a UUID or has no enabled `oauth_native_clients` row.
-                        tracing::warn!("native login refused: OAuth client is not registered");
+                        // Only a known token reaches this (it may be expired or revoked):
+                        // its client is not a UUID or has no enabled
+                        // `oauth_native_clients` row.
+                        client_unregistered("native_login");
                         tickets::Error::Unauthorized
                     }
                     _ => tickets::Error::Unauthorized,

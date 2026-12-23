@@ -133,3 +133,27 @@ The external producer owner must separately select exact identity forms, capabil
 6. Delayed/replayed evidence cannot silently lower accepted authority revision or reactivate a retired authority epoch.
 7. Compatibility remains explicit and removable without changing the native contract.
 8. Non-native `ReferenceContent` never participates in authoritative activation or fallback and cannot mint native identity.
+
+## Proposed addition: `spell` entity (payload revision 1)
+
+Status: proposed. The Platform reader for testing and pre-production accepts it; the Game producer side is not yet agreed as final. It applies to `content_profile_id` `oteryn:profile.public-content-view-v1`, `entities[]` with `type` and `capability_id` `spell`, public view only. A snapshot without spells is unchanged.
+
+`content_key` is `oteryn:spell.<slug>` for carrier `instant` and `oteryn:spell.rune.<slug>` for carrier `rune`; `<slug>` is non-empty, under the envelope's key grammar. An instant key never starts with `oteryn:spell.rune.`. The 512-byte key and 256-byte name limits are Platform reader limits (the wiki projection bounds), not yet agreed payload.
+
+`data` members, with no others allowed:
+
+| member | required | value |
+|---|---|---|
+| `payload_revision` | yes | `1` |
+| `definition_revision` | yes | as for the other entity types |
+| `name` | yes | non-empty text, at most 256 bytes (reader limit) |
+| `carrier` | yes | `instant` or `rune` |
+| `words` | `instant` only, forbidden for `rune` | non-empty text |
+| `magic_level` | `rune` only, forbidden for `instant` | integer 0..4294967295 |
+| `vocations` | yes | non-empty array of text, sorted, unique |
+| `level`, `soul`, `cooldown_ms` | yes | integer 0..4294967295 |
+| `mana` | no | integer 0..4294967295 |
+| `premium`, `wheel_unlock` | yes | boolean |
+| `groups` | yes | non-empty array of `{"group": text, "cooldown_ms": integer 0..4294967295}`, primary first, `group` unique |
+
+Text has no control characters and no leading or trailing whitespace. There is no price, formula or power member. Any other member, type, key or range refuses the whole snapshot. An absent optional member is unknown, not zero. As for the other categories, the wiki shows spells only when the capability is `complete`, and each entry only after the separate Platform visibility approval.

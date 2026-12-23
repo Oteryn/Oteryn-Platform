@@ -543,7 +543,11 @@ def player_guard(files, file, method, permissions):
     handlers = [(action, re.findall(r'\bs\s*\.\s*(\w+)\s*\(', arm)) for action, arm in zip(arms[1::2], arms[2::2])]
     handlers += [(action, [handler]) for action, handler in re.findall(
         r'if form\.action == "([a-z-]+)"[^{]*\{\s*match s\s*\.\s*(\w+)\(', change)]
-    if change.count("form.action ==") != len(handlers) - len(arms[1::2]):
+    # A command run here names its own permission and the page permission it repeats.
+    inline = re.findall(
+        r'if form\.action == "([a-z-]+)" \{\s*let view_authority\b.*?permission: Permission::(\w+)'
+        r'.*?view_authority\s*\.check\(db, context, Permission::(\w+)\)', change, re.S)
+    if change.count("form.action ==") != len(handlers) - len(arms[1::2]) + len(inline):
         raise ValueError("unresolved player command comparison")
     actions = {}
     for action, called in handlers:
@@ -554,12 +558,15 @@ def player_guard(files, file, method, permissions):
     action_all = {"approve-reset": [
         permissions[p] for p in re.findall(r"Permission::(\w+)", approval)
     ]}
+    for action, granted, view in inline:
+        actions[action] = permissions[granted]
+        action_all[action] = [permissions[view]]
 
     # Two further command families name a field. Both also need the ticket permission.
     edits = files[str(Path(file).with_name("edits.rs"))]
     parsed = re.findall(r'"([a-z-]+)" => Some\(Self::(\w+)\)', function_body(edits, "parse"))
     required = dict(re.findall(r'Self::(\w+) => Permission::(\w+)', function_body(edits, "permission")))
-    view = section(change, r'view_authority\s*\.check\(db, context, Permission::(\w+)\)')
+    view = section(change[change.index("Field::parse("):], r'view_authority\s*\.check\(db, context, Permission::(\w+)\)')
     for action, field in parsed:
         granted = permissions[required[field]]
         if actions.setdefault(action, granted) != granted:

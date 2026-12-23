@@ -143,6 +143,10 @@ pub enum AuditChange {
         account: Uuid,
         request: Uuid,
     },
+    ProfileComment {
+        account: Uuid,
+        character: Uuid,
+    },
     #[cfg(test)]
     TestLocale {
         account: Uuid,
@@ -200,6 +204,12 @@ impl AuditChange {
                 account,
                 json!({"pending": false}),
                 json!({"pending": true, "request": request}),
+            ),
+            Self::ProfileComment { account, character } => (
+                "players.profile_comment.cleared",
+                account,
+                json!({"character": character, "comment": "present"}),
+                json!({"character": character, "comment": "cleared"}),
             ),
             #[cfg(test)]
             Self::TestLocale { account } => (

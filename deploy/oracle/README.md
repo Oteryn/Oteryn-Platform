@@ -1949,6 +1949,16 @@ docker pull ghcr.io/oteryn/oteryn-full-stack-portal:<full-sha>
 
 The browser and PostgreSQL test images of a qualification are still built on the host.
 
+No workflow of this repository publishes that package today. The full-stack Game gate
+builds the portal image on an amd64 runner for pull request heads that touch `portal-rs/`
+or `deploy/`, but does not push it. So with the key set, a deploy builds on the host,
+unless `<that name>:<full-sha>` was published from elsewhere, built for the host's
+architecture with the revision label above.
+
+To switch it on: add `"portal_image"` to `host.json` of the test host, deploy, and read
+in the deployment summary whether the image was taken or built. Remove the key to switch
+it off.
+
 ### Real data instead of sample data
 
 `"sample_data": false` in `host.json` (default `true`) makes a deploy load no sample

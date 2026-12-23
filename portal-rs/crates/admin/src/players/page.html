@@ -93,6 +93,26 @@
   {% endfor %}
 </section>
 {% endif %}
+{% if !comments.is_empty() %}
+<section class="op-stack">
+  <h2>{{ self.t("comments-title") }}</h2>
+  <p>{{ self.t("comments-help") }}</p>
+  {% for item in comments %}
+  <form method="post" action="/admin/players/{{ row.id }}" class="op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="character" value="{{ item.character }}">
+    <input type="hidden" name="seen" value="{{ item.seen }}">
+    <h3 id="comment-{{ item.character }}">{{ item.character }}</h3>
+    <p>{{ item.comment }}</p>
+    <div class="op-field">
+      <label for="comment-reason-{{ item.character }}">{{ reason }}</label>
+      <select class="op-input" id="comment-reason-{{ item.character }}" name="reason" required><option value=""></option><option value="support_case">{{ support_reason }}</option></select>
+    </div>
+    <button class="op-button" name="action" value="clear-comment" aria-describedby="comment-{{ item.character }}">{{ self.t("comment-clear") }}</button>
+  </form>
+  {% endfor %}
+</section>
+{% endif %}
 {% if status_edit %}
 <form method="post" action="/admin/players/{{ row.id }}" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">

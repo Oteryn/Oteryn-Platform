@@ -154,9 +154,34 @@ async fn handle(
     if let Some(Extension(authority)) = authority {
         sessions.authority = authority;
     }
+    let surface = surface(request.uri().path());
     match dispatch(sessions, request).await {
         Ok(value) => axum::Json(value).into_response(),
-        Err(error) => failure(error),
+        Err(error) => {
+            crate::refusal_log::warn(surface, reason(error), None);
+            failure(error)
+        }
+    }
+}
+fn surface(path: &str) -> &'static str {
+    match path.strip_prefix(BASE) {
+        Some("/tickets") => "device_ticket",
+        Some("/native-characters") => "device_characters",
+        Some("/revoke") => "device_revoke",
+        _ => "device_enroll",
+    }
+}
+/// Log codes. Several of these share one wire answer.
+fn reason(error: Failure) -> &'static str {
+    match error {
+        Failure::Denied => "device_denied",
+        Failure::Forbidden => "device_forbidden",
+        Failure::Conflict => "device_conflict",
+        Failure::Unavailable => "device_unavailable",
+        Failure::Retryable => "device_retry_exhausted",
+        Failure::Invalid => "device_request_invalid",
+        Failure::TooLarge => "device_request_too_large",
+        Failure::Throttled => "device_throttled",
     }
 }
 
@@ -317,6 +342,29 @@ pub(super) fn decode_enrollment(body: &[u8], query: bool) -> Result<(bool, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refusals_have_stable_reason_and_surface_codes() {
+        for (error, code) in [
+            (Failure::Denied, "device_denied"),
+            (Failure::Forbidden, "device_forbidden"),
+            (Failure::Conflict, "device_conflict"),
+            (Failure::Unavailable, "device_unavailable"),
+            (Failure::Retryable, "device_retry_exhausted"),
+            (Failure::Invalid, "device_request_invalid"),
+            (Failure::TooLarge, "device_request_too_large"),
+            (Failure::Throttled, "device_throttled"),
+        ] {
+            assert_eq!(reason(error), code);
+        }
+        for (suffix, name) in [
+            ("", "device_enroll"),
+            ("/tickets", "device_ticket"),
+            ("/native-characters", "device_characters"),
+            ("/revoke", "device_revoke"),
+        ] {
+            assert_eq!(surface(&format!("{BASE}{suffix}")), name);
+        }
+    }
     #[test]
     fn exact_requests() {
         let bound = include_bytes!(

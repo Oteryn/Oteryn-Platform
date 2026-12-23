@@ -82,3 +82,8 @@ save-status = Save account status
 support-reason = Support case
 
 edit-delivery-paused = Verification email is temporarily unavailable. Try this edit again when delivery resumes.
+comments-title = Character profile comments
+comments-help = Clearing removes the public comment. The text is not kept.
+comment-clear = Clear comment
+comment-cleared = Comment cleared.
+comment-changed = The comment changed after this page was opened. Reload the account and review it again.

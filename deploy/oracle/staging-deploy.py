@@ -286,6 +286,24 @@ ADMIN_SIGNER_NOT_AFTER = 'PORTAL_ADMIN_CONTROL_SIGNER_NOT_AFTER'
 ADMIN_CONTROL_KEYS = (ADMIN_CONTROL, ADMIN_AGENTS, ADMIN_OPERATIONS, ADMIN_CATALOG_READS,
                       ADMIN_SIGNER_FILE, ADMIN_SIGNER_ID, ADMIN_SIGNER_NOT_BEFORE,
                       ADMIN_SIGNER_NOT_AFTER, ADMIN_LOST_AFTER)
+# Host lifecycle relay (HOST_LIFECYCLE.md). Only the staff portal reads these.
+HOST_ENABLED = 'OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED'
+HOST_ID = 'OTERYN_ADMIN_HOST_LIFECYCLE_HOST_ID'
+HOST_NODE_ID = 'OTERYN_ADMIN_HOST_LIFECYCLE_NODE_ID'
+HOST_RELAY = 'OTERYN_ADMIN_HOST_LIFECYCLE_RELAY_SAN'
+HOST_OPS_KEY_FILE = 'OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_FILE'
+HOST_OPS_KEY_ID = 'OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_ID'
+HOST_OPS_NOT_BEFORE = 'OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_NOT_BEFORE'
+HOST_OPS_NOT_AFTER = 'OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_NOT_AFTER'
+HOST_RECEIPT_KEY = 'OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_PUBLIC_KEY'
+HOST_RECEIPT_KEY_ID = 'OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_ID'
+HOST_RECEIPT_NOT_BEFORE = 'OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_BEFORE'
+HOST_RECEIPT_NOT_AFTER = 'OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_AFTER'
+HOST_LIFECYCLE_KEYS = (HOST_ENABLED, HOST_ID, HOST_NODE_ID, HOST_RELAY, HOST_OPS_KEY_FILE,
+                       HOST_OPS_KEY_ID, HOST_OPS_NOT_BEFORE, HOST_OPS_NOT_AFTER, HOST_RECEIPT_KEY,
+                       HOST_RECEIPT_KEY_ID, HOST_RECEIPT_NOT_BEFORE, HOST_RECEIPT_NOT_AFTER)
+# The desktop clients of PORTAL_OAUTH_CONFIG that a test host registers.
+OAUTH_CLIENTS = 'oauth-clients.json'
 # The deployed staging profile keeps the read-only public features. Sales run
 # on SANDBOX_SALES_FLAGS; the Game side comes only from the host file.
 PUBLIC_FLAGS = (
@@ -847,7 +865,7 @@ def character_services_environment():
                 key, separator, value = line.partition('=')
                 if not separator or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
                     raise Refusal(f'{name}: expected KEY=VALUE on line {number}')
-                if key not in CHARACTER_KEYS and key not in ADMIN_CONTROL_KEYS:
+                if key not in CHARACTER_KEYS and key not in (*ADMIN_CONTROL_KEYS, *HOST_LIFECYCLE_KEYS):
                     raise Refusal(f'{name}: key {key} is not allowed')
                 if key in values:
                     raise Refusal(f'{name}: duplicate key {key}')
@@ -1108,12 +1126,14 @@ def require_authority(values, key):
 
 
 def require_oauth_clients(values):
-    """The portal finishes a game login only for a canonical RFC 4122 UUID client id."""
+    """The portal finishes a game login only for a canonical RFC 4122 UUID client id.
+    Returns the distinct ids of an enabled login."""
     raw = values.get('PORTAL_OAUTH_CONFIG')
     if raw is None:
-        return
+        return []
     try:
-        identifiers = [client['client_id'] for client in json.loads(raw).get('clients', [])]
+        config = json.loads(raw)
+        identifiers = [client['client_id'] for client in config.get('clients', [])]
         valid = all(canonical_uuid(value) and uuid.UUID(value).version in range(1, 9)
                     for value in identifiers)
     except (ValueError, AttributeError, KeyError, TypeError):
@@ -1121,6 +1141,7 @@ def require_oauth_clients(values):
     if not valid:
         raise Refusal('character-services.env: PORTAL_OAUTH_CONFIG needs JSON clients whose '
                       'client_id is a lowercase RFC 4122 UUID, version 1 to 8')
+    return list(dict.fromkeys(identifiers)) if config.get('enabled') is True else []
 
 
 def commerce_provider(directory, test_host, staff_host):
@@ -1502,7 +1523,8 @@ def require_catalog_push(catalog, character):
 
 
 def catalog_push(catalog, character, listener, agent_sans):
-    """Adds the push settings to portal-public only, and only when push is on."""
+    """Adds the push settings to portal-public only, and only when push is on.
+    Returns the peer identities that are not keys of the character file."""
     enabled, sans = require_catalog_push(catalog, character)
     others = [(ADMIN_AGENTS, san) for san in agent_sans]
     if PROJECTIONS_SAN in character:
@@ -1514,6 +1536,51 @@ def catalog_push(catalog, character, listener, agent_sans):
         # Compose interpolates "$" in an overlay.
         listener['services']['portal-public'].setdefault('environment', {}).update(
             {key: value.replace('$', '$$') for key, value in catalog.items()} | {CATALOG_PUBLICATION: 'true'})
+    return others
+
+
+def host_lifecycle(lifecycle, character, listener, peers):
+    """Adds the host lifecycle relay settings to the staff portal only. The portal
+    answers 503, or refuses every internal route, without a clear error when one of
+    them is missing or wrong, so refuse here."""
+    enabled = lifecycle.get(HOST_ENABLED, 'false')
+    if enabled not in ('true', 'false'):
+        raise admin_refusal(HOST_ENABLED, 'must be true or false')
+    if enabled == 'false':
+        return
+    require_test_host(HOST_ENABLED, 'character-services.env')
+    require_character_keys(lifecycle, HOST_LIFECYCLE_KEYS)
+    require_character_keys(character, (CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES))
+    if not admin_origin(public_origin()):
+        raise admin_refusal(HOST_ENABLED, 'needs the staff panel: the file admin-origin')
+    require_distinct_identities(character, [*peers, (HOST_RELAY, lifecycle[HOST_RELAY])])
+    for key in (HOST_ID, HOST_NODE_ID, HOST_OPS_KEY_ID, HOST_RECEIPT_KEY_ID):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', lifecycle[key]):
+            raise admin_refusal(key, 'must be 1 to 128 letters, digits, "_" or "-"')
+    if lifecycle[HOST_OPS_KEY_ID].startswith('platform-admin-signer'):
+        raise admin_refusal(HOST_OPS_KEY_ID, 'must not name the admin control signer')
+    for keys in ((HOST_OPS_NOT_BEFORE, HOST_OPS_NOT_AFTER),
+                 (HOST_RECEIPT_NOT_BEFORE, HOST_RECEIPT_NOT_AFTER)):
+        for key in keys:
+            if not re.fullmatch(r'[0-9]{1,12}', lifecycle[key]):
+                raise admin_refusal(key, 'must be Unix seconds')
+        if not current_window(*(int(lifecycle[key]) for key in keys)):
+            raise admin_refusal(keys[1], 'and _NOT_BEFORE need a current key window')
+    receipt = lifecycle[HOST_RECEIPT_KEY]
+    if not (re.fullmatch(r'[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]', receipt)
+            and ed25519_public_key(base64.urlsafe_b64decode(receipt + '='))):
+        raise admin_refusal(HOST_RECEIPT_KEY, 'must be an Ed25519 public key as unpadded base64url')
+    mount = character_mount_file(lifecycle, HOST_OPS_KEY_FILE, private=True)
+    # A raw seed. Its size comes from metadata; it is never opened here.
+    if staging_character_metadata(Path(mount['source']), HOST_OPS_KEY_FILE).st_size != 32:
+        raise admin_refusal(HOST_OPS_KEY_FILE, 'must hold a raw 32-byte Ed25519 seed')
+    portal = listener['services']['portal-public']
+    if mount['target'] in [other['target'] for other in portal['volumes']]:
+        raise Refusal('character-services mount paths must be distinct')
+    portal['volumes'] = [*portal['volumes'], mount]
+    # Compose interpolates "$" in an overlay.
+    portal.setdefault('environment', {}).update(
+        {key: value.replace('$', '$$') for key, value in lifecycle.items()})
 
 
 def require_catalog_memory(limits):
@@ -1824,9 +1891,10 @@ def configure(directory, sha):
     character = character_services_environment()
     control = {key: character.pop(key) for key in ADMIN_CONTROL_KEYS if key in character}
     catalog = {key: character.pop(key) for key in CATALOG_KEYS if key in character}
+    lifecycle = {key: character.pop(key) for key in HOST_LIFECYCLE_KEYS if key in character}
     sample = host_sample_data()
     if not sample:
-        for key, value in {**character, **control, **catalog}.items():
+        for key, value in {**character, **control, **catalog, **lifecycle}.items():
             if SAMPLE_AUTHORITY in value:
                 raise Refusal(f'character-services.env: {key} names the staging sample authority '
                               f'while {HOST_FILE} sample_data is false')
@@ -1839,13 +1907,19 @@ def configure(directory, sha):
                               f'while {HOST_FILE} sample_data is false')
     listener = character_compose(character)
     require_character_creation(character)
-    require_oauth_clients(character)
+    oauth_clients = require_oauth_clients(character)
+    # A test host registers them after the migration; a production host never does.
+    oauth_path = directory / OAUTH_CLIENTS
+    oauth_path.unlink(missing_ok=True)
+    if oauth_clients and not os.path.lexists(PRODUCTION_STATE):
+        write(oauth_path, json.dumps(oauth_clients) + '\n')
     if edge:
         edge_attachment(character, listener)
     if tunnel:
         host_tunnel(listener)
     agent_sans = admin_control(control, character, listener)
-    catalog_push(catalog, character, listener, agent_sans)
+    peers = catalog_push(catalog, character, listener, agent_sans)
+    host_lifecycle(lifecycle, character, listener, peers)
     if catalog.get(CATALOG_PUSH) == 'true':
         require_catalog_memory(limits)
     store, catalogue, store_status = store_profile(character)
@@ -1977,7 +2051,7 @@ def configure(directory, sha):
     sensitive.extend(value for entry in accounts.values() for value in entry.values())
     # Switches and numbers from the host file are no secrets; redacting "true" or
     # "30" would blank every report.
-    sensitive.extend(value for values in (character, control, catalog)
+    sensitive.extend(value for values in (character, control, catalog, lifecycle)
                      for value in values.values() if len(value) >= SENSITIVE_LENGTH)
     sensitive.extend(commerce_provider(directory, test_host, bool(admin)))
     return smtp_password, test_password, accounts, sensitive
@@ -2184,6 +2258,18 @@ def seed_store_catalogue(directory):
                 data=json.dumps({'file': STORE_CATALOG_MOUNT}).encode())
     except subprocess.SubprocessError:
         raise Refusal(f'the portal did not accept {STORE_CATALOG}') from None
+
+
+def seed_oauth_clients(directory):
+    """An idempotent ensure of the row that a desktop game login needs."""
+    path = directory / OAUTH_CLIENTS
+    if not path.is_file():
+        return
+    for client in json.loads(path.read_text()):
+        try:
+            seed(directory, 'oauth-native-client', {'clientId': client})
+        except subprocess.SubprocessError:
+            raise Refusal('the OAuth native client of PORTAL_OAUTH_CONFIG could not be registered') from None
 
 
 def seed(directory, entity, args, *, output=False):
@@ -2557,7 +2643,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
             env={'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
     # Optional files that the new configuration omits must not survive a replay.
     for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV, STORE_CATALOG, LIMITS_COMPOSE, KEEP_DATABASE,
-                 COMMERCE_COMPOSE, COMMERCE_KEY, REAL_DATA):
+                 COMMERCE_COMPOSE, COMMERCE_KEY, REAL_DATA, OAUTH_CLIENTS):
         if not (prepared / name).exists():
             (directory / name).unlink(missing_ok=True)
     for path in prepared.iterdir():
@@ -2597,6 +2683,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     # Importing the same file again would undo a later activation by staff.
     if not installed or digest != installed['catalogue']:
         seed_store_catalogue(directory)
+    seed_oauth_clients(directory)
     if installed:
         refresh_password_ranges(directory)
     else:

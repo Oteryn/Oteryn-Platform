@@ -613,9 +613,17 @@ where
             _ => Router::new().route(path, get(page::<B>)),
         }
         .with_state(state.clone());
-        if area == "access" {
-            // Role managers and Game staff share this page. The guard decides, so
-            // a refusal is audited like every other panel refusal.
+        // Areas more than one staff group may open. The guard decides, so a refusal
+        // is audited like every other panel refusal.
+        let any: Option<&[Permission]> = match area {
+            // Support staff reach the landing page; Game reads are checked again inside.
+            "players" => Some(&[Permission::GamePlayerRead, Permission::ManageSupportTickets]),
+            "audit" => Some(&[Permission::ViewAudit, Permission::GameAuditRead]),
+            // Role managers and Game staff share this page.
+            "access" => Some(&[Permission::ManageRoles, Permission::GameOpsRead]),
+            _ => None,
+        };
+        if let Some(any) = any {
             routes = routes.merge(crate::web::guarded_any_with(
                 page,
                 pool.clone(),
@@ -627,7 +635,7 @@ where
                         deploy: false,
                     },
                 ),
-                &[Permission::ManageRoles, Permission::GameOpsRead],
+                any,
             ));
             continue;
         }

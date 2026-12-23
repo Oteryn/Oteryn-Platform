@@ -257,14 +257,21 @@ pub fn authenticated_release(routes: Router, tokens: Option<ServiceTokens>) -> R
 async fn handle(State(app): State<App>, request: Request) -> Response {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     if let Err(refused) = authenticate(app.config.tokens.as_ref(), request.headers()) {
+        log_unauthenticated("admission", app.config.tokens.as_ref());
         return *refused;
     }
     let raw = match tokio::time::timeout_at(deadline, to_bytes(request.into_body(), wire::MAX_BODY))
         .await
     {
         Ok(Ok(raw)) => raw,
-        Ok(Err(_)) => return refusal(Error::Malformed, None),
-        Err(_) => return refusal(Error::Unavailable, None),
+        Ok(Err(_)) => {
+            log_refused(Error::Malformed);
+            return refusal(Error::Malformed, None);
+        }
+        Err(_) => {
+            log_refused(Error::Unavailable);
+            return refusal(Error::Unavailable, None);
+        }
     };
     let attempt = wire::attempt(&raw);
     // A protocol 3 request answers in protocol 3 only while its switch is on.
@@ -274,6 +281,7 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
         2
     };
     if !app.config.enabled || !app.config.budget_in_range() {
+        crate::refusal_log::warn("admission", "admission_disabled", None);
         return refusal_for(Error::Unavailable, attempt.as_deref(), protocol, &[]);
     }
     let charged = tokio::time::timeout_at(
@@ -296,12 +304,16 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
         };
         if !repeated {
             record_budget_refusal(&BUDGET_REFUSALS, &error);
+            log_refused(error);
             return refusal_for(error, attempt.as_deref(), protocol, &[]);
         }
     }
     let decoded = match decoded {
         Ok(decoded) => decoded,
-        Err(error) => return refusal_for(error, attempt.as_deref(), protocol, &[]),
+        Err(error) => {
+            log_refused(error);
+            return refusal_for(error, attempt.as_deref(), protocol, &[]);
+        }
     };
     match store::finish_attempt(
         deadline,
@@ -317,12 +329,44 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
     .await
     {
         Ok(body) => response(StatusCode::OK, body),
-        Err(refused) => refusal_for(
-            refused.error,
-            attempt.as_deref(),
-            decoded.protocol,
-            &refused.channels,
-        ),
+        Err(refused) => {
+            log_refused(refused.error);
+            refusal_for(
+                refused.error,
+                attempt.as_deref(),
+                decoded.protocol,
+                &refused.channels,
+            )
+        }
+    }
+}
+fn log_unauthenticated(surface: &'static str, tokens: Option<&ServiceTokens>) {
+    let reason = if tokens.is_some() {
+        "service_unauthorized"
+    } else {
+        "service_credential_unconfigured"
+    };
+    crate::refusal_log::warn(surface, reason, None);
+}
+fn log_refused(error: Error) {
+    crate::refusal_log::warn("admission", admission_reason(error), None);
+}
+/// Log codes; the wire answers a rejected ticket and a security denial alike.
+fn admission_reason(error: Error) -> &'static str {
+    match error {
+        Error::Malformed => "admission_malformed",
+        Error::UnsupportedVersion => "admission_unsupported_version",
+        Error::OfferUnsupported => "admission_offer_unsupported",
+        Error::TicketRejected => "admission_ticket_rejected",
+        Error::SecurityDenied => "admission_security_denied",
+        Error::AttemptConflict => "admission_attempt_conflict",
+        Error::CharacterConflict => "admission_character_conflict",
+        Error::RouteUnavailable => "admission_route_unavailable",
+        Error::RateLimited => "admission_rate_limited",
+        Error::GrantExpired => "admission_grant_expired",
+        Error::ReconciliationRequired => "admission_reconciliation_required",
+        Error::Unavailable => "admission_unavailable",
+        Error::ChannelUnavailable => "admission_channel_unavailable",
     }
 }
 fn recovery_refusal(
@@ -331,6 +375,7 @@ fn recovery_refusal(
     protocol: u8,
     retry_after: Option<u64>,
 ) -> Response {
+    crate::refusal_log::warn("recovery", recovery_reason(error), None);
     let mut result = response(error.status(), error.body(attempt, protocol));
     let seconds = match error {
         RecoveryError::RateLimited => Some(60),
@@ -344,6 +389,25 @@ fn recovery_refusal(
     }
     result
 }
+fn recovery_reason(error: RecoveryError) -> &'static str {
+    match error {
+        RecoveryError::Malformed => "recovery_malformed",
+        RecoveryError::UnsupportedVersion => "recovery_unsupported_version",
+        RecoveryError::OfferUnsupported => "recovery_offer_unsupported",
+        RecoveryError::HandleRejected => "recovery_handle_rejected",
+        RecoveryError::DeviceProofRejected => "recovery_device_proof_rejected",
+        RecoveryError::SecurityDenied => "recovery_security_denied",
+        RecoveryError::AttemptConflict => "recovery_attempt_conflict",
+        RecoveryError::AttemptPending => "recovery_attempt_pending",
+        RecoveryError::CharacterConflict => "recovery_character_conflict",
+        RecoveryError::WorldStale => "recovery_world_stale",
+        RecoveryError::RouteUnavailable => "recovery_route_unavailable",
+        RecoveryError::GrantExpired => "recovery_grant_expired",
+        RecoveryError::ReconciliationRequired => "recovery_reconciliation_required",
+        RecoveryError::RateLimited => "recovery_rate_limited",
+        RecoveryError::Unavailable => "recovery_unavailable",
+    }
+}
 /// The recovery routes' shared front: service authentication, the bounded
 /// body, the protocol 3 switch (protocol 2 bodies while it is off, like login)
 /// and the shared service budget. `Ok` carries the body and protocol 3 settings.
@@ -353,7 +417,8 @@ async fn recovery_front(
     attempt_of: fn(&[u8]) -> Option<String>,
     deadline: tokio::time::Instant,
 ) -> Result<(axum::body::Bytes, &Protocol3, Option<String>), Box<Response>> {
-    authenticate(app.config.tokens.as_ref(), request.headers())?;
+    authenticate(app.config.tokens.as_ref(), request.headers())
+        .inspect_err(|_| log_unauthenticated("recovery", app.config.tokens.as_ref()))?;
     let raw = tokio::time::timeout_at(deadline, to_bytes(request.into_body(), wire::MAX_BODY))
         .await
         .map_err(|_| Box::new(recovery_refusal(RecoveryError::Unavailable, None, 3, None)))?
@@ -487,6 +552,66 @@ mod tests {
             record_budget_refusal(&counter, &Error::RateLimited);
         }
         assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn refusals_have_distinct_stable_reason_codes() {
+        for (error, code) in [
+            (Error::TicketRejected, "admission_ticket_rejected"),
+            (Error::SecurityDenied, "admission_security_denied"),
+            (Error::RateLimited, "admission_rate_limited"),
+            (Error::RouteUnavailable, "admission_route_unavailable"),
+        ] {
+            assert_eq!(admission_reason(error), code);
+        }
+        assert_eq!(
+            recovery_reason(RecoveryError::HandleRejected),
+            "recovery_handle_rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn logged_and_suppressed_refusals_answer_alike() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let db =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+        for (tokens, status, body) in [
+            (
+                None,
+                StatusCode::SERVICE_UNAVAILABLE,
+                &br#"{"error":"service_unavailable"}"#[..],
+            ),
+            (
+                Some(ServiceTokens {
+                    current: [0; 32],
+                    previous: None,
+                }),
+                StatusCode::UNAUTHORIZED,
+                &br#"{"error":"unauthorized_service"}"#[..],
+            ),
+        ] {
+            let app = router(
+                db.clone(),
+                AdmissionConfig {
+                    tokens,
+                    ..AdmissionConfig::default()
+                },
+                Arc::new(super::super::Unavailable),
+                Arc::new(super::super::Unavailable),
+            );
+            let mut first = None;
+            // The first refusal is logged, the second only counted.
+            for _ in 0..2 {
+                let request = axum::http::Request::post("/internal/v1/game-auth/native-admissions")
+                    .body(Body::empty())?;
+                let Ok(response) = app.clone().oneshot(request).await;
+                assert_eq!(response.status(), status);
+                let headers = response.headers().clone();
+                assert_eq!(to_bytes(response.into_body(), 1024).await?, body);
+                assert_eq!(&headers, first.get_or_insert_with(|| headers.clone()));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

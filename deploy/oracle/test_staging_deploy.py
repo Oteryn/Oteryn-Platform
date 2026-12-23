@@ -1761,6 +1761,120 @@ class StagingDeploy(unittest.TestCase):
         staging.require_oauth_clients(
             {'PORTAL_OAUTH_CONFIG': config % '019a0000-0000-7000-8000-0000000c11e7'})
 
+    def test_a_test_host_registers_the_oauth_clients_of_an_enabled_login(self):
+        staging = self.staging
+        client = '019a0000-0000-7000-8000-0000000c11e7'
+        entry = f'{{"client_id":"{client}","redirect_uris":[]}}'
+        prepared = self.root / staging.OAUTH_CLIENTS
+
+        def configure(enabled):
+            content = f'PORTAL_OAUTH_CONFIG={{"enabled":{enabled},"clients":[{entry},{entry}]}}\n'
+            with self.root_character_file(content):
+                staging.configure(self.root, SHA)
+
+        configure('true')
+        self.assertEqual(json.loads(prepared.read_text()), [client])
+        with patch.object(staging, 'seed') as seed:
+            staging.seed_oauth_clients(self.root)
+        seed.assert_called_once_with(self.root, 'oauth-native-client', {'clientId': client})
+        with patch.object(staging, 'seed', side_effect=subprocess.CalledProcessError(1, 'seed')), \
+                self.assertRaisesRegex(staging.Refusal, 'OAuth native client'):
+            staging.seed_oauth_clients(self.root)
+        configure('false')
+        self.assertFalse(prepared.exists())
+        staging.PRODUCTION_STATE.mkdir(parents=True)
+        configure('true')
+        self.assertFalse(prepared.exists())
+        with patch.object(staging, 'seed') as seed:
+            staging.seed_oauth_clients(self.root)
+        seed.assert_not_called()
+
+    def host_lifecycle_values(self):
+        staging = self.staging
+        return self.control_values() | {
+            staging.HOST_ENABLED: 'true', staging.HOST_ID: 'host-test', staging.HOST_NODE_ID: 'node-1',
+            staging.HOST_RELAY: 'relay.fixture.invalid',
+            staging.HOST_OPS_KEY_FILE: f'{staging.CHARACTER_TLS_DIRECTORY}/host-ops.seed',
+            staging.HOST_OPS_KEY_ID: 'host-ops-1', staging.HOST_OPS_NOT_BEFORE: '1',
+            staging.HOST_OPS_NOT_AFTER: '4102444800',
+            staging.HOST_RECEIPT_KEY: self.control_agent()['result_key']['public_key'],
+            staging.HOST_RECEIPT_KEY_ID: 'host-receipt-1', staging.HOST_RECEIPT_NOT_BEFORE: '1',
+            staging.HOST_RECEIPT_NOT_AFTER: '4102444800',
+        }
+
+    def test_host_lifecycle_reaches_only_the_staff_portal(self):
+        staging = self.staging
+        values = self.host_lifecycle_values()
+        sensitive = self.configure_control(values)
+        lifecycle = {key: values[key] for key in staging.HOST_LIFECYCLE_KEYS}
+        self.assertIn(values[staging.HOST_RECEIPT_KEY], sensitive)
+        for name in ('portal.env', 'public.env', 'worker.env'):
+            self.assertNotIn('HOST_LIFECYCLE', (self.root / name).read_text(), name)
+        services = json.loads((self.root / staging.CHARACTER_COMPOSE).read_text())['services']
+        environment = services['portal-public']['environment']
+        self.assertEqual({key: environment[key] for key in lifecycle}, lifecycle)
+        target = values[staging.HOST_OPS_KEY_FILE]
+        self.assertIn(target, [mount['target'] for mount in services['portal-public']['volumes']])
+        for name, service in services.items():
+            if name != 'portal-public':
+                self.assertNotIn('HOST_LIFECYCLE', json.dumps(service), name)
+                self.assertNotIn(target, [m['target'] for m in service.get('volumes', [])], name)
+
+    def test_host_lifecycle_is_off_by_default(self):
+        staging = self.staging
+        values = self.host_lifecycle_values()
+        self.configure_control({k: v for k, v in values.items() if k not in staging.HOST_LIFECYCLE_KEYS})
+        absent = self.generated_files()
+        for settings in (values | {staging.HOST_ENABLED: 'false', staging.HOST_ID: 'not read while off'},
+                         {k: v for k, v in values.items() if k != staging.HOST_ENABLED}):
+            self.configure_control(settings)
+            self.assertEqual(self.generated_files(), absent)
+
+    def test_host_lifecycle_refuses_an_incomplete_or_unsafe_configuration(self):
+        staging = self.staging
+        base = self.host_lifecycle_values()
+        cases = [({key: None}, 'missing') for key in (*staging.HOST_LIFECYCLE_KEYS, staging.CHARACTER_TLS_BIND)
+                 if key != staging.HOST_ENABLED]
+        cases += [
+            ({staging.HOST_ENABLED: 'TRUE'}, 'must be true or false'),
+            ({staging.HOST_RELAY: '*.fixture.invalid'}, 'one DNS name'),
+            ({staging.HOST_RELAY: 'LCFA.fixture.invalid'}, 'repeats an identity'),
+            ({staging.HOST_RELAY: json.loads(base[staging.ADMIN_AGENTS])[0]['identity']['san']},
+             'repeats an identity'),
+            ({staging.HOST_ID: 'a.b'}, 'HOST_ID'),
+            ({staging.HOST_NODE_ID: 'a' * 129}, 'NODE_ID'),
+            ({staging.HOST_OPS_KEY_ID: 'platform-admin-signer-1'}, 'OPS_KEY_ID'),
+            ({staging.HOST_OPS_NOT_BEFORE: '+1'}, 'NOT_BEFORE'),
+            ({staging.HOST_OPS_NOT_AFTER: '2'}, 'current key window'),
+            ({staging.HOST_RECEIPT_NOT_BEFORE: '4102444799'}, 'current key window'),
+            ({staging.HOST_RECEIPT_KEY: 'A' * 42}, 'RECEIPT_PUBLIC_KEY'),
+            ({staging.HOST_OPS_KEY_FILE: '/tmp/hidden'}, 'invalid container path'),
+            ({staging.HOST_OPS_KEY_FILE: base[staging.ADMIN_SIGNER_FILE]}, 'distinct'),
+        ]
+        for change, message in cases:
+            values = {k: v for k, v in (base | change).items() if v is not None}
+            with self.subTest(change=change), self.assertRaisesRegex(staging.Refusal, message):
+                self.configure_control(values)
+            self.assertFalse((self.root / 'portal.env').exists())
+        with self.assertRaisesRegex(staging.Refusal, 'admin-origin'):
+            self.configure_control({k: v for k, v in base.items() if k not in staging.ADMIN_CONTROL_KEYS},
+                                   admin=False)
+        rest = {k: v for k, v in base.items() if k not in staging.ADMIN_CONTROL_KEYS}
+        for seed in ({'st_mode': stat.S_IFREG | 0o640}, {'st_uid': 0}, {'st_size': 33}):
+            with self.subTest(seed=seed), self.assertRaisesRegex(staging.Refusal, 'OPS_KEY_FILE|mount'):
+                self.configure_control(rest, seed=seed)
+        staging.PRODUCTION_STATE.mkdir(parents=True)
+        with self.assertRaisesRegex(staging.Refusal, 'is for a test host'):
+            staging.host_lifecycle(base, {}, {}, [])
+
+    def test_host_lifecycle_keys_match_the_portal_and_the_guide(self):
+        source = (HERE.parents[1] / 'portal-rs/crates/admin/src/host_lifecycle/config.rs').read_text()
+        self.assertCountEqual(re.findall(r'"(OTERYN_ADMIN_HOST_LIFECYCLE_\w+)"', source),
+                              self.staging.HOST_LIFECYCLE_KEYS)
+        lines = (HERE / 'HOST_LIFECYCLE.md').read_text().splitlines()
+        self.assertCountEqual([line.split('`', 2)[1] for line in lines if line.startswith('| `')],
+                              self.staging.HOST_LIFECYCLE_KEYS)
+
     def test_custody_block_checks_the_keys_before_its_cleanup_trap(self):
         text = (HERE / 'CHARACTER_SERVICES.md').read_text()
         source = text.index('test -s character-services-tls/admission-wrapping.key')
@@ -1768,6 +1882,21 @@ class StagingDeploy(unittest.TestCase):
         trap = text.index("trap 'rm -f \"$state/custody/admission-wrapping.key\"' EXIT")
         self.assertLess(source, trap)
         self.assertLess(target, trap)
+
+    def test_rotation_block_checks_the_keys_and_restores_the_listeners(self):
+        text = (HERE / 'CHARACTER_SERVICES.md').read_text()
+        block = text.split('#### Lifetime and rotation of the signing key', 1)[1]
+        block = block.split('```sh\n', 1)[1].split('```', 1)[0]
+        subprocess.run(['bash', '-n'], input=block.replace('<key id>', 'fixture'), text=True, check=True)
+        source = block.index('test -s character-services-tls/admission-wrapping.key')
+        target = block.index('test ! -e "$state/custody/admission-wrapping.key"')
+        trap = block.index('trap restore EXIT')
+        stop = block.index('docker stop oteryn-staging-portal-public-1')
+        self.assertTrue(source < target < trap < stop)
+        for command in ('rm -f "$state/custody/admission-wrapping.key"',
+                        'docker start oteryn-staging-portal-public-1',
+                        'docker restart oteryn-staging-staging-gateway-1'):
+            self.assertLess(block.index(command), trap, command)
 
     def test_sandbox_packages_follow_the_portal_rules(self):
         # The portal switches the feature off without an error when a list is
@@ -2700,7 +2829,7 @@ class StagingDeploy(unittest.TestCase):
         def metadata(path, key):
             if key in ('character-services-tls', 'character-services-state'):
                 return Mock(st_mode=stat.S_IFDIR | 0o700, st_uid=0, st_gid=0)
-            if key == 'PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE':
+            if key in ('PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE', staging.HOST_OPS_KEY_FILE):
                 return Mock(**key_info)
             if key.endswith('_KEY_FILE'):
                 return Mock(st_mode=stat.S_IFREG | 0o600, st_uid=10001, st_size=1)
@@ -3106,6 +3235,7 @@ class StagingDeploy(unittest.TestCase):
         prepared.mkdir()
         accounts = staging.test_accounts()
         fake_id = '019a0000-0000-7000-8000-000000000001'
+        (prepared / staging.OAUTH_CLIENTS).write_text(json.dumps([fake_id]))
 
         def run(args, **kwargs):
             if args[-3:] == ['seed', 'account', '-']:
@@ -3126,6 +3256,9 @@ class StagingDeploy(unittest.TestCase):
         self.assertEqual(compose[2][0], 'down')
         self.assertEqual([item[-1] for item in compose[4:6]], ['migrate', 'install-legal-pages'])
         self.assertEqual(compose[6][5:7], ['seed', 'account'])
+        registered = [json.loads(entry.kwargs['data']) for entry in command.call_args_list
+                      if entry.args[0][-3:] == ['seed', 'oauth-native-client', '-']]
+        self.assertEqual(registered, [{'clientId': fake_id}])
         seeds = [json.loads(entry.kwargs['data']) for entry in command.call_args_list
                  if entry.args[0][-3:] == ['seed', 'account', '-']]
         self.assertEqual([seed['email'] for seed in seeds], [*staging.PLAYERS, *staging.STAFF])

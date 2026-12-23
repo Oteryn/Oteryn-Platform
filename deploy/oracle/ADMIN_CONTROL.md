@@ -6,6 +6,7 @@ it. The transport is off by default; turning it on also turns on integrity
 account flags (`OTERYN_ADMIN_INTEGRITY_FLAGS`).
 The wire itself is described in
 `portal-rs/crates/admin/src/control/README.md`.
+The host lifecycle relay is a separate switch; see [HOST_LIFECYCLE.md](HOST_LIFECYCLE.md).
 
 You need the internal mTLS listener from `CHARACTER_SERVICES.md`, its CA, and
 the staff panel (the file `/opt/oteryn-staging/admin-origin`). The agent
