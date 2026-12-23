@@ -496,6 +496,7 @@ panel-delete = Delete account
 panel-roles = Roles
 panel-accounts = Account search
 panel-bazaar = Bazaar moderation
+panel-host = Game host
 panel-game-overview = Game overview
 panel-worlds = Worlds
 panel-nodes = Nodes

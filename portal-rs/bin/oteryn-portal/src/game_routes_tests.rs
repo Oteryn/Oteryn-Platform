@@ -1099,6 +1099,29 @@ async fn blank_analytics_san_does_not_block_game_routes_when_ingest_is_off() -> 
     Ok(())
 }
 
+#[test]
+fn host_relay_san_is_checked_only_while_its_facility_is_on() -> TestResult {
+    const SAN: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_RELAY_SAN";
+    const FLAG: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED";
+    for invalid in ["", "invalid\n"] {
+        let mut values = enabled();
+        values.insert(SAN.into(), invalid.into());
+        assert!(Configuration::new(values.clone())?.identities_valid());
+        values.insert(FLAG.into(), "true".into());
+        assert!(!Configuration::new(values)?.identities_valid());
+    }
+    let mut values = enabled();
+    values.insert(FLAG.into(), "true".into());
+    values.insert(SAN.into(), "relay.host.test".into());
+    assert!(Configuration::new(values.clone())?.identities_valid());
+    values.insert(
+        "OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(),
+        "relay.host.test".into(),
+    );
+    assert!(!Configuration::new(values)?.identities_valid());
+    Ok(())
+}
+
 #[tokio::test]
 async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestResult {
     let mut values = enabled();

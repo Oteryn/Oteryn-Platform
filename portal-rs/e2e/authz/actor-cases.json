@@ -1781,7 +1781,7 @@
     "path": "/console/agents",
     "status": 403,
     "expectation": "route-expectations.json#/25",
-    "source": "crates/admin/src/console/mod.rs:683"
+    "source": "crates/admin/src/console/mod.rs:684"
   },
   {
     "actor": "game_master_senior",
@@ -1789,7 +1789,7 @@
     "path": "/console/agents",
     "status": 200,
     "expectation": "route-expectations.json#/25",
-    "source": "crates/admin/src/console/mod.rs:683"
+    "source": "crates/admin/src/console/mod.rs:684"
   },
   {
     "actor": "platform_admin",
@@ -1797,7 +1797,7 @@
     "path": "/console/agents",
     "status": 403,
     "expectation": "route-expectations.json#/25",
-    "source": "crates/admin/src/console/mod.rs:683"
+    "source": "crates/admin/src/console/mod.rs:684"
   },
   {
     "actor": "game_master_senior",
@@ -1805,7 +1805,7 @@
     "path": "/console/agents",
     "status": 200,
     "expectation": "route-expectations.json#/25",
-    "source": "crates/admin/src/console/mod.rs:683"
+    "source": "crates/admin/src/console/mod.rs:684"
   },
   {
     "actor": "platform_admin",
@@ -1813,7 +1813,7 @@
     "path": "/console/analytics-catalog",
     "status": 403,
     "expectation": "route-expectations.json#/26",
-    "source": "crates/admin/src/console/mod.rs:687"
+    "source": "crates/admin/src/console/mod.rs:688"
   },
   {
     "actor": "game_master_senior",
@@ -1821,7 +1821,7 @@
     "path": "/console/analytics-catalog",
     "status": 200,
     "expectation": "route-expectations.json#/26",
-    "source": "crates/admin/src/console/mod.rs:687"
+    "source": "crates/admin/src/console/mod.rs:688"
   },
   {
     "actor": "platform_admin",
@@ -1829,7 +1829,7 @@
     "path": "/console/analytics-catalog",
     "status": 403,
     "expectation": "route-expectations.json#/26",
-    "source": "crates/admin/src/console/mod.rs:687"
+    "source": "crates/admin/src/console/mod.rs:688"
   },
   {
     "actor": "game_master_senior",
@@ -1837,7 +1837,7 @@
     "path": "/console/analytics-catalog",
     "status": 200,
     "expectation": "route-expectations.json#/26",
-    "source": "crates/admin/src/console/mod.rs:687"
+    "source": "crates/admin/src/console/mod.rs:688"
   },
   {
     "actor": "platform_admin",
