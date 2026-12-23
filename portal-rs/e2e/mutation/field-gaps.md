@@ -423,11 +423,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 ## world
 
-- `templates/admin/world/index.html:27` · `GET /admin/world` · `compare`, `page`, `version`
-- `templates/admin/world/index.html:33` · `POST /admin/world` · `action`, `expected_active`, `expected_revision`, `publication_id`, `version`
-- `templates/admin/world/index.html:44` · `POST /admin/world` · `action`, `expected_rollback_token`, `version`
-- `templates/admin/world/index.html:47` · `POST /admin/world` · `action`, `allowed`, `key`, `kind`, `row_revision`, `version`
-- `templates/admin/world/index.html:50` · `POST /admin/world` · `action`, `en`, `key`, `kind`, `pl`, `row_revision`, `version`
+- `templates/admin/world/index.html:41` · `GET /admin/world` · `compare`, `page`, `version`
+- `templates/admin/world/index.html:47` · `POST /admin/world` · `action`, `expected_active`, `expected_revision`, `publication_id`, `version`
+- `templates/admin/world/index.html:58` · `POST /admin/world` · `action`, `expected_rollback_token`, `version`
+- `templates/admin/world/index.html:61` · `POST /admin/world` · `action`, `allowed`, `key`, `kind`, `row_revision`, `version`
+- `templates/admin/world/index.html:64` · `POST /admin/world` · `action`, `en`, `key`, `kind`, `pl`, `row_revision`, `version`
 - `templates/admin/world/review.html:40` · `POST /admin/world/catalog/authorize` · `active`, `artifact_sha256`, `authority_epoch`, `configured`, `content_profile_id`, `rollback_selected`, `rollback_token`, `ruleset_id`, `snapshot_id`, `source_revision`
 
 ## support
