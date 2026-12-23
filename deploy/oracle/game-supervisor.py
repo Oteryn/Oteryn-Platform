@@ -429,6 +429,7 @@ def portal_answers():
     # so only a TLS handshake counts. Nothing is sent, so the certificate is not judged;
     # Game verifies it with its own trust root.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     try:

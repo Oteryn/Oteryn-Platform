@@ -286,7 +286,13 @@ file, or without these settings, every account counts as Free and Game keeps run
 The Game coordinator supplies the names and values. Give file paths, never the content
 of a key; a path must be one that the container sees, below `/srv/oteryn/game`, and
 readable by UID 1001. An installed `game-runtime.compose.yml` from before this file
-needs the new `env_file` lines first.
+needs the new `env_file` lines first. After every change of the file, check it before
+the next Game start; a line that Compose cannot read stops the launch after its
+authorization is spent:
+
+```sh
+docker compose -f /opt/oteryn-oracle/game-runtime.compose.yml config --quiet
+```
 
 Step-pacing receipts (Game `OTERYN_STEP_WAIT_RECEIPTS`) stay off by default.
 For each new incarnation the controller reads the owner marker
@@ -1978,6 +1984,8 @@ elsewhere first. It runs in a subshell that stops at the first failure: before
 failed deploy already removed are skipped. PostgreSQL has to be running, and a deploy
 that failed in the migration leaves it running. Restoring a `-partial` dump keeps the
 `migration-unfinished` mark, so later dumps of that database are still named `-partial`.
+The block sets the mark before `dropdb`. If the restore stops half way, the mark stays
+and the database is empty or missing: run the block again before any deploy.
 
 ```sh
 (
@@ -1992,6 +2000,8 @@ for service in portal portal-public worker sample-feed; do
   container=$(docker ps -aq --filter "name=^oteryn-staging-$service-1\$")
   if [ -n "$container" ]; then docker stop "$container"; fi
 done
+# Until the restore is complete, a dump of this database must not count as whole.
+touch migration-unfinished
 # Warning: this erases the database.
 docker exec oteryn-staging-postgres-1 dropdb -U portal --force portal_e2e_staging
 docker exec oteryn-staging-postgres-1 createdb -U portal portal_e2e_staging

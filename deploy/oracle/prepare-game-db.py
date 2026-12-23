@@ -42,7 +42,7 @@ def game_groups_sql():
         lines += [
             f"SELECT 'CREATE ROLE {role}' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') \\gexec",
             f'ALTER ROLE {role} NOLOGIN {inherit} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;',
-            # The migration role only administers the group: no inherit, no SET.
+            # The migration role administers the group and does not use its rights by default.
             f'GRANT {role} TO oteryn_game_owner WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;',
         ]
     lines.append('GRANT SET ON PARAMETER log_parameter_max_length, log_statement, log_min_duration_statement'

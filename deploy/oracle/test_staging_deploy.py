@@ -1059,7 +1059,7 @@ class StagingDeploy(unittest.TestCase):
         def run(args, **kwargs):
             if args[:3] == ['docker', 'image', 'rm']:
                 removed.append(args[-1])
-            return subprocess.CompletedProcess(args, 0 if args[-1].startswith('ghcr.io/') else 1)
+            return subprocess.CompletedProcess(args, 0 if args[-1] == f'{staging.PORTAL_IMAGE}:{heads[0]}' else 1)
 
         with patch.object(staging, 'run', side_effect=run):
             staging.retain(heads[-1])
@@ -2350,9 +2350,11 @@ class StagingDeploy(unittest.TestCase):
             (tools / name).chmod(0o755)
         marker = self.root / 'migration-unfinished'
 
-        def restore(dump, content='dump', fail='never', partial='no'):
+        def restore(dump, content='dump', fail='never', partial='no', marked=True):
             calls.write_text('')
-            marker.write_text('')
+            marker.unlink(missing_ok=True)
+            if marked:
+                marker.write_text('')
             (self.root / 'x.dump').unlink(missing_ok=True)
             if content is not None:
                 (self.root / dump).write_text(content)
@@ -2382,10 +2384,14 @@ class StagingDeploy(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 self.assertNotIn('dropdb', ran)
                 self.assertTrue(marker.exists())
-        code, ran = restore('x.dump', fail='--exit-on-error')
-        self.assertNotEqual(code, 0)
-        self.assertNotIn('deploy', ran)
-        self.assertTrue(marker.exists())
+        # Going back from a successful deploy starts without the mark.
+        for fail in ('dropdb', 'createdb', '--exit-on-error'):
+            for marked in (True, False):
+                with self.subTest(fail=fail, marked=marked):
+                    code, ran = restore('x.dump', fail=fail, marked=marked)
+                    self.assertNotEqual(code, 0)
+                    self.assertNotIn('deploy', ran)
+                    self.assertTrue(marker.exists())
 
     def test_kept_database_refusals_leave_the_serving_stack(self):
         staging = self.staging

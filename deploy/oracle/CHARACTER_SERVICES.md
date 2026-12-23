@@ -228,6 +228,32 @@ those directories read-write. The operator supplies qualified staging signing
 custody and Game publishes the associated trust, roster, scope, and runtime
 evidence. Stack replacement preserves host custody and witness state.
 
+On a [test host](README.md#test-host) that keeps its database, create the custody once,
+as root, while the stack runs without admission grants. A deploy with
+`PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true` comes after it, because the portal opens
+the custody and never creates it. The command stores the public key in the portal
+database and prints it with its key ID, no secret. It takes up to a minute:
+
+```sh
+(
+set -euo pipefail
+cd /opt/oteryn-staging
+state=$PWD/character-services-state
+install -m 0600 -o 10001 -g 10001 character-services-tls/admission-wrapping.key "$state/custody/"
+docker run --rm --network oteryn-staging_net --env-file "run/$(cat run/current)/portal.env" \
+  -e GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE=fresh_admission \
+  -e GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY=/run/character-services-state/witness \
+  -v "$state/custody:/run/character-services-state/custody" \
+  -v "$state/witness:/run/character-services-state/witness" \
+  "$(docker inspect -f '{{.Config.Image}}' oteryn-staging-portal-1)" \
+  seed signing-custody '{"directory":"/run/character-services-state/custody"}'
+rm "$state/custody/admission-wrapping.key"
+)
+```
+
+The file is `admission-custody.bin` in `custody`; the wrapping key stays in
+`character-services-tls/`. Use the evidence purpose that the Game coordinator gives.
+
 The opt-in `character-services` Compose profile publishes the configured
 listener ports on host IPv4 loopback. The relay passes TCP bytes to
 `portal-public`. Game mTLS and native HTTPS terminate in Portal. The admission
