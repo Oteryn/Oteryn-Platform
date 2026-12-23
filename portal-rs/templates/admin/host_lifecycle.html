@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.t("host-title") }} · {{ node_id }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav><a href="/admin?lang={{ lang }}">{{ self.t("commands-staff") }}</a></nav>
+  <h1>{{ self.t("host-title") }} · {{ host_id }} · {{ node_id }}</h1>
+  <section class="op-card op-stack">
+    <h2>{{ self.t("host-state") }}</h2>
+    {% if let Some((state, age)) = observed %}
+    <p>{{ state }} · {{ self.t("host-state-age") }} {{ age }} s</p>
+    {% else %}
+    <p>{{ self.t("host-state-none") }}</p>
+    {% endif %}
+    {% if open %}<p>{{ self.t("host-busy") }}</p>{% endif %}
+    {% if unresolved %}<p>{{ self.t("host-unresolved") }}</p>{% endif %}
+    <a href="/{{ lang }}/admin/console/host">{{ self.t("host-refresh") }}</a>
+  </section>
+  {% if let Some(command_id) = withdrawable %}
+  <form method="post" action="/{{ lang }}/admin/console/host" class="op-card op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="verb" value="withdraw">
+    <input type="hidden" name="command_id" value="{{ command_id }}">
+    <p>{{ self.t("host-withdraw-note") }}</p>
+    <button class="op-button">{{ self.t("host-withdraw") }}</button>
+  </form>
+  {% endif %}
+  <form method="post" action="/{{ lang }}/admin/console/host" class="op-card op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="verb" value="status">
+    <h2>{{ self.t("host-verb-status") }}</h2>
+    <label>{{ self.t("host-reason") }}
+      <input class="op-input" name="reason" maxlength="512" pattern="[ -~]+" required>
+    </label>
+    <button class="op-button"{% if open %} disabled{% endif %}>{{ self.t("host-verb-status") }}</button>
+  </form>
+  <section class="op-card op-stack">
+    <h2>{{ self.t("host-verb-start") }}</h2>
+    {% if stepped_up %}
+    <form method="post" action="/{{ lang }}/admin/console/host" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="verb" value="start">
+      <label>{{ self.t("host-reason") }}
+        <input class="op-input" name="reason" maxlength="512" pattern="[ -~]+" required>
+      </label>
+      <label>{{ self.t("host-confirmation") }} <code>{{ node_id }}</code>
+        <input class="op-input" name="confirmation" autocomplete="off" required>
+      </label>
+      <button class="op-button"{% if open || unresolved %} disabled{% endif %}>{{ self.t("host-verb-start") }}</button>
+    </form>
+    {% else %}
+    <form method="post" action="/{{ lang }}/admin/console/host/step-up" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label>{{ self.t("host-step-up-code") }}
+        <input class="op-input" name="code" inputmode="numeric" autocomplete="one-time-code" required>
+      </label>
+      <button class="op-button">{{ self.t("host-step-up-confirm") }}</button>
+    </form>
+    {% endif %}
+  </section>
+  <section class="op-card op-stack">
+    <h2>{{ self.t("host-history") }}</h2>
+    {% if history.is_empty() %}
+    <p>{{ self.t("host-history-empty") }}</p>
+    {% else %}
+    <table>
+      <thead><tr>
+        <th>{{ self.t("host-history-time") }}</th>
+        <th>{{ self.t("host-history-action") }}</th>
+        <th>{{ self.t("host-history-requester") }}</th>
+        <th>{{ self.t("host-reason") }}</th>
+        <th>{{ self.t("host-history-state") }}</th>
+        <th>{{ self.t("host-history-outcome") }}</th>
+      </tr></thead>
+      <tbody>
+        {% for row in history %}
+        <tr><td>{{ row.at }}</td><td>{{ row.verb }}</td><td>{{ row.requester }}</td><td>{{ row.reason }}</td><td>{{ row.state }}</td><td>{{ row.outcome }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

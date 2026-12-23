@@ -1099,6 +1099,29 @@ async fn blank_analytics_san_does_not_block_game_routes_when_ingest_is_off() -> 
     Ok(())
 }
 
+#[test]
+fn host_relay_san_is_checked_only_while_its_facility_is_on() -> TestResult {
+    const SAN: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_RELAY_SAN";
+    const FLAG: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED";
+    for invalid in ["", "invalid\n"] {
+        let mut values = enabled();
+        values.insert(SAN.into(), invalid.into());
+        assert!(Configuration::new(values.clone())?.identities_valid());
+        values.insert(FLAG.into(), "true".into());
+        assert!(!Configuration::new(values)?.identities_valid());
+    }
+    let mut values = enabled();
+    values.insert(FLAG.into(), "true".into());
+    values.insert(SAN.into(), "relay.host.test".into());
+    assert!(Configuration::new(values.clone())?.identities_valid());
+    values.insert(
+        "OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(),
+        "relay.host.test".into(),
+    );
+    assert!(!Configuration::new(values)?.identities_valid());
+    Ok(())
+}
+
 #[tokio::test]
 async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestResult {
     let mut values = enabled();
@@ -1810,4 +1833,32 @@ async fn enforcement_upgrade_records_historical_late_receipt_alarm() -> TestResu
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
+}
+
+#[test]
+fn a_catalogue_publisher_identity_is_not_shared_with_another_route() {
+    let push = |san: &str| {
+        let mut values: Values = [
+            ("OTERYN_ENV", "testing"),
+            ("APP_ENV", "testing"),
+            ("OTERYN_WORLD_CATALOG_PUSH_ENABLED", "true"),
+            (
+                "OTERYN_WORLD_CATALOG_PRIMARY_WORLD",
+                "019ad000-0000-7000-8000-000000000001",
+            ),
+            (CHARACTER_COMMAND_IDENTITIES, r#"{"game-commands.test":[]}"#),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        values.insert(
+            "OTERYN_WORLD_CATALOG_PUBLISHERS".to_owned(),
+            format!(
+                r#"[{{"publisher_id":"one","san":"{san}","worlds":["019ad000-0000-7000-8000-000000000001"],"authority_epoch":"native-epoch-1","ruleset_id":"oteryn:ruleset.reference_v1","content_profile_id":"oteryn:profile.reference_v1"}}]"#
+            ),
+        );
+        bindings(&values)
+    };
+    assert!(push("game-content.test").is_ok());
+    assert!(push("game-commands.test").is_err());
 }

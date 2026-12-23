@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 666 | 653 |
+| admin | 674 | 661 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
@@ -131,6 +131,10 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/errors/list.html:18` · `GET /admin/errors` · `route`, `status`
 - `templates/admin/game-report.html:32` · `POST /console/reports/{report}` · `lang`, `range`, `target`, `{{ filter }}`
 - `templates/admin/game-report.html:86` · `POST /console/reports/{report}` · `continuation`, `lang`, `target`
+- `templates/admin/host_lifecycle.html:26` · `POST /{lang}/admin/console/host` · `command_id`, `verb`
+- `templates/admin/host_lifecycle.html:34` · `POST /{lang}/admin/console/host` · `reason`, `verb`
+- `templates/admin/host_lifecycle.html:46` · `POST /{lang}/admin/console/host` · `confirmation`, `reason`, `verb`
+- `templates/admin/host_lifecycle.html:58` · `POST /{lang}/admin/console/host/step-up` · `code`
 - `templates/admin/incidents.html:33` · `GET /admin/incidents/{id}` · `from`, `through`
 - `templates/admin/incidents.html:86` · `GET /admin/incidents` · `case_id`
 - `templates/admin/incidents.html:102` · `POST /admin/incidents` · `account_ref`, `alarm_id`, `character_id`, `investigator`, `node_id`, `request_key`, `world_id`
@@ -423,11 +427,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 ## world
 
-- `templates/admin/world/index.html:27` · `GET /admin/world` · `compare`, `page`, `version`
-- `templates/admin/world/index.html:33` · `POST /admin/world` · `action`, `expected_active`, `expected_revision`, `publication_id`, `version`
-- `templates/admin/world/index.html:44` · `POST /admin/world` · `action`, `expected_rollback_token`, `version`
-- `templates/admin/world/index.html:47` · `POST /admin/world` · `action`, `allowed`, `key`, `kind`, `row_revision`, `version`
-- `templates/admin/world/index.html:50` · `POST /admin/world` · `action`, `en`, `key`, `kind`, `pl`, `row_revision`, `version`
+- `templates/admin/world/index.html:41` · `GET /admin/world` · `compare`, `page`, `version`
+- `templates/admin/world/index.html:47` · `POST /admin/world` · `action`, `expected_active`, `expected_revision`, `publication_id`, `version`
+- `templates/admin/world/index.html:58` · `POST /admin/world` · `action`, `expected_rollback_token`, `version`
+- `templates/admin/world/index.html:61` · `POST /admin/world` · `action`, `allowed`, `key`, `kind`, `row_revision`, `version`
+- `templates/admin/world/index.html:64` · `POST /admin/world` · `action`, `en`, `key`, `kind`, `pl`, `row_revision`, `version`
 - `templates/admin/world/review.html:40` · `POST /admin/world/catalog/authorize` · `active`, `artifact_sha256`, `authority_epoch`, `configured`, `content_profile_id`, `rollback_selected`, `rollback_token`, `ruleset_id`, `snapshot_id`, `source_revision`
 
 ## support

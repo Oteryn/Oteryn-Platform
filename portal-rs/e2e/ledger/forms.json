@@ -2700,6 +2700,70 @@
     ]
   },
   {
+    "template": "templates/admin/host_lifecycle.html",
+    "line": 26,
+    "action": "/{lang}/admin/console/host",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/host",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "command_id",
+      "verb"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/host_lifecycle.html",
+    "line": 34,
+    "action": "/{lang}/admin/console/host",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/host",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "verb"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/host_lifecycle.html",
+    "line": 46,
+    "action": "/{lang}/admin/console/host",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/host",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "confirmation",
+      "reason",
+      "verb"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/host_lifecycle.html",
+    "line": 58,
+    "action": "/{lang}/admin/console/host/step-up",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/host/step-up",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "code"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/incidents.html",
     "line": 33,
     "action": "/admin/incidents/{id}",
@@ -3882,7 +3946,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 27,
+    "line": 41,
     "action": "/admin/world",
     "method": "GET",
     "route_pattern": "/admin/world",
@@ -3898,7 +3962,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 33,
+    "line": 47,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3917,7 +3981,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 44,
+    "line": 58,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3934,7 +3998,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 47,
+    "line": 61,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3954,7 +4018,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 50,
+    "line": 64,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",

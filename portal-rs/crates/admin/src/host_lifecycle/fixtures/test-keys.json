@@ -1,0 +1,9 @@
+{
+  "admission_public_key": "iEuIV_TqoWE8YVBNs01L6vNGUXoOMd483dTZtCAdnQs",
+  "admission_seed_byte": 33,
+  "ops_public_key": "QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4",
+  "ops_seed_byte": 31,
+  "release_public_key": "TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg",
+  "release_seed_byte": 32,
+  "warning": "TEST ONLY; seeds are repeated bytes, not production keys"
+}

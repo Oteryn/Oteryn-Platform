@@ -1,0 +1,299 @@
+//! Staff page for the game host: last reported state, `status`, `start` and history.
+use super::{commands, locale, text};
+use crate::{
+    control::controls::{Refusal, http::enforcement_step_up},
+    host_lifecycle::{
+        Error,
+        config::Config,
+        store::{self, Overview},
+        wire::Action,
+    },
+    rbac::{self, Authorizer, CheckContext, Permission},
+    web,
+};
+use askama::Template;
+use axum::{
+    Extension, Form, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use oteryn_identity::mfa::Mfa;
+use oteryn_web::session::BrowserSession;
+use serde::Deserialize;
+use sqlx::PgPool;
+use time::OffsetDateTime;
+
+const ROUTE: &str = "/{lang}/admin/console/host";
+const STEP_UP_ROUTE: &str = "/{lang}/admin/console/host/step-up";
+
+#[derive(Clone)]
+struct Panel {
+    pool: PgPool,
+    config: Config,
+    authority: Authorizer<web::PortalIdentity>,
+    mfa: Option<Mfa>,
+}
+
+pub(crate) fn router(
+    pool: PgPool,
+    config: Config,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let guarded = web::configured_guard_from(
+        routes(pool.clone(), config, lookup),
+        pool,
+        Permission::ManageHostLifecycle,
+        lookup,
+    )?;
+    Ok(guarded.route_layer(axum::middleware::from_fn(locale::response_language)))
+}
+
+/// The page without its staff guard; [`router`] is the only production mount.
+pub(crate) fn routes(
+    pool: PgPool,
+    config: Config,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Router {
+    let authority = Authorizer::new(
+        pool.clone(),
+        web::PortalIdentity::configured_from(pool.clone(), lookup),
+    );
+    let mfa = Mfa::configured_from(pool.clone(), lookup).ok();
+    Router::new()
+        .route(ROUTE, get(index).post(submit))
+        .route(STEP_UP_ROUTE, post(step_up))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(Panel {
+            pool,
+            config,
+            authority,
+            mfa,
+        })
+}
+
+fn language(value: &str) -> Result<&'static str, StatusCode> {
+    match value {
+        "en" => Ok("en"),
+        "pl" => Ok("pl"),
+        _ => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+fn refusal(lang: &'static str, error: &Error) -> Response {
+    let key = match error {
+        Error::Denied => "host-denied",
+        Error::StepUp => "host-step-up-required",
+        Error::Reason => "host-reason-invalid",
+        Error::Confirmation => "host-confirmation-invalid",
+        Error::Busy => "host-busy",
+        Error::NotWithdrawable => "host-withdraw-refused",
+        Error::Unresolved => "host-unresolved",
+        _ => "host-unavailable",
+    };
+    locale::error_page(lang, error.status(), text(lang, key))
+}
+
+impl Panel {
+    async fn permitted(&self, context: CheckContext) -> Result<(), Error> {
+        self.authority
+            .check(context, Permission::ManageHostLifecycle)
+            .await
+            .map_err(Error::from)
+    }
+}
+
+struct Row {
+    at: String,
+    verb: String,
+    requester: String,
+    reason: String,
+    state: String,
+    outcome: String,
+}
+
+#[derive(Template)]
+#[template(
+    path = "admin/host_lifecycle.html",
+    config = "src/console/templates/askama.toml"
+)]
+struct Page {
+    lang: &'static str,
+    host_id: String,
+    node_id: String,
+    observed: Option<(String, i64)>,
+    open: bool,
+    withdrawable: Option<String>,
+    unresolved: bool,
+    stepped_up: bool,
+    history: Vec<Row>,
+    csrf: String,
+}
+impl Page {
+    fn t(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+}
+
+async fn load(
+    panel: &Panel,
+    lang: &'static str,
+    context: CheckContext,
+    session: &BrowserSession,
+) -> Result<Page, Error> {
+    panel.permitted(context).await?;
+    let settings = panel.config.ready().ok_or(Error::Unavailable)?;
+    let Overview {
+        observed,
+        open,
+        withdrawable,
+        unresolved,
+        history,
+    } = store::overview(&panel.pool, &settings.host_id).await?;
+    let mut tx = panel.pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
+    let stepped_up = enforcement_step_up::current_timestamp(&mut tx, context)
+        .await?
+        .is_some();
+    tx.commit().await?;
+    commands::view_audit(
+        &panel.pool,
+        context,
+        "console.host.viewed",
+        &settings.host_id,
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    let history = history
+        .into_iter()
+        .map(|row| Row {
+            at: OffsetDateTime::from_unix_timestamp(row.requested_at)
+                .map(|at| locale::date(lang, at))
+                .unwrap_or_default(),
+            verb: text(lang, &format!("host-verb-{}", row.verb)),
+            requester: row.requester.to_string(),
+            reason: row.reason,
+            state: text(lang, &format!("host-command-{}", row.state)),
+            outcome: match (row.status, row.error) {
+                (Some(status), Some(error)) => {
+                    format!("{} ({error})", text(lang, &format!("host-result-{status}")))
+                }
+                (Some(status), None) => text(lang, &format!("host-result-{status}")),
+                (None, _) => text(lang, "host-result-none"),
+            },
+        })
+        .collect();
+    Ok(Page {
+        lang,
+        host_id: settings.host_id.clone(),
+        node_id: settings.node_id.clone(),
+        observed: observed.map(|(state, age)| (text(lang, &format!("host-state-{state}")), age)),
+        open,
+        withdrawable,
+        unresolved,
+        stepped_up,
+        history,
+        csrf: session.csrf_token().await.map_err(|_| Error::Unavailable)?,
+    })
+}
+
+async fn index(
+    State(panel): State<Panel>,
+    Path(lang): Path<String>,
+    Extension(context): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+) -> Result<Response, StatusCode> {
+    let lang = language(&lang)?;
+    Ok(match load(&panel, lang, context, &session).await {
+        Ok(page) => oteryn_web::render(&page),
+        Err(error) => refusal(lang, &error),
+    })
+}
+
+#[derive(Deserialize)]
+struct CommandForm {
+    verb: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    confirmation: Option<String>,
+    /// Sent only by the `withdraw` form.
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+async fn submit(
+    State(panel): State<Panel>,
+    Path(lang): Path<String>,
+    Extension(context): Extension<CheckContext>,
+    Form(form): Form<CommandForm>,
+) -> Result<Response, StatusCode> {
+    let lang = language(&lang)?;
+    let result: Result<(), Error> = async {
+        panel.permitted(context).await?;
+        let settings = panel.config.ready().ok_or(Error::Unavailable)?;
+        if form.verb == "withdraw" {
+            let command_id = form.command_id.as_deref().ok_or(Error::Malformed)?;
+            return store::withdraw(&panel.pool, &panel.authority, context, settings, command_id)
+                .await;
+        }
+        let action = Action::parse(&form.verb).ok_or(Error::Malformed)?;
+        store::request(
+            &panel.pool,
+            &panel.authority,
+            context,
+            settings,
+            store::Request {
+                action,
+                reason: &form.reason,
+                confirmation: form.confirmation.as_deref(),
+            },
+        )
+        .await
+        .map(drop)
+    }
+    .await;
+    Ok(match result {
+        Ok(_) => Redirect::to(&format!("/{lang}/admin/console/host")).into_response(),
+        Err(error) => refusal(lang, &error),
+    })
+}
+
+#[derive(Deserialize)]
+struct StepUpForm {
+    code: String,
+}
+
+async fn step_up(
+    State(panel): State<Panel>,
+    Path(lang): Path<String>,
+    Extension(context): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+    Form(form): Form<StepUpForm>,
+) -> Result<Response, StatusCode> {
+    let lang = language(&lang)?;
+    if let Err(error) = panel.permitted(context).await {
+        return Ok(refusal(lang, &error));
+    }
+    // No code is accepted, or spent, for a facility that cannot act.
+    let Some(mfa) = panel.config.ready().and(panel.mfa.clone()) else {
+        return Ok(refusal(lang, &Error::Unavailable));
+    };
+    Ok(
+        match enforcement_step_up::verify_with_mfa(&panel.pool, mfa, &session, &form.code).await {
+            Ok(()) => Redirect::to(&format!("/{lang}/admin/console/host")).into_response(),
+            Err(Refusal::RateLimited) => locale::error_page(
+                lang,
+                StatusCode::TOO_MANY_REQUESTS,
+                text(lang, "host-step-up-limited"),
+            ),
+            Err(Refusal::Denied | Refusal::InvalidInput) => locale::error_page(
+                lang,
+                StatusCode::FORBIDDEN,
+                text(lang, "host-step-up-refused"),
+            ),
+            Err(_) => refusal(lang, &Error::Unavailable),
+        },
+    )
+}

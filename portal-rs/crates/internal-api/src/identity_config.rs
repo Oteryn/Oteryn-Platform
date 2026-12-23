@@ -12,6 +12,7 @@ pub const RECOVERY_ENABLED: &str = "PORTAL_NATIVE_RECOVERY_ENABLED";
 
 pub const ANALYTICS_INGEST_FLAG: &str = "OTERYN_ADMIN_ANALYTICS_INGEST";
 const ANALYTICS_PEER_SAN: &str = "OTERYN_ADMIN_ANALYTICS_PEER_SAN";
+const HOST_RELAY_SAN: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_RELAY_SAN";
 
 pub fn analytics_ingest<T: AsRef<str>>(lookup: impl Fn(&str) -> Option<T>) -> bool {
     lookup(ANALYTICS_INGEST_FLAG).as_ref().map(AsRef::as_ref) == Some("true")
@@ -19,12 +20,19 @@ pub fn analytics_ingest<T: AsRef<str>>(lookup: impl Fn(&str) -> Option<T>) -> bo
 
 /// An empty SAN is an unset placeholder only for disabled analytics ingest.
 /// A populated analytics SAN remains reserved for collision checks.
+/// An unusable host relay SAN reserves nothing here. The composed binary's
+/// route check (`bin/oteryn-portal/src/game_routes.rs`) skips it only while the
+/// host facility is off; with the facility on it rejects the SAN and every
+/// `/internal/` route becomes invalid.
 pub fn single_san(
     key: &str,
     raw: &str,
     analytics_ingest: bool,
 ) -> Result<Option<crate::guard::Identity>, crate::guard::ConfigError> {
     if key == ANALYTICS_PEER_SAN && raw.is_empty() && !analytics_ingest {
+        return Ok(None);
+    }
+    if key == HOST_RELAY_SAN && crate::guard::Identity::san(raw).is_err() {
         return Ok(None);
     }
     crate::guard::Identity::san(raw).map(Some)
@@ -67,6 +75,7 @@ const SETTINGS: &[(&str, Shape)] = &[
     ("GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES", Shape::Map),
     ("GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES", Shape::Map),
     (ANALYTICS_PEER_SAN, Shape::Single),
+    ("OTERYN_ADMIN_HOST_LIFECYCLE_RELAY_SAN", Shape::Single),
     ("OTERYN_GATEWAY_SAN", Shape::Single),
     ("PORTAL_CHARACTER_COMMAND_IDENTITIES", Shape::Map),
     ("PORTAL_CHARACTER_SERVICES_IDENTITY", Shape::Single),
@@ -117,6 +126,9 @@ mod tests {
         assert!(single_san(ANALYTICS_PEER_SAN, "", true).is_err());
         assert!(single_san(ANALYTICS_PEER_SAN, "invalid\n", false).is_err());
         assert!(single_san("PORTAL_SANCTION_EXPORT_IDENTITY", "", false).is_err());
+        assert_eq!(single_san(super::HOST_RELAY_SAN, "", false)?, None);
+        assert_eq!(single_san(super::HOST_RELAY_SAN, "invalid\n", false)?, None);
+        assert!(single_san(super::HOST_RELAY_SAN, "relay.host.test", false)?.is_some());
         for ingest in [false, true] {
             assert_eq!(
                 single_san(ANALYTICS_PEER_SAN, "game-admin-analytics", ingest)?,

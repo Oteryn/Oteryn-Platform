@@ -242,6 +242,7 @@ system-flag-oteryn-test-server-notice = Pokazuje na każdej stronie informację 
 system-flag-oteryn-wallet-enabled = Udostępnia widoki i operacje portfela.
 system-flag-oteryn-world-admin = Umożliwia zespołowi zarządzanie światami.
 system-flag-oteryn-world-catalog-publication-enabled = Włącza publikację katalogu świata.
+system-flag-oteryn-world-catalog-push-enabled = Pozwala działającym serwerom testowym publikować katalog świata.
 system-flag-oteryn-world-enabled = Udostępnia publiczne dane o światach.
 
 system-title = System

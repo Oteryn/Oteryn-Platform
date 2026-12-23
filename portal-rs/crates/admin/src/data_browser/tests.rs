@@ -389,6 +389,7 @@ const READ_ONLY: &[&str] = &[
     // World registry, releases and catalog publication. A deleted world removes staff grants.
     "world_active_version",
     "world_catalog_*",
+    "world_content_deployments",
     "world_entities",
     "world_status",
     "world_versions",

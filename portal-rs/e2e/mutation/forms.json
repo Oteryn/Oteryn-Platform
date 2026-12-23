@@ -900,6 +900,62 @@
       ]
     },
     {
+      "source": "templates/admin/host_lifecycle.html:26",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/host",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "verb",
+        "command_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/host_lifecycle.html:34",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/host",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "verb",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/host_lifecycle.html:46",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/host",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "verb",
+        "reason",
+        "confirmation"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/host_lifecycle.html:58",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/host/step-up",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "code"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/incidents.html:102",
       "ordinal": 1,
       "action": "/admin/incidents",
@@ -1804,7 +1860,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:33",
+      "source": "templates/admin/world/index.html:47",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1825,7 +1881,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:44",
+      "source": "templates/admin/world/index.html:58",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1844,7 +1900,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:47",
+      "source": "templates/admin/world/index.html:61",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1878,7 +1934,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:50",
+      "source": "templates/admin/world/index.html:64",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -6774,7 +6830,7 @@
       "route": "/admin/world",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:156",
           "handler": "change::"
         }
       ]
@@ -6824,7 +6880,7 @@
       "route": "/admin/world/achievement-catalogue",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:160",
+          "source": "crates/world/src/admin.rs:181",
           "handler": "achievement_catalogue::"
         }
       ]
@@ -6834,7 +6890,7 @@
       "route": "/admin/world/catalog/authorize",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:152",
+          "source": "crates/world/src/admin.rs:173",
           "handler": "authorize_candidate::"
         }
       ]
@@ -6844,7 +6900,7 @@
       "route": "/admin/world/import",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:141",
+          "source": "crates/world/src/admin.rs:162",
           "handler": "stage_import::"
         }
       ]
@@ -6914,7 +6970,7 @@
       "route": "/console/agents",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:683",
+          "source": "crates/admin/src/console/mod.rs:684",
           "handler": "submit::"
         }
       ]
@@ -6924,7 +6980,7 @@
       "route": "/console/analytics-catalog",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:687",
+          "source": "crates/admin/src/console/mod.rs:688",
           "handler": "submit::"
         }
       ]
@@ -7014,7 +7070,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:667",
+          "source": "crates/admin/src/console/mod.rs:668",
           "handler": "submit::"
         }
       ]
@@ -7024,7 +7080,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:679",
+          "source": "crates/admin/src/console/mod.rs:680",
           "handler": "submit::"
         }
       ]
@@ -7174,7 +7230,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:675",
+          "source": "crates/admin/src/console/mod.rs:676",
           "handler": "submit::"
         }
       ]
@@ -7194,7 +7250,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:671",
+          "source": "crates/admin/src/console/mod.rs:672",
           "handler": "submit::"
         }
       ]
@@ -7936,6 +7992,26 @@
         {
           "source": "crates/admin/src/console/character_actions.rs:40",
           "handler": "preview"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/host",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/host_lifecycle.rs:65",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/host/step-up",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/host_lifecycle.rs:66",
+          "handler": "step_up"
         }
       ]
     },

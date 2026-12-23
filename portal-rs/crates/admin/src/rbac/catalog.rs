@@ -146,6 +146,7 @@ pub enum Permission {
     EditAccountStatus,
     EditAccountFlags,
     InspectEntitlements,
+    ManageHostLifecycle,
 }
 
 impl Permission {
@@ -300,6 +301,7 @@ impl Permission {
         Self::EditAccountStatus,
         Self::EditAccountFlags,
         Self::InspectEntitlements,
+        Self::ManageHostLifecycle,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -444,6 +446,7 @@ impl Permission {
             Self::EditAccountStatus => "account.status.edit",
             Self::EditAccountFlags => "account.flags.edit",
             Self::InspectEntitlements => "entitlements.inspect",
+            Self::ManageHostLifecycle => "admin.host.lifecycle",
             Self::ReleaseCoinPurchaseHold => "payments.coin_hold.release",
             Self::ComposeOperationalMail => "mail.operational.compose",
             Self::ReviewOperationalMail => "mail.operational.review",
@@ -617,6 +620,7 @@ impl BuiltInRole {
                 Permission::EditAccountStatus,
                 Permission::EditAccountFlags,
                 Permission::InspectEntitlements,
+                Permission::ManageHostLifecycle,
             ],
             Self::SecurityAdmin => &[
                 Permission::Access,
@@ -836,6 +840,12 @@ pub const ADMIN_PANEL_SECTIONS: &[(&str, &str, Permission, Option<&str>)] = &[
         "panel-accounts",
         Permission::ManageSupportTickets,
         Some("OTERYN_ADMIN_PLAYERS"),
+    ),
+    (
+        "/{lang}/admin/console/host",
+        "panel-host",
+        Permission::ManageHostLifecycle,
+        Some("OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED"),
     ),
     (
         "/admin/{lang}/bazaar",

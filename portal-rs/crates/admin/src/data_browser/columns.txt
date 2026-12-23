@@ -490,6 +490,7 @@ world_catalog_retired_epochs [read-only]: authority_epoch retired_at
 world_catalog_retired_snapshots [read-only]: snapshot_id retired_at
 world_catalog_review_coverage [read-only]: snapshot_id artifact_sha256 coverage
 world_catalog_versions [read-only]: snapshot_id version_id capabilities
+world_content_deployments [read-only]: world_id publisher_id snapshot_id source_revision sequence declared_at
 world_entities [read-only]: version_id kind data publishable
 world_incidents: id world_id opened_at resolved_at summary_en summary_pl
 world_operation_planning_grants [read-only]: account_id world_id action can_review

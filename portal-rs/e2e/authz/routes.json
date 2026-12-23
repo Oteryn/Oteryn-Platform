@@ -92,7 +92,8 @@
       "account.email.edit",
       "account.status.edit",
       "account.flags.edit",
-      "entitlements.inspect"
+      "entitlements.inspect",
+      "admin.host.lifecycle"
     ],
     "security_admin": [
       "admin.access",
@@ -1656,6 +1657,40 @@
     },
     {
       "listener": "internal",
+      "path": "/internal/v1/host-commands/pending",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/host_lifecycle/relay.rs:53",
+          "guard": {
+            "kind": "mtls"
+          },
+          "refusal": {
+            "tlsAlert": "certificate_required",
+            "source": "bin/oteryn-portal/src/internal_tls.rs:121"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "internal",
+      "path": "/internal/v1/host-commands/receipts",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/host_lifecycle/relay.rs:58",
+          "guard": {
+            "kind": "mtls"
+          },
+          "refusal": {
+            "tlsAlert": "certificate_required",
+            "source": "bin/oteryn-portal/src/internal_tls.rs:121"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "internal",
       "path": "/internal/v1/identity/security-revocations/stream/read",
       "method": "POST",
       "registrations": [
@@ -1677,7 +1712,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:677",
+          "source": "bin/oteryn-portal/src/game_routes.rs:689",
           "guard": {
             "kind": "mtls"
           },
@@ -1704,7 +1739,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:677",
+          "source": "bin/oteryn-portal/src/game_routes.rs:689",
           "guard": {
             "kind": "mtls"
           },
@@ -1731,7 +1766,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:677",
+          "source": "bin/oteryn-portal/src/game_routes.rs:689",
           "guard": {
             "kind": "mtls"
           },
@@ -2141,6 +2176,23 @@
     },
     {
       "listener": "internal",
+      "path": "/internal/v1/world-catalog/publications",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/world/src/catalog/push/http.rs:94",
+          "guard": {
+            "kind": "mtls"
+          },
+          "refusal": {
+            "tlsAlert": "certificate_required",
+            "source": "bin/oteryn-portal/src/internal_tls.rs:121"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "internal",
       "path": "/internal/v2/coins/accounts/{account_id}/balance",
       "method": "GET",
       "registrations": [
@@ -2420,7 +2472,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:702",
+          "source": "bin/oteryn-portal/src/game_routes.rs:714",
           "guard": {
             "kind": "mtls"
           },
@@ -2464,7 +2516,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:702",
+          "source": "bin/oteryn-portal/src/game_routes.rs:714",
           "guard": {
             "kind": "mtls"
           },
@@ -2491,7 +2543,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:728",
+          "source": "bin/oteryn-portal/src/game_routes.rs:740",
           "guard": {
             "kind": "mtls"
           },
@@ -2518,7 +2570,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:702",
+          "source": "bin/oteryn-portal/src/game_routes.rs:714",
           "guard": {
             "kind": "mtls"
           },
@@ -2545,7 +2597,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:702",
+          "source": "bin/oteryn-portal/src/game_routes.rs:714",
           "guard": {
             "kind": "mtls"
           },
@@ -2700,7 +2752,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:729",
+          "source": "bin/oteryn-portal/src/game_routes.rs:741",
           "guard": {
             "kind": "mtls"
           },
@@ -9536,7 +9588,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:156",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9554,7 +9606,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:156",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9573,7 +9625,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:156",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9764,7 +9816,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:160",
+          "source": "crates/world/src/admin.rs:181",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9788,7 +9840,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:152",
+          "source": "crates/world/src/admin.rs:173",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9812,7 +9864,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:141",
+          "source": "crates/world/src/admin.rs:162",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9830,7 +9882,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:141",
+          "source": "crates/world/src/admin.rs:162",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9849,7 +9901,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:141",
+          "source": "crates/world/src/admin.rs:162",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10852,7 +10904,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:666",
+          "source": "crates/admin/src/console/mod.rs:667",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10868,7 +10920,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:666",
+          "source": "crates/admin/src/console/mod.rs:667",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10885,7 +10937,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:683",
+          "source": "crates/admin/src/console/mod.rs:684",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10902,7 +10954,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:683",
+          "source": "crates/admin/src/console/mod.rs:684",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10920,7 +10972,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:683",
+          "source": "crates/admin/src/console/mod.rs:684",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10937,7 +10989,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:687",
+          "source": "crates/admin/src/console/mod.rs:688",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10954,7 +11006,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:687",
+          "source": "crates/admin/src/console/mod.rs:688",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10972,7 +11024,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:687",
+          "source": "crates/admin/src/console/mod.rs:688",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11276,7 +11328,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:667",
+          "source": "crates/admin/src/console/mod.rs:668",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11293,7 +11345,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:667",
+          "source": "crates/admin/src/console/mod.rs:668",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11311,7 +11363,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:667",
+          "source": "crates/admin/src/console/mod.rs:668",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11328,7 +11380,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:679",
+          "source": "crates/admin/src/console/mod.rs:680",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11345,7 +11397,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:679",
+          "source": "crates/admin/src/console/mod.rs:680",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11363,7 +11415,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:679",
+          "source": "crates/admin/src/console/mod.rs:680",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11965,7 +12017,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:675",
+          "source": "crates/admin/src/console/mod.rs:676",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11982,7 +12034,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:675",
+          "source": "crates/admin/src/console/mod.rs:676",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12000,7 +12052,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:675",
+          "source": "crates/admin/src/console/mod.rs:676",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12057,7 +12109,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:671",
+          "source": "crates/admin/src/console/mod.rs:672",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12074,7 +12126,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:671",
+          "source": "crates/admin/src/console/mod.rs:672",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12092,7 +12144,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:671",
+          "source": "crates/admin/src/console/mod.rs:672",
           "guard": {
             "kind": "staff",
             "all": [
@@ -23357,6 +23409,75 @@
           "source": "crates/admin/src/console/character_actions.rs:40",
           "guard": {
             "kind": "unresolved"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/admin/console/host",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/host_lifecycle.rs:65",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "admin.host.lifecycle"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/admin/console/host",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/host_lifecycle.rs:65",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "admin.host.lifecycle"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/admin/console/host",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/host_lifecycle.rs:65",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "admin.host.lifecycle"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/admin/console/host/step-up",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/host_lifecycle.rs:66",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "admin.host.lifecycle"
+            ]
           }
         }
       ]
