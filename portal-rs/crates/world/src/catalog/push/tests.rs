@@ -1,0 +1,594 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use super::http::router;
+use super::*;
+use crate::catalog::CatalogStore;
+use crate::catalog_fixture::{self, Fixture};
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::Request,
+    http::{StatusCode, header},
+};
+use http_body_util::{BodyExt, Full};
+use oteryn_internal_api::guard::VerifiedClient;
+use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tower::ServiceExt;
+
+const PRIMARY: &str = "019ad000-0000-7000-8000-000000000001";
+const SECOND: &str = "019ad000-0000-7000-8000-000000000002";
+const OTHER: &str = "019ad000-0000-7000-8000-000000000003";
+const SAN: &str = "game-one.test";
+
+fn id(value: &str) -> Uuid {
+    Uuid::parse_str(value).unwrap()
+}
+
+fn publishers(epoch: &str) -> Value {
+    json!([
+        {"publisher_id":"one","san":SAN,"worlds":[PRIMARY,SECOND],"authority_epoch":epoch,
+         "ruleset_id":"oteryn:ruleset.reference_v1","content_profile_id":"oteryn:profile.reference_v1"},
+        {"publisher_id":"two","san":"game-two.test","worlds":[OTHER],"authority_epoch":epoch,
+         "ruleset_id":"oteryn:ruleset.reference_v1","content_profile_id":"oteryn:profile.reference_v1"}
+    ])
+}
+
+fn values() -> HashMap<&'static str, String> {
+    HashMap::from([
+        ("OTERYN_ENV", "testing".into()),
+        ("APP_ENV", "testing".into()),
+        (ENABLED, "true".into()),
+        (PUBLISHERS, publishers("native-epoch-1").to_string()),
+        (PRIMARY_WORLD, PRIMARY.into()),
+        ("OTERYN_WORLD_CATALOG_PUBLICATION_ENABLED", "true".into()),
+    ])
+}
+
+fn load(
+    values: &HashMap<&'static str, String>,
+) -> std::result::Result<Option<Settings>, ConfigError> {
+    Settings::from_lookup(|key| values.get(key).cloned())
+}
+
+fn settings() -> Settings {
+    load(&values()).unwrap().unwrap()
+}
+
+fn fixture(revision: char) -> Fixture {
+    let mut source = catalog_fixture::supported_source();
+    source["source_revision"] = revision.to_string().repeat(40).into();
+    catalog_fixture::emit(source)
+}
+
+fn declared(fixture: &Fixture, worlds: &[&str], sequence: i64) -> Declared {
+    Declared {
+        worlds: worlds.iter().map(|world| id(world)).collect(),
+        source_revision: fixture.text("source_revision"),
+        artifact_sha256: fixture.sha256(),
+        sequence,
+    }
+}
+
+#[test]
+fn absent_in_production_and_while_off() {
+    for (key, value) in [
+        ("OTERYN_ENV", "production"),
+        ("APP_ENV", "production"),
+        (ENABLED, "false"),
+    ] {
+        let mut values = values();
+        values.insert(key, value.into());
+        assert!(load(&values).unwrap().is_none(), "{key}={value}");
+    }
+    let mut missing = values();
+    missing.remove(ENABLED);
+    assert!(load(&missing).unwrap().is_none());
+}
+
+#[test]
+fn bad_configuration_is_refused() {
+    let entry = publishers("native-epoch-1")[0].clone();
+    let with = |key: &str, value: Value| {
+        let mut entry = entry.clone();
+        entry[key] = value;
+        json!([entry]).to_string()
+    };
+    let other = |key: &str| {
+        let mut second = publishers("native-epoch-1")[1].clone();
+        second[key] = entry[key].clone();
+        json!([entry, second]).to_string()
+    };
+    for list in [
+        String::new(),
+        "[]".into(),
+        "{}".into(),
+        with("unknown", json!(1)),
+        with("san", json!("Upper.test")),
+        with("worlds", json!([])),
+        with("worlds", json!([PRIMARY, PRIMARY])),
+        with("worlds", json!(["not-a-world"])),
+        with("publisher_id", json!("")),
+        with("ruleset_id", json!("missing-namespace")),
+        other("publisher_id"),
+        other("san"),
+        other("worlds"),
+    ] {
+        let mut values = values();
+        values.insert(PUBLISHERS, list.clone());
+        assert!(load(&values).is_err(), "{list}");
+    }
+    for (key, value) in [
+        (PRIMARY_WORLD, "019ad000-0000-7000-8000-00000000000f"),
+        (PRIMARY_WORLD, ""),
+        (MAX_BYTES, "0"),
+        (MAX_BYTES, "268435457"),
+        ("OTERYN_WORLD_CATALOG_FILE", "/pinned"),
+        ("OTERYN_WORLD_CATALOG_URL", "https://pinned.test"),
+    ] {
+        let mut values = values();
+        values.insert(key, value.into());
+        assert!(load(&values).is_err(), "{key}={value}");
+    }
+}
+
+#[test]
+fn an_unallocated_epoch_needs_the_test_setting() {
+    let mut values = values();
+    values.insert(PUBLISHERS, publishers(UNALLOCATED_EPOCH).to_string());
+    assert!(load(&values).is_err());
+    values.insert(ALLOW_UNALLOCATED, "false".into());
+    assert!(load(&values).is_err());
+    values.insert(ALLOW_UNALLOCATED, "true".into());
+    assert!(load(&values).unwrap().is_some());
+}
+
+/// A body that records whether anything read it.
+fn watched(bytes: Vec<u8>) -> (Body, Arc<AtomicBool>) {
+    let read = Arc::new(AtomicBool::new(false));
+    let seen = read.clone();
+    let body = Full::new(Bytes::from(bytes)).map_frame(move |frame| {
+        seen.store(true, Ordering::SeqCst);
+        frame
+    });
+    (Body::new(body), read)
+}
+
+fn request(san: &str, declared: &Declared, body: Body) -> Request {
+    let worlds: Vec<String> = declared.worlds.iter().map(Uuid::to_string).collect();
+    let mut request = Request::post(super::http::ROUTE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-oteryn-artifact-sha256", &declared.artifact_sha256)
+        .header("x-oteryn-game-revision", &declared.source_revision)
+        .header("x-oteryn-deployment-sequence", declared.sequence)
+        .header("x-oteryn-world-ids", worlds.join(","))
+        .body(body)
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(VerifiedClient::from_verified_tls13_http11(
+            Identity::dns_san(san).unwrap(),
+        ));
+    request
+}
+
+async fn call(app: &Router, request: Request) -> (StatusCode, Vec<u8>) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    (status, body.to_vec())
+}
+
+#[tokio::test]
+async fn refusals_happen_before_the_body_is_read() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    let app = router(pool.clone(), settings()).unwrap();
+    let artifact = fixture('a');
+    let good = declared(&artifact, &[PRIMARY], 100);
+    let mut future = good.clone();
+    future.sequence = i64::MAX;
+    for (san, declared, expected) in [
+        ("game-unknown.test", good.clone(), StatusCode::UNAUTHORIZED),
+        (
+            SAN,
+            declared(&artifact, &[OTHER], 100),
+            StatusCode::FORBIDDEN,
+        ),
+        ("game-two.test", good.clone(), StatusCode::FORBIDDEN),
+        (SAN, future, StatusCode::BAD_REQUEST),
+    ] {
+        let (body, read) = watched(artifact.bytes.clone());
+        let (status, bytes) = call(&app, request(san, &declared, body)).await;
+        assert_eq!(status, expected, "{san}");
+        assert!(bytes.is_empty());
+        assert!(!read.load(Ordering::SeqCst), "{san}");
+    }
+    let (body, read) = watched(artifact.bytes.clone());
+    let mut oversize = request(SAN, &good, body);
+    oversize
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, "67108865".parse().unwrap());
+    assert_eq!(call(&app, oversize).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(!read.load(Ordering::SeqCst));
+
+    let mut small = values();
+    small.insert(MAX_BYTES, "4".into());
+    let app = router(pool, load(&small).unwrap().unwrap()).unwrap();
+    let (body, _) = watched(artifact.bytes.clone());
+    assert_eq!(
+        call(&app, request(SAN, &good, body)).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+struct Database {
+    root: PgPool,
+    pool: PgPool,
+    schema: String,
+}
+impl Database {
+    async fn open() -> Option<Self> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            eprintln!("SKIPPED catalog push PostgreSQL test: PORTAL_TEST_DATABASE_URL unset");
+            return None;
+        };
+        let root = PgPool::connect(&url).await.unwrap();
+        let schema = format!("catalog_push_{}", Uuid::now_v7().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&root)
+            .await
+            .unwrap();
+        let search = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(move |connection, _| {
+                let search = search.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path',$1,false)")
+                        .bind(search)
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .unwrap();
+        oteryn_db::migrate(&pool).await.unwrap();
+        Some(Self { root, pool, schema })
+    }
+    async fn close(self) {
+        self.pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&self.root, &self.schema)
+            .await
+            .unwrap();
+        self.root.close().await;
+    }
+    async fn push(
+        &self,
+        settings: &Settings,
+        fixture: &Fixture,
+        worlds: &[&str],
+        sequence: i64,
+    ) -> Result<Outcome> {
+        let publisher = &settings.publishers()[usize::from(worlds.contains(&OTHER))];
+        publish_artifact(
+            &self.pool,
+            settings,
+            publisher,
+            fixture.bytes.clone(),
+            &declared(fixture, worlds, sequence),
+        )
+        .await
+        .map(|(outcome, snapshot)| {
+            assert_eq!(snapshot, fixture.text("snapshot_id"));
+            outcome
+        })
+    }
+    async fn active(&self) -> Option<String> {
+        sqlx::query_scalar("SELECT snapshot_id FROM world_catalog_publication WHERE singleton")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+    async fn stored(&self) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM world_catalog_candidates),
+                    (SELECT count(*) FROM world_content_deployments)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn deployments_order_publications_and_move_the_wiki() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let settings = settings();
+    let (a, b, c) = (fixture('a'), fixture('b'), fixture('c'));
+    let snapshot = |fixture: &Fixture| Some(fixture.text("snapshot_id"));
+
+    // A refused publication stores nothing.
+    let mut wrong_digest = declared(&a, &[PRIMARY], 100);
+    wrong_digest.artifact_sha256 = "0".repeat(64);
+    let mut wrong_revision = declared(&a, &[PRIMARY], 100);
+    wrong_revision.source_revision = "f".repeat(40);
+    let mut other_epoch = values();
+    other_epoch.insert(PUBLISHERS, publishers("native-epoch-2").to_string());
+    let other_epoch = load(&other_epoch).unwrap().unwrap();
+    for (settings, declared, expected) in [
+        (&settings, wrong_digest, Error::IntegrityMismatch),
+        (&settings, wrong_revision, Error::ProvenanceConflict),
+        (
+            &other_epoch,
+            declared(&a, &[PRIMARY], 100),
+            Error::ProvenanceConflict,
+        ),
+        (
+            &settings,
+            declared(&a, &[OTHER], 100),
+            Error::ProvenanceConflict,
+        ),
+    ] {
+        let result = publish_artifact(
+            &db.pool,
+            settings,
+            &settings.publishers()[0],
+            a.bytes.clone(),
+            &declared,
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), expected);
+    }
+    assert_eq!(db.stored().await, (0, 0));
+
+    // A world that is not primary only records.
+    assert_eq!(
+        db.push(&settings, &a, &[OTHER], 50).await,
+        Ok(Outcome::Recorded)
+    );
+    assert_eq!(db.active().await, None);
+    assert_eq!(
+        db.push(&settings, &a, &[PRIMARY, SECOND], 100).await,
+        Ok(Outcome::Activated)
+    );
+    assert_eq!(db.active().await, snapshot(&a));
+    assert_eq!(
+        db.push(&settings, &a, &[PRIMARY, SECOND], 100).await,
+        Ok(Outcome::Unchanged)
+    );
+    assert_eq!(
+        db.push(&settings, &b, &[PRIMARY], 100).await,
+        Err(Error::ProvenanceConflict)
+    );
+    assert_eq!(
+        db.push(&settings, &b, &[PRIMARY], 200).await,
+        Ok(Outcome::Activated)
+    );
+    let stored = db.stored().await;
+    // All or nothing: one world is already later than this.
+    assert_eq!(
+        db.push(&settings, &c, &[PRIMARY, SECOND], 150).await,
+        Ok(Outcome::Superseded)
+    );
+    assert_eq!(db.stored().await, stored);
+    assert_eq!(db.active().await, snapshot(&b));
+    // Going back to an older build is a newer deployment of a retired snapshot.
+    assert_eq!(
+        db.push(&settings, &a, &[PRIMARY], 300).await,
+        Ok(Outcome::Activated)
+    );
+    assert_eq!(db.active().await, snapshot(&a));
+
+    let reader = CatalogStore::published_by_push(db.pool.clone(), settings.primary_scope().clone());
+    let version: Uuid =
+        sqlx::query_scalar("SELECT version_id FROM world_catalog_versions WHERE snapshot_id=$1")
+            .bind(a.text("snapshot_id"))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(reader.active_version_id().await, Ok(Some(version)));
+
+    // A staff rollback to the retained snapshot, with the publication as its fence.
+    let source = pinned_source(&db.pool).await.unwrap().unwrap();
+    let earlier: Uuid =
+        sqlx::query_scalar("SELECT version_id FROM world_catalog_versions WHERE snapshot_id=$1")
+            .bind(b.text("snapshot_id"))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let target = CatalogStore::rollback_target(&db.pool, &source, earlier)
+        .await
+        .unwrap()
+        .expect("retained snapshot is a rollback target");
+    sqlx::query(
+        "UPDATE world_catalog_publication
+         SET snapshot_id=$1,rollback_selected=true,rollback_token=uuidv7() WHERE singleton",
+    )
+    .bind(&target.snapshot_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.push(&settings, &c, &[PRIMARY], 400).await,
+        Ok(Outcome::Recorded)
+    );
+    assert_eq!(db.active().await, snapshot(&b));
+    assert_eq!(reader.active_version_id().await, Ok(Some(earlier)));
+
+    sqlx::query(
+        "INSERT INTO admin_control_agents(agent_id,build,catalog_digest,advertised_operations,
+             served_worlds,served_nodes,owner_epoch)
+         VALUES('node',$1,decode(repeat('00',32),'hex'),'[]',ARRAY[$2],ARRAY[]::text[],1)",
+    )
+    .bind("c".repeat(40))
+    .bind(PRIMARY)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let statuses = world_statuses(&db.pool, &settings).await.unwrap();
+    assert_eq!(
+        statuses.iter().map(|row| row.world_id).collect::<Vec<_>>(),
+        [id(PRIMARY), id(SECOND), id(OTHER)]
+    );
+    assert_eq!(statuses[0].published, Some("c".repeat(40)));
+    assert_eq!(statuses[0].wiki, Some("b".repeat(40)));
+    assert_eq!(statuses[0].build, Some("c".repeat(40)));
+    assert_eq!(statuses[2].publisher_id.as_deref(), Some("two"));
+    assert_eq!(statuses[2].build, None);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn an_unallocated_epoch_never_moves_the_wiki() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let mut values = values();
+    values.insert(PUBLISHERS, publishers(UNALLOCATED_EPOCH).to_string());
+    values.insert(ALLOW_UNALLOCATED, "true".into());
+    let settings = load(&values).unwrap().unwrap();
+    let mut source = catalog_fixture::supported_source();
+    source["authority_epoch"] = UNALLOCATED_EPOCH.into();
+    let artifact = catalog_fixture::emit(source);
+    for _ in 0..2 {
+        assert_eq!(
+            db.push(&settings, &artifact, &[PRIMARY], 100).await,
+            Ok(Outcome::Recorded)
+        );
+    }
+    assert_eq!(db.active().await, None);
+    assert_eq!(db.stored().await, (1, 1));
+    db.close().await;
+}
+
+#[test]
+fn the_testing_epoch_is_refused_in_production_and_unstated_environments() {
+    let lookup = |selectors: [Option<&'static str>; 2]| {
+        oteryn_core::restricted_environment(move |key| {
+            let [platform, application] = selectors;
+            match key {
+                "OTERYN_ENV" => platform,
+                _ => application,
+            }
+            .map(str::to_owned)
+        })
+    };
+    for selectors in [
+        [None, None],
+        [Some("testing"), None],
+        [None, Some("testing")],
+        [Some("production"), Some("production")],
+        [Some("production"), Some("testing")],
+    ] {
+        assert!(!crate::catalog::epoch_admitted(
+            "testing-1",
+            lookup(selectors)
+        ));
+    }
+    for selectors in [
+        [Some("testing"), Some("testing")],
+        [Some("preprod"), Some("preproduction")],
+    ] {
+        assert!(crate::catalog::epoch_admitted(
+            "testing-1",
+            lookup(selectors)
+        ));
+    }
+    assert!(crate::catalog::epoch_admitted("native-epoch-1", false));
+}
+
+fn testing_epoch_artifact() -> Fixture {
+    let mut source = catalog_fixture::supported_source();
+    source["authority_epoch"] = "testing-1".into();
+    catalog_fixture::emit(source)
+}
+
+fn pinned(artifact: &Fixture) -> Source {
+    Source::local(
+        PathBuf::from("test-only-unused-file"),
+        Fence {
+            source_revision: artifact.text("source_revision"),
+            authority_epoch: artifact.text("authority_epoch"),
+            ruleset_id: artifact.text("ruleset_id"),
+            content_profile_id: artifact.text("content_profile_id"),
+            snapshot_id: artifact.text("snapshot_id"),
+        },
+        artifact.sha256(),
+    )
+}
+
+/// The push route activates the testing epoch. The pinned-source verification,
+/// which refresh and staff rollback share, follows this process's environment.
+#[tokio::test]
+async fn the_testing_epoch_follows_the_environment_on_every_intake_path() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let admitted = crate::catalog::epoch_admitted_here("testing-1");
+    let artifact = testing_epoch_artifact();
+    let expected = if admitted {
+        Ok(())
+    } else {
+        Err(Error::ProvenanceConflict)
+    };
+    let source = pinned(&artifact);
+    let verified = crate::catalog::verify(&artifact.bytes, &artifact.sidecar, &source.fence);
+    assert_eq!(verified.map(|_| ()), expected);
+
+    let mut values = values();
+    values.insert(PUBLISHERS, publishers("testing-1").to_string());
+    let settings = load(&values).unwrap().unwrap();
+    assert_eq!(
+        db.push(&settings, &artifact, &[PRIMARY], 100).await,
+        Ok(Outcome::Activated)
+    );
+    // Staff rollback re-verifies the retained bytes.
+    assert_eq!(
+        CatalogStore::validate_retained(&db.pool, &artifact.text("snapshot_id")).await,
+        expected
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn the_route_publishes_over_the_verified_identity() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let app = router(db.pool.clone(), settings()).unwrap();
+    let artifact = fixture('a');
+    for (sequence, expected) in [(100, "activated"), (100, "unchanged"), (99, "superseded")] {
+        let declared = declared(&artifact, &[PRIMARY], sequence);
+        let body = Body::from(artifact.bytes.clone());
+        let (status, bytes) = call(&app, request(SAN, &declared, body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"contract_version":1,"result":expected,
+                   "snapshot_id":artifact.text("snapshot_id")})
+        );
+    }
+    let other = fixture('b');
+    let declared = declared(&other, &[PRIMARY], 100);
+    let body = Body::from(other.bytes.clone());
+    let (status, bytes) = call(&app, request(SAN, &declared, body)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(bytes.is_empty());
+    db.close().await;
+}

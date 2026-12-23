@@ -61,3 +61,16 @@ candidate_authorized = Authorized for the next refresh.
 authorize_candidate = Authorize publication
 
 restore_configured = Restore configured catalog
+deployments = Server content publications
+world = World
+publisher = Publisher
+published_revision = Published revision
+wiki_revision = Wiki revision
+node_build = Node-reported build
+warnings = Warnings
+warn_no_publication = No publication arrived for this world.
+warn_wiki_differs = The wiki shows a different revision.
+warn_build_differs = The node reports a different build.
+primary_world = primary, the wiki follows it
+no_warnings = None
+rollback_paused_push = Automatic Wiki publication is paused by a staff rollback. Restore the configured catalog to resume it.

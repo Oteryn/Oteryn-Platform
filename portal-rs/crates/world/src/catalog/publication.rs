@@ -1,10 +1,10 @@
 //! Public wiki projection of verified complete capabilities. This does not activate
 //! maps or grant the independent Platform world_visibility approval.
-use super::{Candidate, Error, Fence, Result, Source, review, verify};
+use super::{Candidate, Error, Fence, Result, Source, push, review, verify};
 use crate::Entity;
 use oteryn_admin::audit::{self, AuditContext, Entry};
 use serde_json::json;
-use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder};
+use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder, Transaction};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -72,7 +72,7 @@ fn jsonb_compatible(value: &serde_json::Value) -> bool {
         _ => true,
     }
 }
-struct WikiProjection {
+pub(super) struct WikiProjection {
     categories: Vec<String>,
     entities: Vec<(&'static str, String, serde_json::Value)>,
 }
@@ -84,7 +84,7 @@ impl Candidate {
         self.publish_if_current(db, None).await
     }
 
-    async fn wiki_projection(&self, db: &PgPool) -> Result<WikiProjection> {
+    pub(super) async fn wiki_projection(&self, db: &PgPool) -> Result<WikiProjection> {
         let mut categories = Vec::new();
         let mut entities = Vec::new();
         for (capability, kind) in KINDS {
@@ -124,10 +124,7 @@ impl Candidate {
         db: &PgPool,
         observed: Option<&review::Cut>,
     ) -> Result<()> {
-        let WikiProjection {
-            categories,
-            entities,
-        } = self.wiki_projection(db).await?;
+        let projection = self.wiki_projection(db).await?;
         let mut tx = db.begin().await.map_err(|_| Error::Unavailable)?;
         // One publication lock orders switches, including unsupported replacements.
         let current_cut = review::cut(&mut *tx, true)
@@ -158,15 +155,7 @@ impl Candidate {
                 .await
                 .map_err(|_| Error::Unavailable)?
                 .ok_or(Error::ProvenanceConflict)?;
-            sqlx::query("INSERT INTO world_catalog_retired_snapshots(snapshot_id) SELECT configured_snapshot_id FROM world_catalog_publication WHERE singleton AND configured_snapshot_id<>$1 ON CONFLICT DO NOTHING")
-                .bind(self.snapshot_id()).execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
-            sqlx::query(
-                "UPDATE world_catalog_publication SET configured_snapshot_id=$1 WHERE singleton",
-            )
-            .bind(self.snapshot_id())
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| Error::Unavailable)?;
+            self.pin_configured(&mut tx).await?;
             Some(approval)
         } else {
             if current_cut
@@ -178,96 +167,7 @@ impl Candidate {
             }
             None
         };
-        let epoch = &self.snapshot.authority_epoch;
-        let retired: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_epochs WHERE authority_epoch=$1)",
-        )
-        .bind(epoch)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-        if retired {
-            return Err(Error::ProvenanceConflict);
-        }
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT authority_epoch FROM world_catalog_publication WHERE singleton",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-        if current.as_ref().is_some_and(|e| e != epoch) {
-            sqlx::query("INSERT INTO world_catalog_retired_epochs(authority_epoch) VALUES($1) ON CONFLICT DO NOTHING")
-                .bind(&current).execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
-        }
-        let replay: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_snapshots WHERE snapshot_id=$1)",
-        )
-        .bind(self.snapshot_id())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-        if replay {
-            return Err(Error::ProvenanceConflict);
-        }
-        sqlx::query("INSERT INTO world_catalog_retired_snapshots(snapshot_id) SELECT snapshot_id FROM world_catalog_publication WHERE singleton AND snapshot_id IS NOT NULL AND snapshot_id<>$1 ON CONFLICT DO NOTHING")
-            .bind(self.snapshot_id()).execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
-        sqlx::query("UPDATE world_catalog_publication SET authority_epoch=$1 WHERE singleton")
-            .bind(epoch)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        let projected = !categories.is_empty();
-        if categories.is_empty() {
-            sqlx::query("UPDATE world_catalog_publication SET snapshot_id=NULL,rollback_selected=false WHERE singleton")
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Error::Unavailable)?;
-        } else {
-            let existing: Option<Uuid> = sqlx::query_scalar(
-                "SELECT version_id FROM world_catalog_versions WHERE snapshot_id=$1",
-            )
-            .bind(self.snapshot_id())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| Error::Unavailable)?;
-            let version = existing.unwrap_or_else(Uuid::now_v7);
-            if existing.is_none() {
-                sqlx::query("INSERT INTO world_versions(id,source_commit,status,document_count) VALUES($1,$2,'ready',$3)")
-                    .bind(version).bind(&self.snapshot.source_revision).bind(entities.len() as i64)
-                    .execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
-                sqlx::query("INSERT INTO world_catalog_versions(snapshot_id,version_id,capabilities) VALUES($1,$2,$3)")
-                    .bind(self.snapshot_id()).bind(version).bind(&categories)
-                    .execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
-            }
-            // Rebuild the derived presentation cache idempotently; no hand edits survive refresh.
-            sqlx::query("DELETE FROM world_entities WHERE version_id=$1")
-                .bind(version)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            for chunk in entities.chunks(500) {
-                let mut query = QueryBuilder::<Postgres>::new(
-                    "INSERT INTO world_entities(version_id,kind,key,data,publishable) ",
-                );
-                query.push_values(chunk, |mut row, (kind, key, data)| {
-                    row.push_bind(version)
-                        .push_bind(kind)
-                        .push_bind(key)
-                        .push_bind(data)
-                        .push_bind(true);
-                });
-                query
-                    .build()
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
-            }
-            sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1,rollback_selected=false WHERE singleton")
-                .bind(self.snapshot_id())
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| Error::Unavailable)?;
-        }
+        let projected = self.switch(&mut tx, &projection).await?;
         if let Some(approval) = approval {
             audit::append(
                 &mut tx,
@@ -287,6 +187,140 @@ impl Candidate {
             .map_err(|_| Error::Unavailable)?;
         }
         tx.commit().await.map_err(|_| Error::Unavailable)
+    }
+
+    /// Select a snapshot that a deployment declared to run. Only a newer
+    /// deployment sequence reaches this, so it may return to a retained snapshot
+    /// that an earlier switch retired. The retired epoch fence stays. The caller
+    /// holds the publication lock and no staff rollback is selected.
+    pub(super) async fn activate_pushed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        projection: &WikiProjection,
+    ) -> Result<bool> {
+        sqlx::query("DELETE FROM world_catalog_retired_snapshots WHERE snapshot_id=$1")
+            .bind(self.snapshot_id())
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        self.pin_configured(tx).await?;
+        self.switch(tx, projection).await
+    }
+
+    async fn pin_configured(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+        sqlx::query("INSERT INTO world_catalog_retired_snapshots(snapshot_id) SELECT configured_snapshot_id FROM world_catalog_publication WHERE singleton AND configured_snapshot_id<>$1 ON CONFLICT DO NOTHING")
+            .bind(self.snapshot_id()).execute(&mut **tx).await.map_err(|_| Error::Unavailable)?;
+        sqlx::query(
+            "UPDATE world_catalog_publication SET configured_snapshot_id=$1 WHERE singleton",
+        )
+        .bind(self.snapshot_id())
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
+
+    /// The one pointer switch, under the caller's publication lock. Returns
+    /// whether any wiki category could be projected.
+    async fn switch(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        projection: &WikiProjection,
+    ) -> Result<bool> {
+        let WikiProjection {
+            categories,
+            entities,
+        } = projection;
+        let epoch = &self.snapshot.authority_epoch;
+        let retired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_epochs WHERE authority_epoch=$1)",
+        )
+        .bind(epoch)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if retired {
+            return Err(Error::ProvenanceConflict);
+        }
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT authority_epoch FROM world_catalog_publication WHERE singleton",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if current.as_ref().is_some_and(|e| e != epoch) {
+            sqlx::query("INSERT INTO world_catalog_retired_epochs(authority_epoch) VALUES($1) ON CONFLICT DO NOTHING")
+                .bind(&current).execute(&mut **tx).await.map_err(|_| Error::Unavailable)?;
+        }
+        let replay: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_snapshots WHERE snapshot_id=$1)",
+        )
+        .bind(self.snapshot_id())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if replay {
+            return Err(Error::ProvenanceConflict);
+        }
+        sqlx::query("INSERT INTO world_catalog_retired_snapshots(snapshot_id) SELECT snapshot_id FROM world_catalog_publication WHERE singleton AND snapshot_id IS NOT NULL AND snapshot_id<>$1 ON CONFLICT DO NOTHING")
+            .bind(self.snapshot_id()).execute(&mut **tx).await.map_err(|_| Error::Unavailable)?;
+        sqlx::query("UPDATE world_catalog_publication SET authority_epoch=$1 WHERE singleton")
+            .bind(epoch)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if categories.is_empty() {
+            sqlx::query("UPDATE world_catalog_publication SET snapshot_id=NULL,rollback_selected=false WHERE singleton")
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        } else {
+            let existing: Option<Uuid> = sqlx::query_scalar(
+                "SELECT version_id FROM world_catalog_versions WHERE snapshot_id=$1",
+            )
+            .bind(self.snapshot_id())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+            let version = existing.unwrap_or_else(Uuid::now_v7);
+            if existing.is_none() {
+                sqlx::query("INSERT INTO world_versions(id,source_commit,status,document_count) VALUES($1,$2,'ready',$3)")
+                    .bind(version).bind(&self.snapshot.source_revision).bind(entities.len() as i64)
+                    .execute(&mut **tx).await.map_err(|_| Error::Unavailable)?;
+                sqlx::query("INSERT INTO world_catalog_versions(snapshot_id,version_id,capabilities) VALUES($1,$2,$3)")
+                    .bind(self.snapshot_id()).bind(version).bind(categories)
+                    .execute(&mut **tx).await.map_err(|_| Error::Unavailable)?;
+            }
+            // Rebuild the derived presentation cache idempotently; no hand edits survive refresh.
+            sqlx::query("DELETE FROM world_entities WHERE version_id=$1")
+                .bind(version)
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            for chunk in entities.chunks(500) {
+                let mut query = QueryBuilder::<Postgres>::new(
+                    "INSERT INTO world_entities(version_id,kind,key,data,publishable) ",
+                );
+                query.push_values(chunk, |mut row, (kind, key, data)| {
+                    row.push_bind(version)
+                        .push_bind(kind)
+                        .push_bind(key)
+                        .push_bind(data)
+                        .push_bind(true);
+                });
+                query
+                    .build()
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+            }
+            sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1,rollback_selected=false WHERE singleton")
+                .bind(self.snapshot_id())
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
+        Ok(!categories.is_empty())
     }
 }
 
@@ -323,6 +357,9 @@ pub struct CatalogStore {
     source: Option<Source>,
     unconfigured: bool,
     ready: Arc<AtomicBool>,
+    /// Set when the running servers publish: the primary publisher's scope is
+    /// then the source fence, and there is no refresh readiness to wait for.
+    pushed: Option<push::Scope>,
 }
 impl CatalogStore {
     pub fn new(pool: PgPool, source: Option<Source>) -> Self {
@@ -331,6 +368,7 @@ impl CatalogStore {
             unconfigured: source.is_none(),
             source,
             ready: Arc::new(AtomicBool::new(true)),
+            pushed: None,
         }
     }
     pub fn with_readiness(mut self, ready: Arc<AtomicBool>) -> Self {
@@ -338,12 +376,26 @@ impl CatalogStore {
         self
     }
     pub fn configured(pool: PgPool, ready: Arc<AtomicBool>) -> Self {
+        // An invalid push configuration already refused startup.
+        let pushed = push::Settings::configured()
+            .ok()
+            .flatten()
+            .map(|settings| settings.primary_scope().clone());
         let source = Source::configured();
         Self {
             pool,
-            unconfigured: matches!(source, Ok(None)),
+            unconfigured: pushed.is_none() && matches!(source, Ok(None)),
             source: source.ok().flatten(),
             ready,
+            pushed,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn published_by_push(pool: PgPool, scope: push::Scope) -> Self {
+        Self {
+            unconfigured: false,
+            pushed: Some(scope),
+            ..Self::new(pool, None)
         }
     }
     pub(crate) async fn rollback_target<'e>(
@@ -424,6 +476,28 @@ impl CatalogStore {
     }
 
     async fn selection(&self) -> Result<Option<(Uuid, Vec<String>)>> {
+        if let Some(scope) = &self.pushed {
+            return sqlx::query_as(
+                "SELECT v.version_id,v.capabilities FROM world_catalog_publication p
+                 JOIN world_catalog_versions v USING(snapshot_id)
+                 JOIN world_catalog_candidates c USING(snapshot_id)
+                 JOIN world_catalog_candidates pinned
+                   ON pinned.snapshot_id=COALESCE(p.configured_snapshot_id,p.snapshot_id)
+                 WHERE p.singleton
+                   AND (p.authority_epoch IS NULL OR p.authority_epoch=c.authority_epoch)
+                   AND (p.rollback_selected OR p.snapshot_id=pinned.snapshot_id)
+                   AND (c.authority_epoch,c.ruleset_id,c.content_profile_id)
+                       = (pinned.authority_epoch,pinned.ruleset_id,pinned.content_profile_id)
+                   AND pinned.authority_epoch=$1 AND pinned.ruleset_id=$2
+                   AND pinned.content_profile_id=$3",
+            )
+            .bind(&scope.authority_epoch)
+            .bind(&scope.ruleset_id)
+            .bind(&scope.content_profile_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable);
+        }
         if !self.ready.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }

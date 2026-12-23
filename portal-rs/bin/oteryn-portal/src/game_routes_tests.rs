@@ -1811,3 +1811,31 @@ async fn enforcement_upgrade_records_historical_late_receipt_alarm() -> TestResu
     oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }
+
+#[test]
+fn a_catalogue_publisher_identity_is_not_shared_with_another_route() {
+    let push = |san: &str| {
+        let mut values: Values = [
+            ("OTERYN_ENV", "testing"),
+            ("APP_ENV", "testing"),
+            ("OTERYN_WORLD_CATALOG_PUSH_ENABLED", "true"),
+            (
+                "OTERYN_WORLD_CATALOG_PRIMARY_WORLD",
+                "019ad000-0000-7000-8000-000000000001",
+            ),
+            (CHARACTER_COMMAND_IDENTITIES, r#"{"game-commands.test":[]}"#),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        values.insert(
+            "OTERYN_WORLD_CATALOG_PUBLISHERS".to_owned(),
+            format!(
+                r#"[{{"publisher_id":"one","san":"{san}","worlds":["019ad000-0000-7000-8000-000000000001"],"authority_epoch":"native-epoch-1","ruleset_id":"oteryn:ruleset.reference_v1","content_profile_id":"oteryn:profile.reference_v1"}}]"#
+            ),
+        );
+        bindings(&values)
+    };
+    assert!(push("game-content.test").is_ok());
+    assert!(push("game-commands.test").is_err());
+}

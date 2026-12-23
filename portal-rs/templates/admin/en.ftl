@@ -242,6 +242,7 @@ system-flag-oteryn-test-server-notice = Shows the test-server notice on every pa
 system-flag-oteryn-wallet-enabled = Enables wallet views and operations.
 system-flag-oteryn-world-admin = Enables staff world management.
 system-flag-oteryn-world-catalog-publication-enabled = Enables publication of the world catalogue.
+system-flag-oteryn-world-catalog-push-enabled = Lets running test servers publish the world catalogue.
 system-flag-oteryn-world-enabled = Enables public world reads.
 
 system-title = System

@@ -4,6 +4,7 @@ mod cache;
 mod json;
 mod payload;
 mod publication;
+pub mod push;
 mod refresh;
 pub(crate) mod review;
 mod transport;
@@ -33,6 +34,17 @@ const CAPABILITIES: [&str; 8] = [
     "spell",
 ];
 const MAX_FILE_BYTES: usize = 268_435_456;
+/// The settings of the operator-pinned source. Any of them configures that source.
+const SOURCE_SETTINGS: [&str; 8] = [
+    "OTERYN_WORLD_CATALOG_FILE",
+    "OTERYN_WORLD_CATALOG_SOURCE_REVISION",
+    "OTERYN_WORLD_CATALOG_AUTHORITY_EPOCH",
+    "OTERYN_WORLD_CATALOG_RULESET_ID",
+    "OTERYN_WORLD_CATALOG_PROFILE_ID",
+    "OTERYN_WORLD_CATALOG_SNAPSHOT_ID",
+    "OTERYN_WORLD_CATALOG_SHA256",
+    "OTERYN_WORLD_CATALOG_URL",
+];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("INVALID_INPUT")]
@@ -181,17 +193,7 @@ impl Source {
         }
     }
     pub fn configured() -> Result<Option<Self>> {
-        let names = [
-            "OTERYN_WORLD_CATALOG_FILE",
-            "OTERYN_WORLD_CATALOG_SOURCE_REVISION",
-            "OTERYN_WORLD_CATALOG_AUTHORITY_EPOCH",
-            "OTERYN_WORLD_CATALOG_RULESET_ID",
-            "OTERYN_WORLD_CATALOG_PROFILE_ID",
-            "OTERYN_WORLD_CATALOG_SNAPSHOT_ID",
-            "OTERYN_WORLD_CATALOG_SHA256",
-            "OTERYN_WORLD_CATALOG_URL",
-        ];
-        Self::from_values(names.iter().map(std::env::var).collect())
+        Self::from_values(SOURCE_SETTINGS.iter().map(std::env::var).collect())
     }
     fn from_values(
         values: Vec<std::result::Result<String, std::env::VarError>>,
@@ -384,6 +386,21 @@ fn sorted_unique<T: Ord>(values: impl IntoIterator<Item = T>) -> bool {
     }
     true
 }
+/// Game's testing epoch: admitted only where the deployment states that it is
+/// not production.
+const TESTING_EPOCH: &str = "testing-1";
+/// The one environment rule for an authority epoch, on every intake path.
+fn epoch_admitted(epoch: &str, non_production: bool) -> bool {
+    epoch != TESTING_EPOCH || non_production
+}
+/// A missing or production selector reads as production.
+fn non_production() -> bool {
+    oteryn_core::restricted_environment(|key| std::env::var(key).ok())
+}
+/// The environment rule as this process is configured.
+pub(crate) fn epoch_admitted_here(epoch: &str) -> bool {
+    epoch_admitted(epoch, non_production())
+}
 /// Verify both byte integrity and canonical semantic identity before any persistence.
 pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
     let expected_sha256 = sidecar.strip_suffix(b"\n").unwrap_or_default();
@@ -398,6 +415,31 @@ fn verify_artifact(
     raw: &[u8],
     expected_sha256: &[u8],
     fence: &Fence,
+) -> Result<(Snapshot, String)> {
+    let provenance = Provenance {
+        source_revision: &fence.source_revision,
+        authority_epoch: &fence.authority_epoch,
+        ruleset_id: &fence.ruleset_id,
+        content_profile_id: &fence.content_profile_id,
+        snapshot_id: Some(&fence.snapshot_id),
+        non_production: non_production(),
+    };
+    verify_provenance(raw, expected_sha256, &provenance)
+}
+/// What the bytes must declare. A pushed artifact names no snapshot in advance:
+/// its digest and payload identity are still checked.
+struct Provenance<'a> {
+    source_revision: &'a str,
+    authority_epoch: &'a str,
+    ruleset_id: &'a str,
+    content_profile_id: &'a str,
+    snapshot_id: Option<&'a str>,
+    non_production: bool,
+}
+fn verify_provenance(
+    raw: &[u8],
+    expected_sha256: &[u8],
+    provenance: &Provenance<'_>,
 ) -> Result<(Snapshot, String)> {
     if raw.len() > MAX_FILE_BYTES {
         return Err(Error::CapacityExceeded);
@@ -438,11 +480,14 @@ fn verify_artifact(
         return Err(Error::InvalidInput);
     }
     validate_timestamp(&snapshot.generated_at)?;
-    if snapshot.source_revision != fence.source_revision
-        || snapshot.authority_epoch != fence.authority_epoch
-        || snapshot.ruleset_id != fence.ruleset_id
-        || snapshot.content_profile_id != fence.content_profile_id
-        || snapshot.snapshot_id != fence.snapshot_id
+    if snapshot.source_revision != provenance.source_revision
+        || snapshot.authority_epoch != provenance.authority_epoch
+        || snapshot.ruleset_id != provenance.ruleset_id
+        || snapshot.content_profile_id != provenance.content_profile_id
+        || provenance
+            .snapshot_id
+            .is_some_and(|id| snapshot.snapshot_id != id)
+        || !epoch_admitted(&snapshot.authority_epoch, provenance.non_production)
     {
         return Err(Error::ProvenanceConflict);
     }

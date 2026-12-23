@@ -2,9 +2,23 @@
 <html lang="{{ lang }}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ labels.title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
 <body class="op-theme"><main class="op-panel op-stack"><h1>{{ labels.title }}</h1><nav class="op-tabs" aria-label="{{ labels.title }}"><a href="/admin">{{ labels.back }}</a></nav>
+{% if published_by_push %}<section class="op-stack" aria-labelledby="deployments">
+<h2 id="deployments">{{ labels.deployments }}</h2>
+<div class="op-table-wrap" tabindex="0" role="region" aria-label="{{ labels.deployments }}"><table>
+<thead><tr><th scope="col">{{ labels.world }}</th><th scope="col">{{ labels.publisher }}</th><th scope="col">{{ labels.published_revision }}</th><th scope="col">{{ labels.wiki_revision }}</th><th scope="col">{{ labels.node_build }}</th><th scope="col">{{ labels.warnings }}</th></tr></thead>
+<tbody>{% for row in deployments %}<tr>
+<th scope="row"><code>{{ row.status.world_id }}</code>{% if row.primary %} ({{ labels.primary_world }}){% endif %}</th>
+<td>{% if let Some(publisher) = row.status.publisher_id %}{{ publisher }}{% endif %}</td>
+<td>{% if let Some(revision) = row.status.published %}<code>{{ revision }}</code>{% endif %}</td>
+<td>{% if let Some(revision) = row.status.wiki %}<code>{{ revision }}</code>{% endif %}</td>
+<td>{% if let Some(build) = row.status.build %}<code>{{ build }}</code>{% endif %}</td>
+<td>{% if row.status.published.is_none() %}<p><strong>{{ labels.warn_no_publication }}</strong></p>{% endif %}{% if row.wiki_differs %}<p><strong>{{ labels.warn_wiki_differs }}</strong></p>{% endif %}{% if row.build_differs %}<p><strong>{{ labels.warn_build_differs }}</strong></p>{% endif %}{% if row.status.published.is_some() && !row.wiki_differs && !row.build_differs %}{{ labels.no_warnings }}{% endif %}</td>
+</tr>{% endfor %}</tbody>
+</table></div>
+</section>{% endif %}
 <section class="op-stack" id="catalog-status">
 <h2>{{ labels.candidates }}</h2>
-{% if rollback_paused %}<p>{{ labels.rollback_paused }}</p>{% endif %}
+{% if rollback_paused %}<p>{% if published_by_push %}{{ self.import_status("rollback_paused_push") }}{% else %}{{ labels.rollback_paused }}{% endif %}</p>{% endif %}
 {% if candidates.is_empty() %}<p>{{ labels.unavailable }}</p>{% endif %}
 {% for candidate in candidates %}
 <article class="op-card op-stack">

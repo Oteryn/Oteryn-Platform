@@ -640,6 +640,8 @@ mod flag_boundary {
             ("OTERYN_SHOP_TEST_PAYMENT_KEY", "flag-boundary-shop-test-key-0000000000"),
             ("PORTAL_ATLAS_DELIVERY_ENABLED", "1"),
             ("PORTAL_WORLD_ENABLED", "1"),
+            ("OTERYN_WORLD_CATALOG_PUBLISHERS", r#"[{"publisher_id":"boundary","san":"flag-boundary-catalog","worlds":["019ad000-0000-7000-8000-000000000001"],"authority_epoch":"boundary-epoch","ruleset_id":"oteryn:ruleset.reference_v1","content_profile_id":"oteryn:profile.reference_v1"}]"#),
+            ("OTERYN_WORLD_CATALOG_PRIMARY_WORLD", "019ad000-0000-7000-8000-000000000001"),
         ]);
         let verification_key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -2076,6 +2078,7 @@ mod flag_boundary {
         "OTERYN_WALLET_ENABLED",
         "OTERYN_WORLD_ADMIN",
         "OTERYN_WORLD_CATALOG_PUBLICATION_ENABLED",
+        "OTERYN_WORLD_CATALOG_PUSH_ENABLED",
         "OTERYN_WORLD_ENABLED",
         "PANEL_PREMIUM_PAYMENTS",
         "PLAYERDATA_G10_HISTORY_ENABLED",

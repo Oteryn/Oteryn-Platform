@@ -876,6 +876,9 @@ async fn run_configured(
                 Some(lcfa) => app.merge(lcfa),
                 None => app,
             };
+            // Catalogue publications from the running servers: testing and
+            // pre-production only, default off, internal listener only.
+            let app = app.merge(oteryn_world::catalog::push::configured_router(db.clone())?);
             // Game-facing internal routes, each behind its own default-off flag
             // and client identity; composition and variables in game_routes.rs.
             let app = game_routes.mount(app);

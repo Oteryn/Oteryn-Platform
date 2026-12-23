@@ -95,6 +95,23 @@ category. Atlas needs a Game-side atlas export; Today needs an accepted producer
 See [wiki capability requirements](CATALOG_WIKI_REQUIREMENTS.md) and the pinned
 [SOURCE note](tests/fixtures/catalog-669d5af5/SOURCE.md).
 
+## Publications from running servers (testing and pre-production)
+
+Instead of the pinned source, game servers can push their catalogue to
+`POST /internal/v1/world-catalog/publications` on the internal mTLS listener:
+[contract](../../../docs/contracts/OTERYN_V2_GAME_CATALOG_PUSH_CONTRACT.md).
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `OTERYN_WORLD_CATALOG_PUSH_ENABLED` | off | Mounts the route (testing and pre-production only) |
+| `OTERYN_WORLD_CATALOG_PUBLISHERS` | required | JSON array: publisher, SAN, worlds, epoch, ruleset, profile |
+| `OTERYN_WORLD_CATALOG_PRIMARY_WORLD` | required | The world the wiki follows |
+| `OTERYN_WORLD_CATALOG_PUSH_MAX_BYTES` | 67108864 | Body limit, at most 268435456 |
+| `OTERYN_WORLD_CATALOG_PUSH_ALLOW_UNALLOCATED_EPOCH` | false | Test only: records, never activates |
+
+The authority epoch `testing-1` is accepted on every intake path only where
+`OTERYN_ENV` and `APP_ENV` state testing or pre-production.
+
 ## Staff import
 
 With `OTERYN_WORLD_ADMIN=true`, set `OTERYN_WORLD_PINNED_DIRECTORY` to a

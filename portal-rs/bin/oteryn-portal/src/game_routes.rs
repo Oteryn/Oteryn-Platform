@@ -876,6 +876,17 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
             });
         }
     }
+    // Catalogue publishers take part in the overlap check, so no publisher
+    // certificate also reaches another internal route, or the reverse.
+    if let Some(push) =
+        oteryn_world::catalog::push::Settings::from_lookup(|key| values.get(key).cloned())
+            .map_err(|_| ConfigError)?
+    {
+        bindings.extend(push.publishers().iter().map(|publisher| Binding {
+            identity: publisher.identity(),
+            group: oteryn_world::catalog::push::GROUP.into(),
+        }));
+    }
     IdentityMap::new(bindings.clone())?;
     Ok(bindings)
 }
