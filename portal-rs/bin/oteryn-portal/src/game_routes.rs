@@ -301,6 +301,18 @@ impl Configuration {
     pub fn identities_valid(&self) -> bool {
         self.registry.is_ok()
     }
+
+    /// With the catalogue push on, an unusable identity registry refuses startup:
+    /// a publisher certificate reaches the publication route and nothing else.
+    pub fn refuses_catalog_push(&self) -> bool {
+        !self.identities_valid()
+            && !matches!(
+                oteryn_world::catalog::push::Settings::from_lookup(|key| {
+                    self.values.get(key).cloned()
+                }),
+                Ok(None)
+            )
+    }
 }
 
 pub async fn build(
@@ -882,6 +894,19 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
         oteryn_world::catalog::push::Settings::from_lookup(|key| values.get(key).cloned())
             .map_err(|_| ConfigError)?
     {
+        // Evidence peers authenticate through their own map. They are compared
+        // only here, so the other routes are unchanged without the push.
+        if let Some(raw) = values.get("PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON") {
+            let peers: Vec<serde_json::Value> =
+                serde_json::from_str(raw).map_err(|_| ConfigError)?;
+            for peer in peers {
+                let san = peer.get("san").and_then(serde_json::Value::as_str);
+                let identity = Identity::san(san.ok_or(ConfigError)?)?;
+                if push.publishers().iter().any(|p| p.identity() == identity) {
+                    return Err(ConfigError);
+                }
+            }
+        }
         bindings.extend(push.publishers().iter().map(|publisher| Binding {
             identity: publisher.identity(),
             group: oteryn_world::catalog::push::GROUP.into(),
@@ -1159,6 +1184,40 @@ pub(super) const CHARACTER_CREATION_TEST_EXCHANGE: [(&str, &str); 3] = [
         r#"{"character-authority.example.invalid":[]}"#,
     ),
 ];
+
+#[test]
+fn a_shared_publisher_identity_refuses_startup() -> Result<(), ConfigError> {
+    let configuration = |push: &str, evidence: &str| {
+        let publishers = r#"[{"publisher_id":"one","san":"game-content.test","worlds":["019ad000-0000-7000-8000-000000000001"],"authority_epoch":"native-epoch-1","ruleset_id":"oteryn:ruleset.reference_v1","content_profile_id":"oteryn:profile.reference_v1"}]"#;
+        let peers = format!(r#"[{{"environment":"test","san":"{evidence}"}}]"#);
+        Configuration::new(
+            [
+                ("OTERYN_ENV", "testing"),
+                ("APP_ENV", "testing"),
+                ("OTERYN_WORLD_CATALOG_PUSH_ENABLED", push),
+                ("OTERYN_WORLD_CATALOG_PUBLISHERS", publishers),
+                (
+                    "OTERYN_WORLD_CATALOG_PRIMARY_WORLD",
+                    "019ad000-0000-7000-8000-000000000001",
+                ),
+                ("PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON", &peers),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+        )
+    };
+    let apart = configuration("true", "evidence.test")?;
+    assert!(apart.identities_valid());
+    assert!(!apart.refuses_catalog_push());
+    let shared = configuration("true", "game-content.test")?;
+    assert!(!shared.identities_valid());
+    assert!(shared.refuses_catalog_push());
+    let off = configuration("false", "game-content.test")?;
+    assert!(off.identities_valid());
+    assert!(!off.refuses_catalog_push());
+    Ok(())
+}
 
 #[tokio::test]
 async fn browser_character_creation_follows_exchange_readiness()

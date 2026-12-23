@@ -341,6 +341,9 @@ async fn run_configured(
             };
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
+            if internal_configuration.refuses_catalog_push() {
+                return Err("the world catalogue push is on and an internal identity setting is invalid or reuses an identity".into());
+            }
             let lcfa_settings = oteryn_characters::overview::configured_projection();
             let lcfa_eligible = lcfa_settings.available();
             let lcfa = game_login::lcfa_router(

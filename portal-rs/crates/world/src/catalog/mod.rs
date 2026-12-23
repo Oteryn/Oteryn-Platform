@@ -15,7 +15,7 @@ pub use refresh::{RetryPolicy, refresh_source_in_background};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
@@ -464,8 +464,7 @@ fn verify_provenance(
             return Err(Error::InvalidInput);
         }
     }
-    let snapshot: Snapshot =
-        serde_json::from_value(value.clone()).map_err(|_| Error::InvalidInput)?;
+    let snapshot: Snapshot = Snapshot::deserialize(&value).map_err(|_| Error::InvalidInput)?;
     if snapshot.contract_id != "oteryn.game-platform-catalog"
         || snapshot.schema_version != SCHEMA_VERSION
         || snapshot.content_authority_id != "oteryn-native"
@@ -669,6 +668,17 @@ fn validate(s: &Snapshot) -> Result<()> {
     }
     payload::validate(s, &entities)
 }
+/// Bounds each lock wait and each statement of a bulk catalogue transaction. The
+/// three-second `mutation_budget` is too short for the rows of a whole export.
+async fn arm_statement_timeout(connection: &mut PgConnection) -> Result<()> {
+    sqlx::query(
+        "SELECT set_config('lock_timeout','5s',true), set_config('statement_timeout','20s',true)",
+    )
+    .execute(connection)
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    Ok(())
+}
 impl Candidate {
     pub fn snapshot_id(&self) -> &str {
         &self.snapshot.snapshot_id
@@ -679,6 +689,7 @@ impl Candidate {
     pub async fn persist_inactive(&self, db: &PgPool) -> Result<()> {
         let s = &self.snapshot;
         let mut tx = db.begin().await.map_err(|_| Error::Unavailable)?;
+        arm_statement_timeout(&mut tx).await?;
         sqlx::query("INSERT INTO world_catalog_candidates(snapshot_id,artifact_sha256,source_revision,authority_epoch,ruleset_id,content_profile_id,artifact) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(snapshot_id) DO NOTHING")
             .bind(&s.snapshot_id).bind(&self.artifact_sha256).bind(&s.source_revision).bind(&s.authority_epoch).bind(&s.ruleset_id).bind(&s.content_profile_id).bind(&self.artifact).execute(&mut *tx).await.map_err(|_|Error::Unavailable)?;
         let stored: (String, Vec<u8>) = sqlx::query_as(
@@ -688,7 +699,7 @@ impl Candidate {
         .fetch_one(&mut *tx)
         .await
         .map_err(|_| Error::Unavailable)?;
-        if stored != (self.artifact_sha256.clone(), self.artifact.clone()) {
+        if stored.0 != self.artifact_sha256 || stored.1 != self.artifact {
             return Err(Error::IntegrityMismatch);
         }
         let coverage: BTreeMap<_, _> = s

@@ -76,6 +76,12 @@ pub(super) struct WikiProjection {
     categories: Vec<String>,
     entities: Vec<(&'static str, String, serde_json::Value)>,
 }
+impl WikiProjection {
+    /// No category can be shown, so selecting it creates no wiki version.
+    pub(super) fn is_empty(&self) -> bool {
+        self.categories.is_empty()
+    }
+}
 
 impl Candidate {
     /// Trusted projection API for injected callers responsible for authorization.

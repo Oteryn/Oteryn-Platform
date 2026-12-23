@@ -14,7 +14,7 @@ use oteryn_internal_api::guard::{
 };
 use serde_json::json;
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 pub const ROUTE: &str = "/internal/v1/world-catalog/publications";
@@ -23,6 +23,7 @@ const REVISION: &str = "x-oteryn-game-revision";
 const SEQUENCE: &str = "x-oteryn-deployment-sequence";
 const WORLDS: &str = "x-oteryn-world-ids";
 const RETRY_AFTER_SECONDS: &str = "30";
+const BODY_DEADLINE: Duration = Duration::from_secs(30);
 
 struct Server {
     db: PgPool,
@@ -30,8 +31,12 @@ struct Server {
     /// One map per publisher, in settings order: which entry the peer is.
     peers: Vec<IdentityMap>,
     policy: RoutePolicy,
-    /// One publication at a time: each holds the whole artifact in memory.
+    /// One body per publisher, in settings order, from before it is read until
+    /// its publication ends: each holds a whole artifact in memory.
+    reading: Vec<Arc<Mutex<()>>>,
+    /// One publication is verified and stored at a time.
     busy: Arc<Mutex<()>>,
+    body_deadline: Duration,
 }
 
 /// Absent (no route at all) unless the push is configured and allowed here.
@@ -43,6 +48,14 @@ pub fn configured_router(db: PgPool) -> Result<Router, ConfigError> {
 }
 
 pub(super) fn router(db: PgPool, settings: Settings) -> Result<Router, ConfigError> {
+    router_with_body_deadline(db, settings, BODY_DEADLINE)
+}
+
+pub(super) fn router_with_body_deadline(
+    db: PgPool,
+    settings: Settings,
+    body_deadline: Duration,
+) -> Result<Router, ConfigError> {
     let invalid = |_| ConfigError("the publisher identities overlap");
     let binding = |publisher: &super::Publisher| Binding {
         identity: publisher.identity(),
@@ -62,12 +75,19 @@ pub(super) fn router(db: PgPool, settings: Settings) -> Result<Router, ConfigErr
         max_json_depth: 4,
         json: JsonRule::Object,
     };
+    let reading = settings
+        .publishers()
+        .iter()
+        .map(|_| Arc::new(Mutex::new(())))
+        .collect();
     let server = Arc::new(Server {
         db,
         settings,
         peers,
         policy: policy.clone(),
+        reading,
         busy: Arc::new(Mutex::new(())),
+        body_deadline,
     });
     // Only the peer guard: the body is not the internal canonical JSON form.
     Ok(guard::protect_peer(
@@ -100,6 +120,16 @@ fn declared(headers: &HeaderMap) -> Option<Declared> {
         artifact_sha256: single(headers, SHA256)?.to_owned(),
         sequence: sequence.parse().ok()?,
     })
+}
+
+/// A `503` that the publisher repeats as it is.
+fn retry_later() -> Response {
+    let mut response = guard::failure(StatusCode::SERVICE_UNAVAILABLE);
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(RETRY_AFTER_SECONDS),
+    );
+    response
 }
 
 fn status(error: Error) -> StatusCode {
@@ -143,15 +173,18 @@ async fn publish(State(server): State<Arc<Server>>, request: Request) -> Respons
         Err(Refusal::Invalid) => return guard::failure(StatusCode::BAD_REQUEST),
         Err(Refusal::ForeignWorld) => return guard::failure(StatusCode::FORBIDDEN),
     }
-    let Ok(permit) = server.busy.clone().try_lock_owned() else {
-        let mut response = guard::failure(StatusCode::SERVICE_UNAVAILABLE);
-        response.headers_mut().insert(
-            header::RETRY_AFTER,
-            HeaderValue::from_static(RETRY_AFTER_SECONDS),
-        );
-        return response;
+    let Some(Ok(reading)) = server
+        .reading
+        .get(index)
+        .map(|lock| lock.clone().try_lock_owned())
+    else {
+        return retry_later();
     };
-    let bytes = match to_bytes(body, server.policy.max_body_bytes).await {
+    let read = to_bytes(body, server.policy.max_body_bytes);
+    let Ok(read) = tokio::time::timeout(server.body_deadline, read).await else {
+        return retry_later();
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(error) => {
             let too_large = std::error::Error::source(&error)
@@ -163,10 +196,13 @@ async fn publish(State(server): State<Arc<Server>>, request: Request) -> Respons
             });
         }
     };
+    let Ok(permit) = server.busy.clone().try_lock_owned() else {
+        return retry_later();
+    };
     let artifact = Vec::from(bytes);
     // Detached: a connection that times out does not abandon the publication.
     let task = tokio::spawn(async move {
-        let _permit = permit;
+        let _permits = (reading, permit);
         let publisher = server
             .settings
             .publishers()
@@ -181,6 +217,9 @@ async fn publish(State(server): State<Arc<Server>>, request: Request) -> Respons
                               "snapshot_id":snapshot_id})),
         )
             .into_response(),
-        Err(error) => guard::failure(status(error)),
+        Err(error) => match status(error) {
+            StatusCode::SERVICE_UNAVAILABLE => retry_later(),
+            status => guard::failure(status),
+        },
     }
 }

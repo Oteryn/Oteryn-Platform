@@ -2,14 +2,14 @@
 //! pre-production only): who may publish, and the one verify, record and
 //! activate step. Nothing here depends on how the bytes arrived.
 use super::{
-    Candidate, Error, Fence, MAX_FILE_BYTES, Provenance, Result, SOURCE_SETTINGS, Source, key,
-    review, sha, token, verify_provenance,
+    Candidate, Error, Fence, MAX_FILE_BYTES, Provenance, Result, SOURCE_SETTINGS, Source,
+    arm_statement_timeout, key, publication::WikiProjection, review, sha, token, verify_provenance,
 };
 use oteryn_admin::audit::{self, AuditContext, Entry};
 use oteryn_internal_api::guard::Identity;
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{PgConnection, PgExecutor, PgPool};
+use sqlx::{PgExecutor, PgPool};
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -33,6 +33,8 @@ const ALLOW_UNALLOCATED: &str = "OTERYN_WORLD_CATALOG_PUSH_ALLOW_UNALLOCATED_EPO
 const UNALLOCATED_EPOCH: &str = "preproduction-unallocated";
 const DEFAULT_MAX_BYTES: usize = 67_108_864;
 const MAX_FUTURE_SECONDS: i64 = 300;
+/// Candidates received last are kept even when nothing refers to them.
+const KEPT_CANDIDATES: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
 #[error("world catalogue push configuration: {0}")]
@@ -299,22 +301,54 @@ async fn standing<'e>(
     )
 }
 
-async fn wiki_shows(db: &mut PgConnection, cut: &review::Cut, snapshot_id: &str) -> Result<bool> {
-    if cut.configured.as_deref() != Some(snapshot_id) {
-        return Ok(false);
-    }
-    if let Some(active) = cut.active.as_deref() {
-        return Ok(active == snapshot_id);
-    }
-    // A snapshot without any complete wiki category is selected with no version.
-    let versioned: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM world_catalog_versions WHERE snapshot_id=$1)",
+/// Whether the wiki already shows the snapshot. A configured snapshot with no
+/// active one is shown only when it has no category to project: an authority
+/// recovery leaves the same pointers before anything was projected.
+fn wiki_shows(cut: &review::Cut, snapshot_id: &str, projection: Option<&WikiProjection>) -> bool {
+    cut.configured.as_deref() == Some(snapshot_id)
+        && match cut.active.as_deref() {
+            Some(active) => active == snapshot_id,
+            None => projection.is_some_and(WikiProjection::is_empty),
+        }
+}
+
+/// Drop candidates that were never selected, that no world declares and that are
+/// not among the last received, with their record cache. A snapshot with a wiki
+/// version stays: other modules refer to its world version.
+async fn prune_candidates(db: &PgPool) -> Result<()> {
+    let mut tx = db.begin().await.map_err(|_| Error::Unavailable)?;
+    arm_statement_timeout(&mut tx).await?;
+    // The publication lock, so no selection changes under the choice.
+    review::cut(&mut *tx, true)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let unused: Vec<String> = sqlx::query_scalar(
+        "SELECT c.snapshot_id FROM world_catalog_candidates c
+         WHERE NOT EXISTS(SELECT 1 FROM world_catalog_versions v WHERE v.snapshot_id=c.snapshot_id)
+           AND NOT EXISTS(SELECT 1 FROM world_content_deployments d
+                          WHERE d.snapshot_id=c.snapshot_id)
+           AND NOT EXISTS(SELECT 1 FROM world_catalog_retired_snapshots r
+                          WHERE r.snapshot_id=c.snapshot_id)
+           AND NOT EXISTS(SELECT 1 FROM world_catalog_publication p
+                          WHERE c.snapshot_id IN (p.snapshot_id,p.configured_snapshot_id))
+           AND c.snapshot_id NOT IN (SELECT snapshot_id FROM world_catalog_candidates
+                                     ORDER BY received_at DESC, snapshot_id LIMIT $1)",
     )
-    .bind(snapshot_id)
-    .fetch_one(db)
+    .bind(KEPT_CANDIDATES)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|_| Error::Unavailable)?;
-    Ok(!versioned)
+    for statement in [
+        "DELETE FROM world_catalog_records WHERE snapshot_id=ANY($1)",
+        "DELETE FROM world_catalog_candidates WHERE snapshot_id=ANY($1)",
+    ] {
+        sqlx::query(statement)
+            .bind(&unused)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+    }
+    tx.commit().await.map_err(|_| Error::Unavailable)
 }
 
 /// Verify the bytes against the publisher's fence, record what its worlds run and,
@@ -357,15 +391,20 @@ pub(crate) async fn publish_artifact(
     .await
     .map_err(|_| Error::Unavailable)??;
     let id = candidate.snapshot_id().to_owned();
-    let retired: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_epochs WHERE authority_epoch=$1)",
-    )
-    .bind(&publisher.scope.authority_epoch)
-    .fetch_one(db)
-    .await
-    .map_err(|_| Error::Unavailable)?;
-    if retired {
-        return Err(Error::ProvenanceConflict);
+    let primary = declared.worlds.contains(&settings.primary);
+    // A record-only push never activates, so a world whose server is on an epoch
+    // that the primary world left can still report what it runs.
+    if primary {
+        let retired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_epochs WHERE authority_epoch=$1)",
+        )
+        .bind(&publisher.scope.authority_epoch)
+        .fetch_one(db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if retired {
+            return Err(Error::ProvenanceConflict);
+        }
     }
     let before = standing(db, declared, &id).await?;
     if before == Standing::Superseded {
@@ -375,16 +414,13 @@ pub(crate) async fn publish_artifact(
         candidate.persist_inactive(db).await?;
     }
     let allocated = publisher.scope.authority_epoch != UNALLOCATED_EPOCH;
-    let moves = allocated && settings.publication && declared.worlds.contains(&settings.primary);
+    let moves = allocated && settings.publication && primary;
     // Read the projection before the lock; the lock rechecks what it was read for.
     let projection = if moves {
         let cut = review::cut(db, false)
             .await
             .map_err(|_| Error::Unavailable)?;
-        let mut connection = db.acquire().await.map_err(|_| Error::Unavailable)?;
-        let shown = wiki_shows(&mut connection, &cut, &id).await?;
-        drop(connection);
-        if cut.rollback_selected || shown {
+        if cut.rollback_selected || wiki_shows(&cut, &id, None) {
             None
         } else {
             Some(candidate.wiki_projection(db).await?)
@@ -393,6 +429,7 @@ pub(crate) async fn publish_artifact(
         None
     };
     let mut tx = db.begin().await.map_err(|_| Error::Unavailable)?;
+    arm_statement_timeout(&mut tx).await?;
     // The same publication lock as the staff and refresh paths.
     let cut = review::cut(&mut *tx, true)
         .await
@@ -401,7 +438,7 @@ pub(crate) async fn publish_artifact(
     if locked == Standing::Superseded {
         return Ok((Outcome::Superseded, id));
     }
-    let activate = moves && !cut.rollback_selected && !wiki_shows(&mut tx, &cut, &id).await?;
+    let activate = moves && !cut.rollback_selected && !wiki_shows(&cut, &id, projection.as_ref());
     sqlx::query(
         "INSERT INTO world_content_deployments(world_id,publisher_id,snapshot_id,source_revision,sequence)
          SELECT world_id,$2,$3,$4,$5 FROM unnest($1::uuid[]) AS declared(world_id)
@@ -441,6 +478,8 @@ pub(crate) async fn publish_artifact(
         .map_err(|_| Error::Unavailable)?;
     }
     tx.commit().await.map_err(|_| Error::Unavailable)?;
+    // Best effort: the publication is committed whatever happens to old candidates.
+    let _ = prune_candidates(db).await;
     let outcome = if activate {
         Outcome::Activated
     } else if allocated && locked == Standing::Repeat {

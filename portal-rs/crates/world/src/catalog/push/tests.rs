@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use super::http::router;
+use super::http::{router, router_with_body_deadline};
 use super::*;
 use crate::catalog::CatalogStore;
 use crate::catalog_fixture::{self, Fixture};
 use axum::{
     Router,
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes, HttpBody, to_bytes},
     extract::Request,
     http::{StatusCode, header},
+    response::Response,
 };
 use http_body_util::{BodyExt, Full};
 use oteryn_internal_api::guard::VerifiedClient;
@@ -15,11 +16,16 @@ use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use std::{
     collections::HashMap,
+    convert::Infallible,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
+    time::Duration,
 };
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 const PRIMARY: &str = "019ad000-0000-7000-8000-000000000001";
@@ -590,5 +596,201 @@ async fn the_route_publishes_over_the_verified_identity() {
     let (status, bytes) = call(&app, request(SAN, &declared, body)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(bytes.is_empty());
+    db.close().await;
+}
+
+/// A body that never arrives; it reports that reading began.
+struct Stalled(Option<oneshot::Sender<()>>);
+impl HttpBody for Stalled {
+    type Data = Bytes;
+    type Error = Infallible;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Infallible>>> {
+        if let Some(seen) = self.0.take() {
+            let _ = seen.send(());
+        }
+        Poll::Pending
+    }
+}
+
+fn assert_retry_later(response: &Response) {
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
+}
+
+fn lazy_pool() -> PgPool {
+    PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap()
+}
+
+/// Bytes that fail their digest, which is decided before any database query.
+fn wrong_bytes(san: &str, world: &str, artifact: &Fixture) -> Request {
+    request(san, &declared(artifact, &[world], 100), Body::from("x"))
+}
+
+#[tokio::test]
+async fn each_publisher_reads_one_body_at_a_time() {
+    let app = router(lazy_pool(), settings()).unwrap();
+    let artifact = fixture('a');
+    let (seen, reading) = oneshot::channel();
+    let stalled = request(
+        SAN,
+        &declared(&artifact, &[PRIMARY], 100),
+        Body::new(Stalled(Some(seen))),
+    );
+    let first = tokio::spawn(app.clone().oneshot(stalled));
+    reading.await.unwrap();
+
+    let (body, read) = watched(artifact.bytes.clone());
+    let again = request(SAN, &declared(&artifact, &[PRIMARY], 100), body);
+    assert_retry_later(&app.clone().oneshot(again).await.unwrap());
+    assert!(!read.load(Ordering::SeqCst));
+    // Another publisher is read and verified meanwhile.
+    let other = wrong_bytes("game-two.test", OTHER, &artifact);
+    assert_eq!(call(&app, other).await.0, StatusCode::BAD_REQUEST);
+
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let next = wrong_bytes(SAN, PRIMARY, &artifact);
+    assert_eq!(call(&app, next).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_body_that_does_not_arrive_releases_its_publisher() {
+    let app = router_with_body_deadline(lazy_pool(), settings(), Duration::from_millis(1)).unwrap();
+    let artifact = fixture('a');
+    let (seen, _reading) = oneshot::channel();
+    let stalled = request(
+        SAN,
+        &declared(&artifact, &[PRIMARY], 100),
+        Body::new(Stalled(Some(seen))),
+    );
+    assert_retry_later(&app.clone().oneshot(stalled).await.unwrap());
+    let next = wrong_bytes(SAN, PRIMARY, &artifact);
+    assert_eq!(call(&app, next).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_held_publication_lock_is_retried_later() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let app = router(db.pool.clone(), settings()).unwrap();
+    let artifact = fixture('a');
+    let push = || {
+        let declared = declared(&artifact, &[PRIMARY], 100);
+        request(SAN, &declared, Body::from(artifact.bytes.clone()))
+    };
+    let mut holder = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM world_catalog_publication WHERE singleton FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    assert_retry_later(&app.clone().oneshot(push()).await.unwrap());
+    holder.rollback().await.unwrap();
+    assert_eq!(db.active().await, None);
+
+    let (status, bytes) = call(&app, push()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
+        "activated"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_recovered_snapshot_is_projected_by_the_next_push() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let settings = settings();
+    let a = fixture('a');
+    assert_eq!(
+        db.push(&settings, &a, &[OTHER], 100).await,
+        Ok(Outcome::Recorded)
+    );
+    // The recovery configures the snapshot and projects nothing.
+    sqlx::query("SELECT world_catalog_recover_authority($1,$2,$3,$4,'evidence','plan')")
+        .bind(Uuid::now_v7())
+        .bind(a.text("snapshot_id"))
+        .bind(a.text("ruleset_id"))
+        .bind(a.text("content_profile_id"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(db.active().await, None);
+    assert_eq!(
+        db.push(&settings, &a, &[PRIMARY], 100).await,
+        Ok(Outcome::Activated)
+    );
+    assert_eq!(db.active().await, Some(a.text("snapshot_id")));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn a_retired_epoch_is_still_recorded_but_never_activated() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let settings = settings();
+    let a = fixture('a');
+    sqlx::query("INSERT INTO world_catalog_retired_epochs(authority_epoch) VALUES($1)")
+        .bind(a.text("authority_epoch"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.push(&settings, &a, &[OTHER], 100).await,
+        Ok(Outcome::Recorded)
+    );
+    assert_eq!(db.active().await, None);
+    let stored = db.stored().await;
+    assert_eq!(
+        db.push(&settings, &a, &[PRIMARY], 100).await,
+        Err(Error::ProvenanceConflict)
+    );
+    assert_eq!(db.stored().await, stored);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn only_unused_older_candidates_are_dropped() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let settings = settings();
+    let (wiki, second) = (fixture('a'), fixture('b'));
+    db.push(&settings, &wiki, &[PRIMARY], 100).await.unwrap();
+    db.push(&settings, &second, &[SECOND], 101).await.unwrap();
+    let mut recorded = Vec::new();
+    for (revision, sequence) in ['c', 'd', 'e', 'f', '0', '1', '2'].into_iter().zip(200..) {
+        let artifact = fixture(revision);
+        assert_eq!(
+            db.push(&settings, &artifact, &[OTHER], sequence).await,
+            Ok(Outcome::Recorded)
+        );
+        recorded.push(artifact.text("snapshot_id"));
+    }
+    let newest = usize::try_from(KEPT_CANDIDATES).unwrap();
+    assert!(recorded.len() > newest);
+    let mut kept = BTreeSet::from([wiki.text("snapshot_id"), second.text("snapshot_id")]);
+    kept.extend(recorded.split_off(recorded.len() - newest));
+    for table in ["world_catalog_candidates", "world_catalog_records"] {
+        let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT snapshot_id FROM {table}"
+        )))
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(found.into_iter().collect::<BTreeSet<_>>(), kept, "{table}");
+    }
     db.close().await;
 }

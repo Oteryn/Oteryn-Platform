@@ -73,4 +73,4 @@ warn_wiki_differs = Wiki pokazuje inną rewizję.
 warn_build_differs = Węzeł zgłasza inną kompilację.
 primary_world = główny, wiki podąża za nim
 no_warnings = Brak
-rollback_paused_push = Automatyczna publikacja wiki jest wstrzymana przez przywrócenie wersji przez personel. Przywróć skonfigurowany katalog, aby ją wznowić.
+rollback_paused_push = Automatyczna publikacja wiki jest wstrzymana przez przywrócenie wersji przez personel. Przywrócenie skonfigurowanego katalogu ją wznawia, ale nie pokazuje nowszego buildu odebranego w międzyczasie: serwer gry musi opublikować go ponownie.

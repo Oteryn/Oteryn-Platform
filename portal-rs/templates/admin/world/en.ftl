@@ -73,4 +73,4 @@ warn_wiki_differs = The wiki shows a different revision.
 warn_build_differs = The node reports a different build.
 primary_world = primary, the wiki follows it
 no_warnings = None
-rollback_paused_push = Automatic Wiki publication is paused by a staff rollback. Restore the configured catalog to resume it.
+rollback_paused_push = Automatic Wiki publication is paused by a staff rollback. Restoring the configured catalog resumes it, but does not show a newer build received meanwhile: the game server must publish again.
