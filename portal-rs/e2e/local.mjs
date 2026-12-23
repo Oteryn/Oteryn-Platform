@@ -147,6 +147,23 @@ async function start() {
  // Disposable test-provider material enables staff reconciliation without live payments.
  env.OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE=path.join(scratch,'commerce-test-provider.key');
  fs.writeFileSync(env.OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE,crypto.randomBytes(32),{mode:0o600});
+ // The host page needs its own signing seed and the host's receipt key; no host answers here.
+ const hostKeyFrom=String(Math.floor(Date.now()/1000)-60);
+ const hostKeyUntil=String(Math.floor(Date.now()/1000)+86400);
+ Object.assign(env,{
+  OTERYN_ADMIN_HOST_LIFECYCLE_HOST_ID:'E2EHOST1',
+  OTERYN_ADMIN_HOST_LIFECYCLE_NODE_ID:'E2ENODE1',
+  OTERYN_ADMIN_HOST_LIFECYCLE_RELAY_SAN:'game-host-relay.e2e.oteryn.internal',
+  OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_FILE:path.join(scratch,'host-ops.seed'),
+  OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_ID:'e2e-host-ops-1',
+  OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_NOT_BEFORE:hostKeyFrom,
+  OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_NOT_AFTER:hostKeyUntil,
+  OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_PUBLIC_KEY:crypto.generateKeyPairSync('ed25519').publicKey.export({format:'jwk'}).x,
+  OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_ID:'e2e-host-receipt-1',
+  OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_BEFORE:hostKeyFrom,
+  OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_AFTER:hostKeyUntil,
+ });
+ fs.writeFileSync(env.OTERYN_ADMIN_HOST_LIFECYCLE_OPS_KEY_FILE,crypto.randomBytes(32),{mode:0o600});
  // The browser image and local checkouts can be read-only. Keep generated
  // sprites alongside a private copy of the assets served by this launch.
  const staticDir=fs.mkdtempSync(path.resolve(scratch,'static-'));
