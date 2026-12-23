@@ -366,18 +366,21 @@ async fn submit(
         }
     };
     let email = input.email.clone();
-    let account = login::authenticate_authorized(&pool, input).await;
-    record_password_submission(
-        &pool,
-        source,
-        matches!(account, Ok(None)).then_some(email.as_str()),
-    )
-    .await?;
-    let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let account = match login::authenticate_authorized(&pool, input).await {
+        Ok(account) => account,
+        Err(error) => {
+            limiter.release_unanswered_login(charge, &error).await;
+            record_password_submission(&pool, source, None).await?;
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
+    let refused = account.is_none().then_some(email.as_str());
+    let recorded = record_password_submission(&pool, source, refused).await;
     if let Some(proof) = account {
         if let Err(error) = limiter.accept_login_password(charge).await {
             return Ok(error.response(language, false));
         }
+        recorded?;
         establish(
             &pool,
             language,
@@ -388,6 +391,7 @@ async fn submit(
         )
         .await
     } else {
+        recorded?;
         record_failure(&pool).await;
         refuse(language, &session, &query).await
     }

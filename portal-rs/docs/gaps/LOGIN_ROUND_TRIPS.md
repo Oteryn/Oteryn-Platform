@@ -31,7 +31,7 @@ held until its end.
 
 | Step | Before (`ec363b22`) | Trips | After | Trips | Lock taken |
 |---|---|---|---|---|---|
-| Admission budget, outside the transaction | S:436 | 1 | S:434 | 1 | budget row, for the statement |
+| Admission budget, outside the transaction | S:436 | 1 | S:437 | 1 | budget row, for the statement |
 | Begin and `lock_timeout` | S:152, S:155 | 2 | S:155 | 1 | |
 | Attempt lock | S:160 | 1 | S:159 | 1 | advisory, attempt |
 | Attempt already known (admission, recovery) | S:162, S:173, S:255 | 3 | S:163 | 1 | |
@@ -50,8 +50,8 @@ held until its end.
 | World route fence | G:700 | 1 | G:700 | 1 | advisory shared, World |
 | Clock before selection | T:184 | 1 | | 0 | |
 | Route records of the World | G:718 | 1 | G:718 | 1 | |
-| Channel evidence: epoch, assignment | R:412, R:419 | 2 | R:420, R:427 | 2 | epoch and assignment rows, `FOR SHARE` |
-| Channel evidence: report, ownership, clock | R:421, R:294, R:301, R:307, R:446 | 5 | R:432 | 1 | |
+| Channel evidence: epoch, assignment | R:412, R:419 | 2 | R:414, R:421 | 2 | epoch and assignment rows, `FOR SHARE` |
+| Channel evidence: report, ownership, clock | R:421, R:294, R:301, R:307, R:446 | 5 | R:426 | 1 | |
 | Selected route record | G:926 | 1 | G:945 | 1 | channel row, `FOR SHARE` |
 | Clock and recheck before signing | T:193, T:194 (R 7, G:926) | 9 | T:186 (G:854) | 1 | |
 | Character feed before signing | T:210 | 1 | T:203 | 1 | |
@@ -61,7 +61,7 @@ held until its end.
 | Clock for the response | S:307 | 1 | S:305 | 1 | |
 | Play generation, older handles | P:116, P:118 | 2 | P:116, P:118 | 2 | generation row, handle rows |
 | Store the attempt | S:351 | 1 | S:349 | 1 | |
-| Clock for the final expiry check | S:467 | 1 | S:465 | 1 | |
+| Clock for the final expiry check | S:467 | 1 | S:487 | 1 | |
 | Commit | S:406 | 1 | S:404 | 1 | |
 | Total | | 65 | | 36 | |
 
@@ -76,8 +76,8 @@ before: 5), the channel list (4 for one channel, before: 9) and the handle's val
 
 `account()` (`crates/gameauth/src/tickets/mod.rs`) is one transaction: `BEGIN`, locate
 the bearer, account `FOR UPDATE`, OAuth client `FOR SHARE`, token and family
-`FOR UPDATE` (`crates/gameauth/src/oauth.rs:719`, `:234`,
-`crates/gameauth/src/devices_authority.rs:35`, `oauth.rs:734`), the access guard
+`FOR UPDATE` (`crates/gameauth/src/oauth.rs:723`, `:240`,
+`crates/gameauth/src/devices_authority.rs:35`, `oauth.rs:743`), the access guard
 (A:25, A:34), `COMMIT`. That is 8 round trips, before: 10 (the generations were read a
 second time and the guard had one statement more).
 

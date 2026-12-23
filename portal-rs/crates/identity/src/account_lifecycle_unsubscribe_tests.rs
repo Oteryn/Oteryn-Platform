@@ -91,7 +91,9 @@ async fn exercise_with_pool(pool: &PgPool, key_file: &str) -> TestResult {
         vec![std::fs::read(std::env::var("PORTAL_TEST_NEWSLETTER_TLS_CERT_FILE")?)?.into()],
         rustls::pki_types::PrivateKeyDer::Pkcs8(std::fs::read(key_file)?.into()),
     )?;
-    let server = tokio::spawn(oteryn_gameauth::devices::tls::serve(listener, tls, front));
+    let server = tokio::spawn(oteryn_gameauth::devices::tls::serve(
+        listener, tls, 64, front,
+    ));
 
     let mut tx = pool.begin().await?;
     let copy = Copy::new("Newsletter", "Campaign copy")?;

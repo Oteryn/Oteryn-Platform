@@ -1,6 +1,8 @@
 # Oteryn v2 character name policy, revision 2
 
-Status **PROPOSED** to Oteryn Game. Owner decision 2026-12-22: one list of
+Status **ACCEPTED**. Game commit `c7b055a3ff0ff137508580ce034f61a718de04cd` (its
+`staging` branch) carries both shared files byte for byte from Platform commit
+`12119163ecd5a5281fdac8e1b4d2c42122851317`. Owner decision 2026-12-22: one list of
 forbidden words, Polish and English, is checked when a character is created and
 when a name change is bought. A refused name is refused before coins are
 charged, and Game makes the final check. Platform already applies this policy

@@ -83,22 +83,23 @@ pub(super) fn private(mut response: Response) -> Response {
     response
 }
 pub(super) fn error(lang: &str, e: Error) -> Response {
-    private(
-        (
-            super::transport::status(&e),
-            text(
-                lang,
-                match e {
-                    Error::BadInput => "bad-input",
-                    Error::NameNotAllowed => "name-not-allowed",
-                    Error::Denied | Error::Unauthorized => "denied",
-                    Error::Conflict => "conflict",
-                    _ => "unavailable",
-                },
-            ),
-        )
-            .into_response(),
-    )
+    let key = match e {
+        Error::BadInput => "bad-input",
+        Error::NameNotAllowed => "name-not-allowed",
+        Error::Denied | Error::Unauthorized => "denied",
+        Error::Conflict => "conflict",
+        _ => "unavailable",
+    };
+    let message = text(lang, key);
+    let mut response = (super::transport::status(&e), message.clone()).into_response();
+    // The shared error page replaces this body; it keeps the text only from here.
+    // "unavailable" is one word, so the page's own description says more.
+    if key != "unavailable" {
+        response
+            .extensions_mut()
+            .insert(oteryn_ui::RefusalMessage(message));
+    }
+    private(response)
 }
 /// Called from the web router after session authentication; no account is read from input.
 pub async fn show(

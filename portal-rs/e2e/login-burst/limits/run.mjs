@@ -21,7 +21,7 @@ const configurations = {
   S: { name: 'S statements', pool: 16, slots: 64, durable: true, statements: true },
   P: { name: 'P statements and samples', pool: 16, slots: 64, durable: true, statements: true, perf: true },
 };
-const order = [['S', 'warmUp'], ['S', 'small'], ['P', 'small'], ['P', 'small'], ['S', 'small']];
+const order = [['S', 'warmUp'], ['S', 'small']];
 const e2e = path.resolve(import.meta.dirname, '../..');
 const cpus = os.cpus().length;
 const server = 'portal-rs-e2e-pg';

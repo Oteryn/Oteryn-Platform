@@ -53,7 +53,7 @@ test('minigame catalogue and hirelings expose documented unavailable state witho
   // hirelings::web only mounts GET; command_outbox=false. There is no browser
   // hire/dismiss route to exercise without changing the product.
   const hirelings=await player.page.goto(`/${lang}/panel/hirelings`);expect(hirelings.status()).toBe(200);expect(hirelings.headers()['cache-control']).toContain('no-store');
-  await expect(player.page.locator('main')).toContainText(lang==='pl'?'Wybór wypraw i zakupy czekają na zweryfikowane kontrakty sklepu i gry. Tutaj nie pobieramy coinów.':'Expedition selection and purchases await verified store and game contracts. No coins will be charged here.');
+  await expect(player.page.locator('main')).toContainText(lang==='pl'?'Pomocników kupuje się w Sklepie w grze; zakup na tej stronie jest niedostępny. Wybór wypraw czeka na zweryfikowane kontrakty sklepu i gry. Tutaj nie pobieramy coinów.':'Helpers are bought in the in-game Store; buying them on this website is unavailable. Expedition selection awaits verified store and game contracts. No coins will be charged here.');
   await expect(player.page.locator('main form[method=post]'),'read-only hirelings must not offer unsupported commands').toHaveCount(0);
  }finally{await player.context.close();}
 });

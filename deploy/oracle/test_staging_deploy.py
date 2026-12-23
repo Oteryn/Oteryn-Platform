@@ -1710,6 +1710,7 @@ class StagingDeploy(unittest.TestCase):
             'OTERYN_PLATFORM_BASE_URL': 'http://127.0.0.1:8091',
             'PORTAL_NATIVE_ADMISSION_BIND': '127.0.0.1:8091', staging.GATEWAY_BIND: '0.0.0.0:18081',
             staging.CHARACTER_TLS_BIND: '0.0.0.0:18444', staging.NATIVE_TLS_BIND: '0.0.0.0:18445',
+            'OTERYN_NATIVE_TLS_MAX_CONNECTIONS': '512',
             staging.GATEWAY_TOKEN: f'{tls}/gateway-token', staging.GATEWAY_HASH: f'{tls}/gateway-hash',
             staging.CUSTODY: f'{state}/custody/issuer', staging.WRAPPING_KEY: f'{tls}/wrapping-key',
             staging.WITNESS: f'{state}/witness',
