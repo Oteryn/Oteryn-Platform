@@ -61,3 +61,16 @@ candidate_authorized = Zatwierdzono do następnego odświeżenia.
 authorize_candidate = Zatwierdź publikację
 
 restore_configured = Przywróć skonfigurowany katalog
+deployments = Publikacje zawartości z serwerów
+world = Świat
+publisher = Wydawca
+published_revision = Opublikowana rewizja
+wiki_revision = Rewizja wiki
+node_build = Kompilacja zgłaszana przez węzeł
+warnings = Ostrzeżenia
+warn_no_publication = Dla tego świata nie dotarła żadna publikacja.
+warn_wiki_differs = Wiki pokazuje inną rewizję.
+warn_build_differs = Węzeł zgłasza inną kompilację.
+primary_world = główny, wiki podąża za nim
+no_warnings = Brak
+rollback_paused_push = Automatyczna publikacja wiki jest wstrzymana przez przywrócenie wersji przez personel. Przywrócenie skonfigurowanego katalogu ją wznawia, ale nie pokazuje nowszego buildu odebranego w międzyczasie: serwer gry musi opublikować go ponownie.

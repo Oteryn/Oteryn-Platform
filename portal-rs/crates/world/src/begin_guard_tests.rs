@@ -7,12 +7,7 @@ const EXEMPT: &[(&str, usize, &str)] = &[
     (
         "catalog/cache.rs",
         2,
-        "REPEATABLE READ, READ ONLY plain reads with no row or advisory lock, called only by Candidate::publish in the serve background catalog refresh",
-    ),
-    (
-        "catalog/mod.rs",
-        1,
-        "operator publish/import, out of class B scope by decision: native catalog intake in the serve background refresh (refresh_in_background), never on a request",
+        "REPEATABLE READ, READ ONLY plain reads with no row or advisory lock; called by the wiki projection of the background refresh, of the catalogue push request and of the staff rollback check",
     ),
     (
         "catalog/publication.rs",

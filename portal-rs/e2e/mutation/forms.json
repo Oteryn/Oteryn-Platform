@@ -1860,7 +1860,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:33",
+      "source": "templates/admin/world/index.html:47",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1881,7 +1881,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:44",
+      "source": "templates/admin/world/index.html:58",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1900,7 +1900,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:47",
+      "source": "templates/admin/world/index.html:61",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1934,7 +1934,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:50",
+      "source": "templates/admin/world/index.html:64",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -6830,7 +6830,7 @@
       "route": "/admin/world",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:156",
           "handler": "change::"
         }
       ]
@@ -6880,7 +6880,7 @@
       "route": "/admin/world/achievement-catalogue",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:160",
+          "source": "crates/world/src/admin.rs:181",
           "handler": "achievement_catalogue::"
         }
       ]
@@ -6890,7 +6890,7 @@
       "route": "/admin/world/catalog/authorize",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:152",
+          "source": "crates/world/src/admin.rs:173",
           "handler": "authorize_candidate::"
         }
       ]
@@ -6900,7 +6900,7 @@
       "route": "/admin/world/import",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:141",
+          "source": "crates/world/src/admin.rs:162",
           "handler": "stage_import::"
         }
       ]

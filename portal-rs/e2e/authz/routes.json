@@ -1712,7 +1712,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:677",
+          "source": "bin/oteryn-portal/src/game_routes.rs:689",
           "guard": {
             "kind": "mtls"
           },
@@ -1739,7 +1739,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:677",
+          "source": "bin/oteryn-portal/src/game_routes.rs:689",
           "guard": {
             "kind": "mtls"
           },
@@ -1766,7 +1766,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:677",
+          "source": "bin/oteryn-portal/src/game_routes.rs:689",
           "guard": {
             "kind": "mtls"
           },
@@ -2176,6 +2176,23 @@
     },
     {
       "listener": "internal",
+      "path": "/internal/v1/world-catalog/publications",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/world/src/catalog/push/http.rs:94",
+          "guard": {
+            "kind": "mtls"
+          },
+          "refusal": {
+            "tlsAlert": "certificate_required",
+            "source": "bin/oteryn-portal/src/internal_tls.rs:121"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "internal",
       "path": "/internal/v2/coins/accounts/{account_id}/balance",
       "method": "GET",
       "registrations": [
@@ -2455,7 +2472,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:702",
+          "source": "bin/oteryn-portal/src/game_routes.rs:714",
           "guard": {
             "kind": "mtls"
           },
@@ -2499,7 +2516,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:702",
+          "source": "bin/oteryn-portal/src/game_routes.rs:714",
           "guard": {
             "kind": "mtls"
           },
@@ -2526,7 +2543,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:728",
+          "source": "bin/oteryn-portal/src/game_routes.rs:740",
           "guard": {
             "kind": "mtls"
           },
@@ -2553,7 +2570,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:702",
+          "source": "bin/oteryn-portal/src/game_routes.rs:714",
           "guard": {
             "kind": "mtls"
           },
@@ -2580,7 +2597,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:702",
+          "source": "bin/oteryn-portal/src/game_routes.rs:714",
           "guard": {
             "kind": "mtls"
           },
@@ -2735,7 +2752,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:729",
+          "source": "bin/oteryn-portal/src/game_routes.rs:741",
           "guard": {
             "kind": "mtls"
           },
@@ -9571,7 +9588,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:156",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9589,7 +9606,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:156",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9608,7 +9625,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:156",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9799,7 +9816,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:160",
+          "source": "crates/world/src/admin.rs:181",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9823,7 +9840,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:152",
+          "source": "crates/world/src/admin.rs:173",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9847,7 +9864,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:141",
+          "source": "crates/world/src/admin.rs:162",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9865,7 +9882,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:141",
+          "source": "crates/world/src/admin.rs:162",
           "guard": {
             "kind": "staff",
             "all": [
@@ -9884,7 +9901,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/world/src/admin.rs:141",
+          "source": "crates/world/src/admin.rs:162",
           "guard": {
             "kind": "staff",
             "all": [

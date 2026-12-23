@@ -3946,7 +3946,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 27,
+    "line": 41,
     "action": "/admin/world",
     "method": "GET",
     "route_pattern": "/admin/world",
@@ -3962,7 +3962,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 33,
+    "line": 47,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3981,7 +3981,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 44,
+    "line": 58,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3998,7 +3998,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 47,
+    "line": 61,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -4018,7 +4018,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 50,
+    "line": 64,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",

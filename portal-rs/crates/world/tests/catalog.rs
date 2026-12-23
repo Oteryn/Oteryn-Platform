@@ -232,6 +232,10 @@ async fn verified_catalogue_is_idempotent_and_cannot_publish()
             .await
             .is_err()
     );
+    // Newest first: the deployment declarations reference the candidates.
+    sqlx::raw_sql("DROP TABLE world_content_deployments")
+        .execute(&db)
+        .await?;
     sqlx::raw_sql(include_str!(
         "../../../migrations/20261107120002_world_catalog_records.down.sql"
     ))
@@ -255,6 +259,11 @@ async fn verified_catalogue_is_idempotent_and_cannot_publish()
     .await?;
     sqlx::raw_sql(include_str!(
         "../../../migrations/20261107120003_world_catalog_publication.up.sql"
+    ))
+    .execute(&db)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261223160000_world_content_deployments.sql"
     ))
     .execute(&db)
     .await?;

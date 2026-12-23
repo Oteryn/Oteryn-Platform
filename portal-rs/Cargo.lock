@@ -3646,6 +3646,7 @@ dependencies = [
  "oteryn-admin",
  "oteryn-core",
  "oteryn-db",
+ "oteryn-internal-api",
  "oteryn-web",
  "prost",
  "rustls",

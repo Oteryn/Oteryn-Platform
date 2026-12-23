@@ -3,7 +3,7 @@ use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use crate::{
     ImportConfig, ImportIssue, ImportReport, WorldOptions, WorldStore,
-    catalog::{self, CatalogStore, Source, review},
+    catalog::{self, CatalogStore, Source, push, review},
     import::{self, PINNED_GAME_COMMIT},
 };
 use askama::Template;
@@ -39,6 +39,26 @@ pub struct PublicationArtifacts(pub fn(String) -> Pin<Box<dyn Future<Output = bo
 struct NativeConfig {
     source: Option<Source>,
     publication: bool,
+    /// Set when the running servers publish the catalogue.
+    push: Option<push::Settings>,
+}
+
+impl NativeConfig {
+    /// The staff rollback fence: the configured source or, when the servers
+    /// publish, the snapshot their last publication selected.
+    async fn rollback_source(
+        &self,
+        pool: &PgPool,
+        configured: Option<Extension<Source>>,
+    ) -> Result<Option<Extension<Source>>, StatusCode> {
+        if configured.is_none() && self.push.is_some() && self.publication {
+            return Ok(push::pinned_source(pool)
+                .await
+                .map_err(unavailable)?
+                .map(Extension));
+        }
+        Ok(configured)
+    }
 }
 /// Uses the same trusted session adapter and account-state reader as the staff panel.
 /// The default adapter intentionally denies until identity integration is installed.
@@ -131,6 +151,7 @@ fn routes<A: AccountStateReader + 'static>(
     let native = Arc::new(NativeConfig {
         source: native_source,
         publication: native_publication,
+        push: push::Settings::configured().ok().flatten(),
     });
     let router = Router::new().route("/admin/world", get(page::<A>).post(change::<A>));
     // The operator provides a read-only, provenance-verified export of PINNED_GAME_COMMIT.
@@ -463,6 +484,32 @@ struct Page {
     report: String,
     native: Option<NativeStatus>,
     native_schema: &'static str,
+    published_by_push: bool,
+    deployments: Vec<Deployment>,
+}
+struct Deployment {
+    status: push::WorldStatus,
+    primary: bool,
+    wiki_differs: bool,
+    build_differs: bool,
+}
+impl Deployment {
+    fn new(status: push::WorldStatus, primary: Uuid) -> Self {
+        let differs = |other: &Option<String>| {
+            matches!((&status.published, other), (Some(a), Some(b)) if a != b)
+                || status.published.is_some() && other.is_none()
+        };
+        let wiki_differs = differs(&status.wiki);
+        let build_differs = status.build.is_some()
+            && status.published.is_some()
+            && status.build != status.published;
+        Self {
+            primary: status.world_id == primary,
+            wiki_differs,
+            build_differs,
+            status,
+        }
+    }
 }
 struct Labels {
     title: String,
@@ -511,6 +558,18 @@ struct Labels {
     unavailable: String,
     back: String,
     activation: String,
+    deployments: String,
+    world: String,
+    publisher: String,
+    published_revision: String,
+    wiki_revision: String,
+    node_build: String,
+    warnings: String,
+    warn_no_publication: String,
+    warn_wiki_differs: String,
+    warn_build_differs: String,
+    primary_world: String,
+    no_warnings: String,
 }
 
 impl Page {
@@ -613,6 +672,10 @@ async fn page<A: AccountStateReader + 'static>(
             Err(status) => status.into_response(),
         };
     }
+    let rollback_source = match native.rollback_source(&s.pool, rollback_source).await {
+        Ok(source) => source,
+        Err(status) => return status.into_response(),
+    };
     match load_page(&s, &native, context, session, headers, q, rollback_source).await {
         Ok(page) => oteryn_web::render(&page),
         Err(status) => status.into_response(),
@@ -839,8 +902,23 @@ async fn load_page<A: AccountStateReader>(
         && current_legacy
         && has_permission(Permission::ManageGameCatalogTranslations).await?;
     macro_rules! labels { ($($key:ident),*) => { Labels { $($key: text(lang,stringify!($key))),* } }; }
+    let deployments = match &native.push {
+        Some(settings) => push::world_statuses(&s.pool, settings)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|status| Deployment::new(status, settings.primary))
+            .collect(),
+        None => Vec::new(),
+    };
+    let native_source = native
+        .source
+        .as_ref()
+        .or_else(|| rollback_source.as_ref().map(|Extension(source)| source));
     Ok(Page {
-        native: match &native.source {
+        published_by_push: native.push.is_some(),
+        deployments,
+        native: match native_source {
             Some(source) => native_status(&s.pool, source, native.publication)
                 .await
                 .map_err(unavailable)?,
@@ -894,7 +972,19 @@ async fn load_page<A: AccountStateReader>(
             native_publication,
             native_shop_records,
             native_quest_records,
-            native_pending_contract
+            native_pending_contract,
+            deployments,
+            world,
+            publisher,
+            published_revision,
+            wiki_revision,
+            node_build,
+            warnings,
+            warn_no_publication,
+            warn_wiki_differs,
+            warn_build_differs,
+            primary_world,
+            no_warnings
         ),
         csrf: if can_publish
             || rollback_target.is_some()
@@ -959,11 +1049,16 @@ fn reviewed_revision(value: Option<&str>) -> Result<Option<Uuid>, StatusCode> {
 
 async fn change<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
+    Extension(native): Extension<Arc<NativeConfig>>,
     Extension(context): Extension<CheckContext>,
     rollback_source: Option<Extension<Source>>,
     artifacts: Option<Extension<PublicationArtifacts>>,
     Form(form): Form<ChangeForm>,
 ) -> Response {
+    let rollback_source = match native.rollback_source(&s.pool, rollback_source).await {
+        Ok(source) => source,
+        Err(status) => return status.into_response(),
+    };
     let result = mutate_with_rollback(
         &s,
         context,
@@ -1013,6 +1108,9 @@ async fn record_authorization<A: AccountStateReader>(
         .ok_or(StatusCode::NOT_FOUND)?;
     let permission = Permission::ActivateGameCatalogSnapshots;
     let mut tx = begin_mutation(s, context, permission).await?;
+    if !catalog::epoch_admitted_here(&source.fence.authority_epoch) {
+        return Err(StatusCode::CONFLICT);
+    }
     let cut = review::cut(&mut *tx, false).await.map_err(unavailable)?;
     let pin = review::Pin::from(source);
     if form.pin != pin

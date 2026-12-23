@@ -37,6 +37,8 @@ tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time"] }
 path = "../admin"
 [dependencies.oteryn-web]
 path = "../web"
+[dependencies.oteryn-internal-api]
+path = "../internal-api"
 [dependencies.axum]
 version = "0.8.9"
 [dependencies.askama]
