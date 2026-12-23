@@ -2098,22 +2098,47 @@ fn refresh_timed_out(error: &sqlx::Error) -> bool {
             .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014" | "25P04"))
 }
 
+/// Extend the idle lifetime of a presented session.
+///
+/// With `stamp_only` the statement is its own transaction and its commit does not
+/// wait for the disk: a crash can then lose this last-seen stamp and its idle
+/// expiry, nothing else. The commit stays durable when the stamp carries more:
+/// it ends the recovery of a lost cookie, or a trigger records referral activity.
+/// The caller passes `false` when its transaction writes anything besides.
 async fn refresh_session<'e>(
     db: impl sqlx::PgExecutor<'e>,
     id_hash: Vec<u8>,
     idle_seconds: i32,
+    stamp_only: bool,
 ) -> Result<Option<(Uuid, String, Option<Uuid>)>, sqlx::Error> {
-    sqlx::query_as(
-        "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
-            idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
-         WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-            AND absolute_expires_at>clock_timestamp()
-         RETURNING session_id,csrf_token,account_id",
+    let row: Option<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        "WITH refreshed AS (
+            UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+                idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
+            WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+               AND absolute_expires_at>clock_timestamp()
+            RETURNING session_id,csrf_token,account_id
+         )
+         SELECT session_id,csrf_token,account_id,
+            CASE WHEN $3
+                AND (account_id IS NULL
+                     OR current_setting('oteryn.referrals_enabled',true) IS DISTINCT FROM 'true')
+                AND NOT EXISTS (
+                    SELECT FROM web_session_cookie_history h
+                    WHERE h.successor_id=refreshed.session_id AND h.recoverable
+                      AND h.recovered_at IS NULL
+                      AND h.rotated_at>clock_timestamp()-make_interval(secs=>$4)
+                )
+            THEN set_config('synchronous_commit','off',true) END
+         FROM refreshed",
     )
     .bind(id_hash)
     .bind(f64::from(idle_seconds))
+    .bind(stamp_only)
+    .bind(ROTATION_GRACE_SECONDS)
     .fetch_optional(db)
-    .await
+    .await?;
+    Ok(row.map(|(session_id, csrf, account, _)| (session_id, csrf, account)))
 }
 
 /// Marks rotations in this transaction as granting nothing, so a lost cookie
@@ -2278,7 +2303,8 @@ async fn run(
                 .execute(&mut *tx)
                 .await?;
             oteryn_db::mutation_budget(&mut tx).await?;
-            let row = refresh_session(&mut *tx, id_hash.clone(), layer.config.idle_seconds).await?;
+            let row = refresh_session(&mut *tx, id_hash.clone(), layer.config.idle_seconds, false)
+                .await?;
             oteryn_db::mutation_budget(&mut tx).await?;
             if !oteryn_db::transaction::arm_commit(&mut tx, None).await? {
                 return Err(sqlx::Error::PoolTimedOut);
@@ -2290,11 +2316,11 @@ async fn run(
             let row =
                 if let Some(deadline) = request.extensions().get::<crate::BoundedBrowserRead>() {
                     crate::bounded_browser_query(&layer.pool, *deadline, async |connection| {
-                        refresh_session(connection, id_hash.clone(), idle_seconds).await
+                        refresh_session(connection, id_hash.clone(), idle_seconds, true).await
                     })
                     .await?
                 } else {
-                    refresh_session(&layer.pool, id_hash.clone(), idle_seconds).await?
+                    refresh_session(&layer.pool, id_hash.clone(), idle_seconds, true).await?
                 };
             (row, None)
         } else {

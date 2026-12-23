@@ -2340,3 +2340,103 @@ async fn first_native_login_starts_its_guest_session_in_one_write() -> TestResul
     assert_eq!(stored[0], stored[1]);
     db.close().await
 }
+
+/// One connection whose normal commits are durable, as in production.
+async fn durable_pool(db: &Database, referrals: &str) -> Result<PgPool, sqlx::Error> {
+    let options = (*db.pool.connect_options()).clone().options([
+        ("synchronous_commit", "on"),
+        ("oteryn.referrals_enabled", referrals),
+    ]);
+    db.pool
+        .options()
+        .clone()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+}
+
+/// Sends one request with this session and returns the commit setting of its refresh.
+async fn refresh_commit(
+    pool: &PgPool,
+    method: Method,
+    token: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    sqlx::query("DELETE FROM commit_settings")
+        .execute(pool)
+        .await?;
+    let mut layer = SessionLayer::new(pool.clone());
+    layer.bounded_refresh = true;
+    let app = Router::new()
+        .route(
+            "/form",
+            get(|| async { StatusCode::OK }).post(|| async { StatusCode::OK }),
+        )
+        .layer(axum::middleware::from_fn_with_state(layer, middleware));
+    app.oneshot(
+        HttpRequest::builder()
+            .method(method)
+            .uri("/form")
+            .header(header::COOKIE, format!("{COOKIE_NAME}={token}"))
+            .body(Body::empty())?,
+    )
+    .await?;
+    let setting = sqlx::query_scalar("SELECT setting FROM commit_settings")
+        .fetch_one(pool)
+        .await?;
+    // The pooled connection is back at its own setting.
+    let after: String = sqlx::query_scalar("SHOW synchronous_commit")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(after, "on");
+    Ok(setting)
+}
+
+#[tokio::test]
+async fn only_a_plain_session_refresh_skips_the_durable_commit() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    // Deferred, so it reads the setting that the commit itself uses.
+    sqlx::raw_sql(
+        "CREATE TABLE commit_settings(setting text NOT NULL);
+         CREATE FUNCTION record_commit_setting() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO commit_settings VALUES (current_setting('synchronous_commit'));
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER record_commit_setting AFTER UPDATE ON web_sessions
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION record_commit_setting()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let pool = durable_pool(&db, "false").await?;
+    let guest = session_token(&guest_session(&db.pool).await?).await?;
+    assert_eq!(refresh_commit(&pool, Method::GET, &guest).await?, "off");
+    // A bounded mutation also stores its commit deadline.
+    assert_eq!(refresh_commit(&pool, Method::POST, &guest).await?, "on");
+
+    let (account, _) = sign_in_account(&db.pool, "refresh-commit@example.test").await?;
+    let signed_in = guest_session(&db.pool).await?;
+    rotate(&signed_in, PrivilegeChange::Login(account)).await?;
+    let signed_in = session_token(&signed_in).await?;
+    assert_eq!(refresh_commit(&pool, Method::GET, &signed_in).await?, "off");
+
+    // The first use of a reissued cookie ends the recovery of the previous one.
+    let (_, successor) = lost_reissue(&db.pool, account).await?;
+    assert_eq!(refresh_commit(&pool, Method::GET, &successor).await?, "on");
+    sqlx::query(
+        "UPDATE web_session_cookie_history SET rotated_at=rotated_at-interval '2 minutes'
+         WHERE rotated_at IS NOT NULL",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(refresh_commit(&pool, Method::GET, &successor).await?, "off");
+    pool.close().await;
+
+    // A signed-in refresh is also referral activity.
+    let pool = durable_pool(&db, "true").await?;
+    assert_eq!(refresh_commit(&pool, Method::GET, &signed_in).await?, "on");
+    assert_eq!(refresh_commit(&pool, Method::GET, &guest).await?, "off");
+    pool.close().await;
+    db.close().await
+}

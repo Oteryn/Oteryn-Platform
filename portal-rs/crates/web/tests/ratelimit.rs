@@ -994,3 +994,63 @@ async fn paired_login_budgets_stay_exact_and_share_one_window() -> TestResult {
     );
     db.close().await
 }
+
+/// Only the returned slot of a verified password skips the durable commit;
+/// every charge keeps it, and so does the pooled connection afterwards.
+#[tokio::test]
+async fn verified_password_release_alone_skips_the_durable_commit() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    // Deferred, so it reads the setting that the commit itself uses.
+    sqlx::raw_sql(
+        "CREATE TABLE commit_settings(operation text NOT NULL, setting text NOT NULL);
+         CREATE FUNCTION record_commit_setting() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO commit_settings VALUES (TG_OP,current_setting('synchronous_commit'));
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER record_commit_setting
+         AFTER INSERT OR UPDATE OR DELETE ON web_rate_limits
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         EXECUTE FUNCTION record_commit_setting()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let pool = db
+        .pool
+        .options()
+        .clone()
+        .max_connections(1)
+        .connect_with(
+            (*db.pool.connect_options())
+                .clone()
+                .options([("synchronous_commit", "on")]),
+        )
+        .await?;
+    let limiter = RateLimiter::new(pool.clone());
+    let mut keys = keys("192.0.2.8")?;
+    keys.email = Some("person@example.invalid".into());
+    let first = limiter.reserve_login(&keys).await?;
+    let second = limiter.reserve_login(&keys).await?;
+    limiter.accept_login_password(first).await?;
+    limiter.accept_login_password(second).await?;
+    let after: String = sqlx::query_scalar("SHOW synchronous_commit")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(after, "on");
+    let settings: Vec<(String, String)> =
+        sqlx::query_as("SELECT DISTINCT operation,setting FROM commit_settings ORDER BY 1,2")
+            .fetch_all(&pool)
+            .await?;
+    let expected = [
+        ("DELETE", "off"),
+        ("INSERT", "on"),
+        ("UPDATE", "off"),
+        ("UPDATE", "on"),
+    ];
+    assert_eq!(
+        settings,
+        expected.map(|(operation, setting)| (operation.to_owned(), setting.to_owned()))
+    );
+    pool.close().await;
+    db.close().await
+}

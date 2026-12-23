@@ -39,6 +39,12 @@ A password sign-in stores its session, its record and its used destination in on
 transaction, which is repeated once on a live connection. MFA codes, recovery keys and email changes test the connection after the
 attempt is counted and before the proof is checked. The worker tests every connection.
 
+Three kinds of commit do not wait for the disk: checks that only lock rows, the last-seen
+stamp of a session, and the returned attempt of a correct password. After a crash of the
+database server a session can therefore end its idle time slightly earlier, and a correct
+password can stay counted until its window ends. Set this only per transaction, as
+`begin_lock_only` in `crates/db/src/transaction.rs` does, never for a connection or role.
+
 `OTERYN_NATIVE_TLS_MAX_CONNECTIONS` (optional, a whole number from 1 to 4096, default
 64) limits the open connections of the direct TLS listener for remembered devices. An
 empty value means the default; any other value stops `serve`. A connection over the limit
