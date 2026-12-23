@@ -2419,17 +2419,13 @@ async fn only_a_plain_session_refresh_skips_the_durable_commit() -> TestResult {
     let signed_in = guest_session(&db.pool).await?;
     rotate(&signed_in, PrivilegeChange::Login(account)).await?;
     let signed_in = session_token(&signed_in).await?;
+    // Any rotation may still be recoverable until the browser uses its cookie.
+    assert_eq!(refresh_commit(&pool, Method::GET, &signed_in).await?, "on");
     assert_eq!(refresh_commit(&pool, Method::GET, &signed_in).await?, "off");
 
     // The first use of a reissued cookie ends the recovery of the previous one.
     let (_, successor) = lost_reissue(&db.pool, account).await?;
     assert_eq!(refresh_commit(&pool, Method::GET, &successor).await?, "on");
-    sqlx::query(
-        "UPDATE web_session_cookie_history SET rotated_at=rotated_at-interval '2 minutes'
-         WHERE rotated_at IS NOT NULL",
-    )
-    .execute(&db.pool)
-    .await?;
     assert_eq!(refresh_commit(&pool, Method::GET, &successor).await?, "off");
     pool.close().await;
 

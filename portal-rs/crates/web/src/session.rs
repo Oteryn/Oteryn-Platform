@@ -1564,7 +1564,7 @@ async fn prepare_rotation<'a>(
         .execute(&mut *tx)
         .await?
     } else {
-        sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
+        sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=clock_timestamp() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
     };
     let session_id = if result.rows_affected() == 1 {
@@ -2102,8 +2102,10 @@ fn refresh_timed_out(error: &sqlx::Error) -> bool {
 ///
 /// With `stamp_only` the statement is its own transaction and its commit does not
 /// wait for the disk: a crash can then lose this last-seen stamp and its idle
-/// expiry, nothing else. The commit stays durable when the stamp carries more:
-/// it ends the recovery of a lost cookie, or a trigger records referral activity.
+/// expiry, nothing else. The commit stays durable when the stamp may carry more:
+/// the first use of a signed-in session after a rotation ends the recovery of the
+/// lost cookie, and a trigger may record referral activity. Every rotation sets
+/// `updated_at` past `last_seen_at`; a refresh sets both to the same time.
 /// The caller passes `false` when its transaction writes anything besides.
 async fn refresh_session<'e>(
     db: impl sqlx::PgExecutor<'e>,
@@ -2112,30 +2114,20 @@ async fn refresh_session<'e>(
     stamp_only: bool,
 ) -> Result<Option<(Uuid, String, Option<Uuid>)>, sqlx::Error> {
     let row: Option<(Uuid, String, Option<Uuid>, Option<String>)> = sqlx::query_as(
-        "WITH refreshed AS (
-            UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
-                idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
-            WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-               AND absolute_expires_at>clock_timestamp()
-            RETURNING session_id,csrf_token,account_id
-         )
-         SELECT session_id,csrf_token,account_id,
+        "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+            idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
+         WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+           AND absolute_expires_at>clock_timestamp()
+         RETURNING session_id,csrf_token,account_id,
             CASE WHEN $3
                 AND (account_id IS NULL
-                     OR current_setting('oteryn.referrals_enabled',true) IS DISTINCT FROM 'true')
-                AND NOT EXISTS (
-                    SELECT FROM web_session_cookie_history h
-                    WHERE h.successor_id=refreshed.session_id AND h.recoverable
-                      AND h.recovered_at IS NULL
-                      AND h.rotated_at>clock_timestamp()-make_interval(secs=>$4)
-                )
-            THEN set_config('synchronous_commit','off',true) END
-         FROM refreshed",
+                     OR (old.updated_at<=old.last_seen_at
+                         AND current_setting('oteryn.referrals_enabled',true) IS DISTINCT FROM 'true'))
+            THEN set_config('synchronous_commit','off',true) END",
     )
     .bind(id_hash)
     .bind(f64::from(idle_seconds))
     .bind(stamp_only)
-    .bind(ROTATION_GRACE_SECONDS)
     .fetch_optional(db)
     .await?;
     Ok(row.map(|(session_id, csrf, account, _)| (session_id, csrf, account)))
