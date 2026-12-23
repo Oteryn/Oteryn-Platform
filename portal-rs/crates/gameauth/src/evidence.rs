@@ -223,6 +223,27 @@ pub struct Witness {
     namespace: String,
     _lock: File,
 }
+/// How long one observation waits for each retained lock. The producer admits two
+/// observations at once, so a holder normally releases within milliseconds.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Repeats `attempt` while another holder has the lock, for at most [`LOCK_WAIT`].
+/// It sleeps between attempts, so a waiter never occupies a blocking worker.
+async fn wait_for_lock<T, F>(mut attempt: impl FnMut() -> F) -> Result<T, WitnessFault>
+where
+    F: Future<Output = Result<T, WitnessFault>>,
+{
+    let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match attempt().await {
+            Err(WitnessFault::LockBusy) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(LOCK_POLL).await;
+            }
+            result => return result,
+        }
+    }
+}
 struct WitnessFloor {
     revision: i64,
     pending: bool,
@@ -374,25 +395,32 @@ impl Witness {
     async fn provenance(&self, pool: &PgPool) -> Result<(), Failure> {
         let store_path = self.directory.join("witness-store.id");
         let lock_path = self.directory.join("witness-store.lock");
-        let read_path = store_path.clone();
-        let (lock, marker) = crate::blocking::run(move || {
-            reject_symlink(&lock_path)?;
-            let lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(lock_path)
-                .map_err(|error| io_fault(&error))?;
-            lock.try_lock().map_err(|error| lock_fault(&error))?;
-            let marker = read_small(&read_path)?.map(|s| s.trim().to_owned());
-            if marker.as_ref().is_some_and(|s| valid_namespace(s).is_err()) {
-                return Err(WitnessFault::Integrity);
+        // Every namespace shares this lock, so another observation may hold it.
+        let (lock, marker) = wait_for_lock(|| {
+            let lock_path = lock_path.clone();
+            let read_path = store_path.clone();
+            async move {
+                crate::blocking::run(move || {
+                    reject_symlink(&lock_path)?;
+                    let lock = OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(lock_path)
+                        .map_err(|error| io_fault(&error))?;
+                    lock.try_lock().map_err(|error| lock_fault(&error))?;
+                    let marker = read_small(&read_path)?.map(|s| s.trim().to_owned());
+                    if marker.as_ref().is_some_and(|s| valid_namespace(s).is_err()) {
+                        return Err(WitnessFault::Integrity);
+                    }
+                    Ok((Arc::new(lock), marker))
+                })
+                .await
+                .map_err(|()| WitnessFault::Blocking)?
             }
-            Ok((Arc::new(lock), marker))
         })
         .await
-        .map_err(|()| witness_unavailable(WitnessFault::Blocking))?
         .map_err(|fault| witness_unavailable(fault))?;
         // Keep the provenance lock across SQL, without occupying a blocking worker.
         let db: Option<String> =
@@ -530,8 +558,9 @@ pub fn trust_state_namespace(
 #[derive(Clone)]
 pub(crate) struct AsyncWitness(Arc<Witness>);
 impl AsyncWitness {
-    pub(crate) async fn lock(directory: &Path, namespace: &str) -> Result<Self, Failure> {
-        Self::lock_detailed(directory, namespace)
+    /// Waits a bounded time for another observation or trust writer to finish.
+    async fn lock(directory: &Path, namespace: &str) -> Result<Self, Failure> {
+        wait_for_lock(|| Self::lock_detailed(directory, namespace))
             .await
             .map_err(|fault| witness_unavailable(fault))
     }

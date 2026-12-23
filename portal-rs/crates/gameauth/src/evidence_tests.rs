@@ -227,6 +227,50 @@ fn witness_unavailable_logs_lock_cause_without_namespace() -> TestResult {
 }
 
 #[tokio::test]
+async fn witness_lock_waits_for_a_short_holder_and_refuses_a_stuck_one() -> TestResult {
+    let directory = Directory::new()?;
+    let namespace = hash("account");
+    let held = Witness::lock(&directory.0, &namespace)?;
+    assert!(AsyncWitness::lock(&directory.0, &namespace).await.is_err());
+    let (waiter, ()) = tokio::join!(AsyncWitness::lock(&directory.0, &namespace), async {
+        tokio::time::sleep(LOCK_POLL * 4).await;
+        drop(held);
+    });
+    assert!(waiter.is_ok());
+    Ok(())
+}
+
+/// Game reads account security and signing trust for one login at the same time.
+#[tokio::test]
+async fn db_evidence_two_simultaneous_reads_are_both_observed() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sources(&db).await?;
+    let directory = Directory::new()?;
+    let options = settings(&directory);
+    trust_floor(&options, false, 1)?;
+    let account = EvidenceRequest::decode(&account(FRESH_ACCOUNT))?;
+    let trust = EvidenceRequest::decode(&trust(false))?;
+    for (first, second) in [
+        (&account, &trust),
+        (&trust, &account),
+        (&account, &account),
+        (&trust, &trust),
+    ] {
+        for _ in 0..5 {
+            let (a, b) = tokio::join!(
+                observe(&db.pool, &options, first),
+                observe(&db.pool, &options, second)
+            );
+            assert_eq!(text(&a, "result")?, "observed");
+            assert_eq!(text(&b, "result")?, "observed");
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn evidence_guard_size_identity_and_throttle() -> TestResult {
     let directory = Directory::new()?;
     let pool = sqlx::postgres::PgPoolOptions::new()

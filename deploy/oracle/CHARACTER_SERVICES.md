@@ -159,11 +159,21 @@ The owner supplies the OAuth client registration. The shape of the one-line
 `PORTAL_OAUTH_CONFIG` is:
 
 ```json
-{"enabled":true,"clients":[{"client_id":"<registered-client-id>","redirect_uris":["http://127.0.0.1/callback"]}]}
+{"enabled":true,"clients":[{"client_id":"<client UUID>","redirect_uris":["http://127.0.0.1/callback"]}]}
 ```
 
-Proposed client ID: `oteryn-game-client-staging`. Register the callback path
-the desktop client implements. With the IPv4 loopback registration above, the
+The client ID must be a lowercase UUID, for example
+`019a0000-0000-7000-8000-0000000c11e7`, and the database must hold an enabled row for
+it. Any other ID signs the player in, but the portal then refuses the character list
+and the game ticket with `401`. Register it once after the first deploy, and again
+after a deploy that discarded the database:
+
+```sh
+docker exec oteryn-staging-portal-1 /app/oteryn-portal seed oauth-native-client \
+  '{"clientId":"<client UUID>"}'
+```
+
+Register the callback path the desktop client implements. With the IPv4 loopback registration above, the
 client can request `http://127.0.0.1:<runtime-port>/callback`. The host and
 literal path must match the registration. The client uses the HTTPS portal URL
 from `/opt/oteryn-staging/public-origin`, the registered client ID, and the
@@ -239,6 +249,7 @@ database and prints it with its key ID, no secret. It takes up to a minute:
 set -euo pipefail
 cd /opt/oteryn-staging
 state=$PWD/character-services-state
+trap 'rm -f "$state/custody/admission-wrapping.key"' EXIT
 install -m 0600 -o 10001 -g 10001 character-services-tls/admission-wrapping.key "$state/custody/"
 docker run --rm --network oteryn-staging_net --env-file "run/$(cat run/current)/portal.env" \
   -e GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE=fresh_admission \
@@ -247,7 +258,6 @@ docker run --rm --network oteryn-staging_net --env-file "run/$(cat run/current)/
   -v "$state/witness:/run/character-services-state/witness" \
   "$(docker inspect -f '{{.Config.Image}}' oteryn-staging-portal-1)" \
   seed signing-custody '{"directory":"/run/character-services-state/custody"}'
-rm "$state/custody/admission-wrapping.key"
 )
 ```
 

@@ -4,7 +4,8 @@
 //! Each command is an idempotent ensure: running it again with the same input
 //! changes nothing and prints the same single JSON object on stdout. Different
 //! input for an existing key is a conflict unless the entity supports updates.
-//! Commands run in testing. Admission custody commands also run in preprod.
+//! Commands run in testing. Admission custody commands and `oauth-native-client`
+//! also run in preprod.
 //!
 //! | entity | table | output |
 //! |---|---|---|
@@ -170,7 +171,11 @@ fn check_seed_environment(
         Some("signing-key") if lifecycle_flag != Some("true") => Err(SeedError::Unavailable(
             "signing-key requires PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true",
         )),
-        Some("signing-custody" | "signing-key") => Ok(()),
+        // An operator opts the desktop client in; no account or secret is involved.
+        Some("oauth-native-client") if !issues_grants => Err(SeedError::Unavailable(
+            "oauth-native-client runs only with OTERYN_ENV=testing or preprod",
+        )),
+        Some("signing-custody" | "signing-key" | "oauth-native-client") => Ok(()),
         _ if environment != Some("testing") => Err(SeedError::Unavailable(
             "seed runs only with OTERYN_ENV=testing",
         )),

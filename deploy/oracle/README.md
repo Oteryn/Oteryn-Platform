@@ -2003,7 +2003,7 @@ done
 # Until the restore is complete, a dump of this database must not count as whole.
 touch migration-unfinished
 # Warning: this erases the database.
-docker exec oteryn-staging-postgres-1 dropdb -U portal --force portal_e2e_staging
+docker exec oteryn-staging-postgres-1 dropdb -U portal --if-exists --force portal_e2e_staging
 docker exec oteryn-staging-postgres-1 createdb -U portal portal_e2e_staging
 docker exec -i oteryn-staging-postgres-1 pg_restore -U portal -d portal_e2e_staging \
   --exit-on-error --single-transaction < "$dump"
