@@ -1031,12 +1031,10 @@ impl StoredChannel {
         }
         let refused = admission.retry.is_none()
             && request.as_ref().is_some_and(|request| {
-                match request.status {
-                    control::Status::Rejected | control::Status::Failed => true,
-                    // A stored answer that did not verify is a fault, not a wait.
-                    control::Status::Succeeded => request.expires_at > OffsetDateTime::now_utc(),
-                    _ => false,
-                }
+                matches!(
+                    request.status,
+                    control::Status::Rejected | control::Status::Failed
+                )
             });
         let pending = request.as_ref().is_some_and(|request| {
             request.expires_at > OffsetDateTime::now_utc()
