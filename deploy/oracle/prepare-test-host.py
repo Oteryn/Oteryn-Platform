@@ -25,7 +25,8 @@ PORTAL_UID = 10001
 CA_DAYS = 3650
 LEAF_DAYS = 825
 # The portal's rule for a certificate identity, in the stricter lower-case form
-# that PORTAL_CHARACTER_COMMAND_IDENTITIES needs.
+# that PORTAL_CHARACTER_COMMAND_IDENTITIES needs. The name is also the certificate's
+# common name, which X.509 limits to 64 characters.
 NAME_RE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*')
 
 
@@ -34,8 +35,8 @@ class Refusal(ValueError):
 
 
 def name(value):
-    if len(value) > 128 or not NAME_RE.fullmatch(value):
-        raise argparse.ArgumentTypeError('must be a lower-case DNS name of at most 128 characters')
+    if len(value) > 64 or not NAME_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError('must be a lower-case DNS name of at most 64 characters')
     return value
 
 
@@ -125,7 +126,8 @@ def issue_leaf(work, stem, dns, usage, ca_key, ca_certificate):
     key, certificate = work / f'{stem}.key', work / f'{stem}.crt'
     request, extensions = work / 'leaf.csr', work / 'leaf.ext'
     private_key(key)
-    openssl('req', '-new', '-key', key, '-subj', '/CN=Oteryn test host', '-out', request)
+    # Game refuses to start when two of its purposes share a certificate subject.
+    openssl('req', '-new', '-key', key, '-subj', f'/CN={dns}', '-out', request)
     # The portal accepts a client only by a single DNS SAN.
     extensions.write_text(f'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:{dns}\n'
                           f'extendedKeyUsage={usage}\nkeyUsage=critical,digitalSignature\n'
@@ -187,8 +189,9 @@ def main(argv=None):
             raise Refusal(f'{PRODUCTION_STATE} exists: this is the production host')
         if os.geteuid() != 0:
             raise Refusal('run as root')
-        if len(set(args.peers)) != len(args.peers):
-            raise Refusal('each Game peer identity must be given once')
+        names = [args.internal_name, *filter(None, [args.native_name]), *args.peers]
+        if len(set(names)) != len(names):
+            raise Refusal('each certificate needs its own name')
         os.umask(0o077)
         prepare(args.internal_name, args.native_name, args.peers)
     except Refusal as error:

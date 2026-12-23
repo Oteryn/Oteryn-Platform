@@ -424,6 +424,20 @@ esac
         self.assertEqual(lines[revoke + 1], 'trap \'rm -f "$override"\' EXIT')
         self.assertNotIn('CREATE ON SCHEMA', Path(__file__).with_name('prepare-game-db.py').read_text())
 
+    def test_the_database_is_complete_before_migrate_runs(self):
+        lines = self.SCRIPT.read_text().splitlines()
+        spool = next(index for index, line in enumerate(lines) if 'install -d -o postgres -g postgres' in line)
+        # Without its owner's daily directory the first backup cannot be written.
+        self.assertEqual(lines[spool].strip().split("'")[1].split(), [
+            'install', '-d', '-o', 'postgres', '-g', 'postgres', '-m', '0700',
+            '/var/lib/oteryn-postgres-backup/wal', '/var/lib/oteryn-postgres-backup/daily'])
+        up = lines.index('"${compose[@]}" up -d --wait postgres')
+        roles = lines.index('python3 "$SCRIPT_DIR/prepare-game-db.py" ensure-roles')
+        migrate = lines.index('"${compose[@]}" --profile operations run --rm --no-deps migrate')
+        self.assertLess(spool, up)
+        self.assertLess(up, roles)
+        self.assertLess(roles, migrate)
+
     def test_no_shipped_file_pins_a_game_image_for_the_first_install(self):
         self.assertNotIn('docker image inspect oteryn-game:', self.SCRIPT.read_text())
         runtime = Path(__file__).with_name('game-runtime.compose.yml').read_text()

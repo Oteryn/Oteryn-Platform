@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare Game PostgreSQL or maintain its TLS certificates without replacing keys."""
+"""Prepare Game PostgreSQL, complete its roles or maintain its TLS certificates without replacing keys."""
 import argparse
 import fcntl
 import os
@@ -24,6 +24,30 @@ SERVER_NAME = 'game-postgres'
 SECONDS_PER_DAY = 86400
 RELOAD_PROBE_ATTEMPTS = 5
 RELOAD_PROBE_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError)
+# Game migrations use these groups but run without CREATEROLE.
+GAME_GROUPS = {
+    'oteryn_game_admin_read': 'INHERIT',
+    'oteryn_game_admin_sql_read': 'NOINHERIT',
+    'oteryn_game_host_supervisor': 'NOINHERIT',
+    'oteryn_game_offline_admin': 'NOINHERIT',
+    'oteryn_game_offline_executor': 'NOINHERIT',
+    'oteryn_game_analytics_spool_reader': 'NOINHERIT',
+}
+
+
+def game_groups_sql():
+    """psql input for a new and for an existing database; a second run changes nothing."""
+    lines = []
+    for role, inherit in GAME_GROUPS.items():
+        lines += [
+            f"SELECT 'CREATE ROLE {role}' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') \\gexec",
+            f'ALTER ROLE {role} NOLOGIN {inherit} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;',
+            # The migration role only administers the group: no inherit, no SET.
+            f'GRANT {role} TO oteryn_game_owner WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;',
+        ]
+    lines.append('GRANT SET ON PARAMETER log_parameter_max_length, log_statement, log_min_duration_statement'
+                 ' TO oteryn_game_runtime_login;')
+    return '\n'.join(lines) + '\n'
 
 
 def run(*args):
@@ -158,6 +182,15 @@ def renew_server_certificate():
             return
 
 
+def ensure_roles():
+    """Add the groups and grants to the running database, all of them or none."""
+    # Peer authentication inside the container; there is no password to pass.
+    subprocess.run(['docker', 'exec', '-i', '--user', 'postgres', POSTGRES, 'psql', '-XqAt',
+                    '-v', 'ON_ERROR_STOP=1', '--single-transaction', '-d', 'postgres', '-f', '-'],
+                   input=game_groups_sql(), text=True, check=True, stdout=subprocess.DEVNULL, timeout=60)
+    print('Game PostgreSQL roles ready.')
+
+
 def extend_ca():
     """Extend the legacy CA certificate while retaining its subject and key."""
     ca = ROOT / 'signer' / 'ca.crt'
@@ -197,6 +230,8 @@ def main(operation=None):
             fcntl.flock(lock, fcntl.LOCK_EX)
             if operation == 'extend-ca':
                 extend_ca()
+            elif operation == 'ensure-roles':
+                ensure_roles()
             else:
                 renew_server_certificate()
         return
@@ -249,9 +284,10 @@ CREATE ROLE oteryn_game_highscore_job NOLOGIN NOINHERIT;
 CREATE ROLE oteryn_game_admin_agent NOLOGIN;
 GRANT oteryn_game_highscore_job TO oteryn_game_owner WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
 GRANT oteryn_game_admin_agent TO oteryn_game_owner WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
-'''.format(**passwords)
+'''.format(**passwords) + game_groups_sql()
         write(staged / 'init/10-game-roles.sql', sql, uid=999)
         write(staged / 'config/pg_hba.conf', '''local all postgres peer
+local replication postgres peer
 hostssl oteryn_game oteryn_game_owner 172.30.84.0/24 scram-sha-256
 hostssl oteryn_game oteryn_game_control_login 172.30.84.0/24 scram-sha-256
 hostssl oteryn_game oteryn_game_runtime_login 172.30.84.0/24 scram-sha-256
@@ -281,5 +317,5 @@ host replication all all reject
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', nargs='?', choices=('renew-server-certificate', 'extend-ca'))
+    parser.add_argument('operation', nargs='?', choices=('renew-server-certificate', 'extend-ca', 'ensure-roles'))
     main(parser.parse_args().operation)

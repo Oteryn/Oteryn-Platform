@@ -77,12 +77,26 @@ migration executable over verify-full TLS as the schema owner. It starts no node
 `check-game-db.py` proves the runtime role cannot perform DDL and rejects
 plaintext and an unknown CA, without printing credentials.
 
+Game migrations use six more NOLOGIN groups, and the runtime login may set three
+logging parameters. A new database gets them from its init script. For an existing one,
+`prepare-game.sh` runs `prepare-game-db.py ensure-roles` before it migrates: one
+transaction that adds what is missing and changes nothing on a second run.
+`actions-deploy.py` does not run it. On the production host, install the reviewed
+`prepare-game-db.py` and run it once by hand, as root, before the first Game release
+that needs these roles:
+
+```bash
+python3 /opt/oteryn-oracle/prepare-game-db.py ensure-roles
+```
+
 ### Game PostgreSQL TLS maintenance
 
 Fresh configuration issues a 10-year CA. Install the reviewed
 `prepare-game-db.py` under `/opt/oteryn-oracle` and the separate
 `oteryn-game-db-certificate.service` and `oteryn-game-db-certificate.timer`
-under `/etc/systemd/system`. With the database provisioned, run as root:
+under `/etc/systemd/system`. The timer is required: without it the first server
+certificate expires after 30 days and Game loses its database. With the database
+provisioned, run as root:
 
 ```bash
 systemctl daemon-reload
@@ -102,7 +116,7 @@ checks the listener and retries the reload if they differ. This timer is
 separate from the public Game TLS timer.
 
 Run `python3 deploy/oracle/game_db_certificate_pg_tests.py -v` to exercise
-renewal against a disposable container using the pinned PostgreSQL image.
+renewal and the roles against a disposable container using the pinned PostgreSQL image.
 
 For an existing 30-day CA, first run
 `python3 /opt/oteryn-oracle/prepare-game-db.py extend-ca` as root. It extends the
@@ -255,6 +269,25 @@ A confirmed registration gap or an unresolved outcome leaves a reconciliation
 marker and stops. Docker restart is off for the node. Systemd owns the
 controller at boot. Other services retain their normal Docker restart policies.
 
+Game that cannot reach the portal at its start exits before it registers. Its launch
+authorization is then spent and only the reconciliation marker remains. With
+`OTERYN_GAME_PORTAL_LISTENER=<IPv4 address>:<port>` in its environment the supervisor
+first waits until the portal's mTLS listener completes a TLS handshake: before it
+issues an authorization and again before it starts the container. It logs
+`oracle_game_waiting_for_portal`. After two minutes it exits with status 1, without a
+marker and with nothing spent, and systemd tries again after 30 seconds. A launch that
+was already attempted is never repeated or held. Without the variable there is no wait;
+the production unit does not set it.
+
+Premium settings (Game `OTERYN_PREMIUM_*`) come from the optional root-owned file
+`/opt/oteryn-oracle/game-premium.env`, mode 0600, one literal `KEY=VALUE` per line.
+Compose gives it to the `game` service only, from the next incarnation. Without the
+file, or without these settings, every account counts as Free and Game keeps running.
+The Game coordinator supplies the names and values. Give file paths, never the content
+of a key; a path must be one that the container sees, below `/srv/oteryn/game`, and
+readable by UID 1001. An installed `game-runtime.compose.yml` from before this file
+needs the new `env_file` lines first.
+
 Step-pacing receipts (Game `OTERYN_STEP_WAIT_RECEIPTS`) stay off by default.
 For each new incarnation the controller reads the owner marker
 `/opt/oteryn-game/run/step-wait-receipts` (Game `BASE/run/step-wait-receipts`)
@@ -340,8 +373,18 @@ are retained privately in `/opt/oteryn-oracle/state/actions`. A successful workf
 is deployment/readiness evidence, not native gameplay acceptance.
 
 `oteryn-game-backup.timer` performs daily physical and logical backups in the
-separate Game backup spool. Install a local-only `local replication postgres peer`
-HBA rule and root-create the `daily` spool directory owned by PostgreSQL mode0700.
+separate Game backup spool. It needs the local-only HBA rule
+`local replication postgres peer`, which a new database has, and the `daily` spool
+directory, which `prepare-game.sh` creates. Add the rule by hand to a database
+prepared before that:
+
+```bash
+hba=/opt/oteryn-oracle/game-db/config/pg_hba.conf
+grep -qE '^local +replication +postgres +peer' "$hba" ||
+  sed -i '/^local all postgres peer$/a local replication postgres peer' "$hba"
+docker kill --signal HUP oteryn-oracle-game-postgres-1
+```
+
 This opens no network replication endpoint. Physical backups are extracted and
 verified with `pg_verifybackup`, including WAL; logical archives must pass
 `pg_restore --list`. Keep failed partials for diagnosis and retain completed
@@ -1552,8 +1595,27 @@ key. Keep the host's address out of this repository.
    - `game-peers/<identity>.crt` and `.key`, one pair per Game purpose. Copy them to
      where the Game configuration reads them, together with `ca.crt`.
 
-   Certificates last 825 days. To renew one, move its `.crt` and `.key` away and run
-   the same command again. Then write `character-services.env` as described in
+   Every certificate has its own key and its name as subject. Certificates last 825
+   days. To renew one, move its `.crt` and `.key` away and run the same command again;
+   what stays is kept.
+
+   Peer certificates issued before this rule all have the subject `CN=Oteryn test host`,
+   and Game refuses to start with them. Reissue the peers alone; the CA, the portal's
+   certificate and the token stay:
+
+   ```sh
+   cd /opt/oteryn-staging
+   openssl x509 -in game-peers/game-store.test.oteryn.internal.crt -noout -subject
+   mv game-peers game-peers.old
+   # Now the command of this step again, from the reviewed checkout. Then:
+   for certificate in game-peers/*.crt; do openssl x509 -in "$certificate" -noout -subject; done
+   ```
+
+   Copy the new pairs to where the Game configuration reads them, then remove
+   `game-peers.old`. The portal checks the DNS name, which stays the same, so it needs
+   no restart.
+
+   Then write `character-services.env` as described in
    [CHARACTER_SERVICES.md](CHARACTER_SERVICES.md), with the
    [values below](#identities-authorities-and-the-edge).
 5. Install `Caddyfile`, `edge-test.Caddyfile`, `edge-test-redirect.Caddyfile` and
@@ -1569,9 +1631,12 @@ key. Keep the host's address out of this repository.
    OTERYN_EDGE_GAME_HOST=test-game.oteryn.com
    OTERYN_EDGE_REDIRECT_HOSTS=oteryn.com,www.oteryn.com
    OTERYN_GAME_MEMORY=5g
+   OTERYN_GAME_PORTAL_LISTENER=172.18.0.12:8443
    ```
 
    Compose reads it for the files beside it. Without the memory line Game has no limit.
+   The last line makes the [Game supervisor wait for the portal](#game-runtime-and-restart-ownership),
+   for example after a reboot of the host; without it a person must then clear the marker.
    The [redirect line](#names-that-the-edge-does-not-serve) is optional.
    Give the Game supervisor the same file with a drop-in for both
    `oteryn-game.service` and `oteryn-game-certificate.service`:
@@ -1614,6 +1679,23 @@ key. Keep the host's address out of this repository.
    Set `OTERYN_GAME_DB_MEMORY` on every later run too; without it the Game database
    is recreated with no limit.
 
+   Then install the two timers of the Game database. Both are required. Its server
+   certificate is valid for 30 days and only
+   `oteryn-game-db-certificate.timer` renews it; the other one makes the backups:
+
+   ```sh
+   install -m 0644 deploy/oracle/prepare-game-db.py deploy/oracle/game-backup.py /opt/oteryn-oracle/
+   install -m 0644 deploy/oracle/oteryn-game-db-certificate.service \
+     deploy/oracle/oteryn-game-db-certificate.timer deploy/oracle/oteryn-game-backup.service \
+     deploy/oracle/oteryn-game-backup.timer /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl start oteryn-game-db-certificate.service oteryn-game-backup.service
+   systemctl enable --now oteryn-game-db-certificate.timer oteryn-game-backup.timer
+   ```
+
+   Players count as Free until `game-premium.env` exists; see
+   [Game runtime and restart ownership](#game-runtime-and-restart-ownership).
+
    A missing or empty name stops the command of step 5; the edge refuses to start with
    a malformed or production name. Never build or tag the image without `-test` on this
    host: without it, the repository's `edge.compose.yml` cannot start here. The first
@@ -1629,6 +1711,9 @@ key. Keep the host's address out of this repository.
      then echo "ok     $name"; else echo "FAILED $name"; fi
    done
    ```
+
+   The Game client trusts only Let's Encrypt's ISRG Root X1. Caddy asks Let's Encrypt
+   alone as long as the configuration has no `email` and no other issuer, so add neither.
 
 ### Identities, authorities and the edge
 
@@ -1745,15 +1830,35 @@ systemctl stop oteryn-game.service
 OTERYN_GAME_DB_MEMORY=3g OTERYN_GAME_IMAGE="$image" bash deploy/oracle/prepare-game.sh
 sed -i -E "s#^(    image:) oteryn-game:[^ ]+\$#\1 $image#" /opt/oteryn-oracle/game-runtime.compose.yml
 grep -cxF "    image: $image" /opt/oteryn-oracle/game-runtime.compose.yml
+```
+
+Stop at the first command that fails, and do not start Game yet. `prepare-game.sh`
+checks the image and migrates the database; it never changes an installed runtime file.
+The count must be 2, for Game and its operations tool. An old image does not undo a
+migration, so the backup must succeed first.
+
+The image brings a new World bundle, but the host's own Game configuration and the Game
+database still name the old one. With Game still stopped:
+
+1. Set the World pin in the host's Game configuration to the bundle of this image.
+2. Set the content revision there to the one of this release.
+3. Activate that content in the Game database with the operations tool of the new image:
+
+   ```sh
+   docker compose -f /opt/oteryn-oracle/game-runtime.compose.yml run --rm -T --no-deps \
+     ops content activate <arguments of this release>
+   ```
+
+The key names, both values and the arguments come from the Game coordinator with each
+release; do not take them from an earlier one. A start without all three fails and can
+leave the reconciliation marker. Then start Game:
+
+```sh
 systemctl start oteryn-game.service
 ```
 
-Stop at the first command that fails. `prepare-game.sh` checks the image and migrates
-the database; it never changes an installed runtime file. The count must be 2, for
-Game and its operations tool, before the last command. An old image does not undo a
-migration, so the backup must succeed first. Install `game-backup.py` in
-`/opt/oteryn-oracle` and `oteryn-game-backup.service` with its timer once Game
-PostgreSQL runs, with the spool directory and HBA rule from
+The database timers of step 6 must be installed; a database prepared before the backup
+rule was generated needs it from
 [Oracle Actions operations](#oracle-actions-operations). The supervisor starts the
 new image as it stands: it asks for a release record only when `actions-deploy.py`
 left one.

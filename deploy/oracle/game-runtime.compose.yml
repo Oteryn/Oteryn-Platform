@@ -26,6 +26,12 @@ services:
         --config /srv/oteryn/game/node/node.toml
         --npc-data-project /opt/oteryn-game/npc-data/content/world
         --npc-data-sha256 "$$(cat /opt/oteryn-game/npc-data/PROJECT_SHA256)"
+    # Game's OTERYN_PREMIUM_* settings. Without them, or without this file, every
+    # account counts as Free. Only file paths belong here, never a key itself.
+    env_file:
+      - path: /opt/oteryn-oracle/game-premium.env
+        format: raw
+        required: false
     environment:
       # Set per incarnation by game-supervisor.py from BASE/run/step-wait-receipts.
       OTERYN_STEP_WAIT_RECEIPTS: ${OTERYN_STEP_WAIT_RECEIPTS:-0}

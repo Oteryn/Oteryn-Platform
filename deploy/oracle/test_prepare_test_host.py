@@ -125,6 +125,40 @@ class PrepareTestHost(unittest.TestCase):
                     ['pkey', '-in', str(path.with_suffix('.key')), '-pubout'])]
                 self.assertEqual(*public)
 
+    def test_every_certificate_has_its_own_subject_and_key(self):
+        # Game refuses to start when two of its purposes share a subject or a key.
+        arguments = self.readme_values(load('staging-deploy'))[0]
+        self.assertEqual(self.prepare('--native-name', 'test-login.oteryn.com', *arguments)[0], 0)
+        tls, game = self.root / 'character-services-tls', self.root / 'game-peers'
+        issued = {arguments[1]: tls / 'internal.crt', 'test-login.oteryn.com': tls / 'native.crt',
+                  **{peer: game / f'{peer}.crt' for peer in arguments[2:]}}
+        self.assertEqual({path for path in self.root.rglob('*.crt')}, {tls / 'ca.crt', *issued.values()})
+
+        def read(path, *what):
+            return subprocess.run(['openssl', 'x509', '-in', str(path), '-noout', '-nameopt', 'RFC2253', *what],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+
+        for name, path in issued.items():
+            with self.subTest(name=name):
+                self.assertEqual(read(path, '-subject'), f'subject=CN={name}')
+        paths = [tls / 'ca.crt', *issued.values()]
+        for what in ('-subject', '-pubkey'):
+            self.assertEqual(len({read(path, what) for path in paths}), len(paths))
+
+    def test_only_the_peers_are_reissued_when_their_files_are_moved_away(self):
+        self.assertEqual(self.prepare()[0], 0)
+        before = self.snapshot()
+        old = self.root / 'game-peers-old'
+        old.mkdir()
+        for path in (self.root / 'game-peers').iterdir():
+            path.rename(old / path.name)
+        self.assertEqual(self.prepare()[0], 0)
+        after = self.snapshot()
+        for path in before:
+            if path.is_file() or path.name in ('ca.crt', 'internal.crt'):
+                with self.subTest(path=path.name):
+                    self.assertEqual(before[path] == after[path], path.parent.name != 'game-peers')
+
     def readme_values(self, staging):
         """The README's test-host command and character-services.env values."""
         section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
@@ -446,6 +480,36 @@ class PrepareTestHost(unittest.TestCase):
         self.assertIn(f'-t {service["image"]} deploy/oracle', section)
         self.assertNotRegex(section, re.escape(base) + r'(?!-test)')
 
+    def test_the_readme_lets_the_supervisor_wait_for_the_mtls_listener(self):
+        staging = load('staging-deploy')
+        arguments, rows, values = self.readme_values(staging)
+        self.assertEqual(self.prepare(*arguments)[0], 0)
+        relay = self.merged(staging, self.configured(staging, values))['services']['character-services']
+        section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
+        listener = re.search(r'(?m)^   OTERYN_GAME_PORTAL_LISTENER=(\S+)$', section)[1]
+        self.assertEqual(listener, relay['networks']['edge']['ipv4_address'] + ':'
+                         + rows['OTERYN_INTERNAL_TLS_BIND'].rpartition(':')[2])
+        # Production has no such setting, so its supervisor starts as before.
+        self.assertNotIn('PORTAL_LISTENER', (HERE / 'oteryn-game.service').read_text())
+
+    def test_the_readme_installs_the_database_timers_and_moves_the_content_before_a_start(self):
+        section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
+        steps = section.split('\n### Order of steps\n', 1)[1].split('\n### ', 1)[0]
+        enabled, = re.findall(r'systemctl enable --now (.+)', steps)
+        self.assertEqual(enabled.split(), ['oteryn-game-db-certificate.timer', 'oteryn-game-backup.timer'])
+        for unit in enabled.split():
+            service = unit.replace('.timer', '.service')
+            script = re.search(r'/opt/oteryn-oracle/(\S+\.py)', (HERE / service).read_text())[1]
+            for name in (unit, service, script):
+                with self.subTest(installed=name):
+                    self.assertIn(f'deploy/oracle/{name}', steps)
+        release = section.split('\n### Later Game releases and image builds\n', 1)[1].split('\n### ', 1)[0]
+        order = [release.index(text) for text in (
+            'systemctl stop oteryn-game.service', 'prepare-game.sh\n', 'Set the World pin',
+            'Set the content revision', 'ops content activate', 'systemctl start oteryn-game.service')]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(release.count('systemctl start oteryn-game.service'), 1)
+
     def test_the_readme_blocks_the_private_paths_in_the_tunnel(self):
         section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
         path = section.split('` and the service `http_status:404`', 1)[0].rpartition('`')[2]
@@ -578,6 +642,9 @@ class PrepareTestHost(unittest.TestCase):
             moved.rename(path)
         self.assertEqual(self.prepare('--native-name', 'test-login.oteryn.com', *ARGUMENTS)[0], 0)
 
+    def test_the_longest_name_still_fits_the_certificate_subject(self):
+        self.assertEqual(self.prepare(*ARGUMENTS, 'a.' * 31 + 'ab')[0], 0)
+
     def test_half_a_pair_or_an_unsafe_directory_is_refused(self):
         self.assertEqual(self.prepare()[0], 0)
         tls = self.root / 'character-services-tls'
@@ -608,7 +675,11 @@ class PrepareTestHost(unittest.TestCase):
         with patch.object(self.host.os, 'geteuid', return_value=1000):
             self.assertEqual(self.prepare()[0], 1)
         self.assertEqual(self.prepare(*ARGUMENTS, PEERS[0])[0], 1)
-        for value in ('', '../x', 'Game', 'a/b', '.hidden', 'a..b', '-a', 'a b', 'a' * 64, 'a.' * 64 + 'a'):
+        # One name is one certificate subject, also across the server certificates.
+        self.assertEqual(self.prepare(*ARGUMENTS, ARGUMENTS[1])[0], 1)
+        self.assertEqual(self.prepare('--native-name', ARGUMENTS[1], *ARGUMENTS)[0], 1)
+        for value in ('', '../x', 'Game', 'a/b', '.hidden', 'a..b', '-a', 'a b', 'a' * 64, 'a.' * 64 + 'a',
+                      'a.' * 32 + 'a'):
             for arguments in ((*ARGUMENTS, value), ('--internal-name', value, 'peer')):
                 with self.subTest(arguments=arguments), self.assertRaises(SystemExit):
                     self.prepare(*arguments)

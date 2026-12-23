@@ -41,8 +41,10 @@ docker volume create oteryn-oracle-game_game_backup >/dev/null
 docker run --rm --network none \
     --mount type=volume,source=oteryn-oracle-game_game_backup,target=/var/lib/oteryn-postgres-backup \
     --entrypoint bash postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42 \
-    -ec 'install -d -o postgres -g postgres -m 0700 /var/lib/oteryn-postgres-backup/wal'
+    -ec 'install -d -o postgres -g postgres -m 0700 /var/lib/oteryn-postgres-backup/wal /var/lib/oteryn-postgres-backup/daily'
 "${compose[@]}" up -d --wait postgres
+# The init script runs only on a new database; an existing one gets the same roles here.
+python3 "$SCRIPT_DIR/prepare-game-db.py" ensure-roles
 game_sql() {
     "${compose[@]}" exec -T postgres gosu postgres psql -XqAt -v ON_ERROR_STOP=1 -d oteryn_game -c "$1"
 }
