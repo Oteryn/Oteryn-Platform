@@ -1010,6 +1010,12 @@ def require_distinct_identities(values):
         seen[identity.lower()] = key
 
 
+def require_authority(values, key):
+    """The portal's `authority_valid` rule; it rejects anything else without a clear error."""
+    if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[key]):
+        raise Refusal(f'character-services.env: invalid value for {key}')
+
+
 def require_character_creation(values):
     """Refuses creation switches that portal-rs would silently leave unavailable."""
     create, web = 'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED'
@@ -1031,9 +1037,8 @@ def require_character_creation(values):
             raise Refusal(f'character-services.env: {key} must be on for character creation')
     if values.get('OTERYN_LCFA_ENABLED', 'true') != 'true':
         raise Refusal('character-services.env: OTERYN_LCFA_ENABLED must be on for character creation')
-    for key in authorities:
-        if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[key]):
-            raise Refusal(f'character-services.env: invalid value for {key}')
+    for key in (*authorities, 'OTERYN_LCFA_SOURCE_AUTHORITY'):
+        require_authority(values, key)
     if values[authorities[0]] != values[authorities[1]]:
         raise Refusal(f'character-services.env: {authorities[0]} and {authorities[1]} must be equal')
     require_distinct_identities(values)
@@ -1108,8 +1113,8 @@ def store_profile(values):
         raise Refusal('character-services.env: OTERYN_LCFA_ENABLED must be on for the Store')
     if values.get('PORTAL_GAME_RESTORE_NOTICE_ENABLED') == 'true':
         require_character_keys(values, ('PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY',))
-    if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[STORE_AUTHORITY]):
-        raise Refusal(f'character-services.env: invalid value for {STORE_AUTHORITY}')
+    for key in (STORE_AUTHORITY, 'OTERYN_LCFA_SOURCE_AUTHORITY'):
+        require_authority(values, key)
     require_distinct_identities(values)
     kinds = store_kinds(values)
     catalogue = store_catalogue()
@@ -1166,6 +1171,8 @@ def read_host_file():
                       'tunnel and portal_image')
     if settings.get('portal_image', PORTAL_IMAGE) != PORTAL_IMAGE:
         raise Refusal(f'{HOST_FILE}: portal_image can only be "{PORTAL_IMAGE}"')
+    if 'portal_image' in settings:
+        require_test_host('portal_image')
     return settings
 
 
@@ -1725,8 +1732,15 @@ def dump_database(directory, sha):
     except (OSError, subprocess.SubprocessError):
         Path(temporary).unlink(missing_ok=True)
         raise Refusal('the kept database could not be dumped; no migration was run') from None
-    for old in sorted(dumps.glob('*.dump'))[:-DUMPS_KEPT]:
-        old.unlink()
+    saved = sorted(dumps.glob('*.dump'))
+    keep = saved[-DUMPS_KEPT:]
+    clean = [path for path in saved if not path.name.endswith('-partial.dump')]
+    # Failed migrations must not push out the dump that going back needs.
+    if clean and clean[-1] not in keep:
+        keep = [clean[-1], *keep[1:]]
+    for old in saved:
+        if old not in keep:
+            old.unlink()
 
 
 def migrate_kept_database(directory):
@@ -2142,10 +2156,10 @@ def retain(sha):
             if run(['docker', 'image', 'inspect', image], check=False).returncode == 0:
                 verify_image(image, old)
                 run(['docker', 'image', 'rm', '--no-prune', image])
-        if PORTAL_IMAGE in optional_text(directory / BUILD_EVIDENCE):
-            image = f'{PORTAL_IMAGE}:{old}'
-            if run(['docker', 'image', 'inspect', image], check=False).returncode == 0:
-                run(['docker', 'image', 'rm', '--no-prune', image])
+        # A deploy that failed after the pull leaves no evidence naming the image.
+        image = f'{PORTAL_IMAGE}:{old}'
+        if run(['docker', 'image', 'inspect', image], check=False).returncode == 0:
+            run(['docker', 'image', 'rm', '--no-prune', image])
         checkout = ROOT / 'src' / old
         if checkout.exists():
             shutil.rmtree(checkout)

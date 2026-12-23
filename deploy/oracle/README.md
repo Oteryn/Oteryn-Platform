@@ -1909,7 +1909,14 @@ cache. `limits` changes only the serving stack.
 
 `"portal_image": "ghcr.io/oteryn/oteryn-full-stack-portal"` in `host.json` makes a
 deploy of `<sha>` first pull `<that name>:<sha>` instead of building the portal. No
-other value is accepted. The image must carry the label
+other value is accepted.
+
+Setting it trusts everyone who can write to that GHCR package. The revision label is
+written by whoever publishes the image, so it does not show who built it or from what,
+and such an image runs with the portal's secrets. The key is for a test host; the
+deploy refuses it on the production host.
+
+The image must carry the label
 `org.opencontainers.image.revision=<sha>`, be a Linux image for the Docker host's
 architecture and pass `check-image`; otherwise the deploy is refused before anything is
 stopped. When there is no image to check, the deploy builds on the host. The
@@ -1954,7 +1961,8 @@ migration may take two hours; after that its container is removed and the deploy
 After a failed migration the next dumps keep the older build's name but can hold part
 of the newer schema. They end in `-partial.dump` until a migration succeeds; go back
 with the newest dump without that mark. The last seven dumps stay, partial ones
-included. Every retry of a deploy adds one, so copy a dump you may need to another
+included, and the newest dump without the mark is one of them however many partial
+ones follow it. Every retry of a deploy adds one, so copy a dump you may need to another
 place first. The deploy refuses before the teardown when the disk has less
 free space than the size of the volume plus 2 GB.
 
@@ -1963,22 +1971,38 @@ free space than the size of the volume plus 2 GB.
 An older image does not undo a migration, and it refuses a newer schema. Going back
 means restoring the dump that was taken before the newer build, and loses everything
 written since. The older SHA must again be the head of a `codex/*` or `staging/*`
-branch. The commands below erase the current database. Before `dropdb`, check that
-`$dump` names an existing file without `-partial` and keep a copy of it elsewhere:
+branch. The block below erases the current database; keep a copy of the dump
+elsewhere first. It runs in a subshell that stops at the first failure: before
+`dropdb` it refuses a missing or empty dump, a `-partial` dump unless you set
+`allow_partial=yes` on purpose, and a file `pg_restore` cannot list. Containers a
+failed deploy already removed are skipped. PostgreSQL has to be running, and a deploy
+that failed in the migration leaves it running. Restoring a `-partial` dump keeps the
+`migration-unfinished` mark, so later dumps of that database are still named `-partial`.
 
 ```sh
+(
+set -euo pipefail
 cd /opt/oteryn-staging
 dump=dumps/<UTC time>-<build>.dump
-test -s "$dump" && docker exec -i oteryn-staging-postgres-1 pg_restore --list < "$dump" >/dev/null
-docker stop oteryn-staging-portal-1 oteryn-staging-portal-public-1 \
-  oteryn-staging-worker-1 oteryn-staging-sample-feed-1
-# Warning: this erases the database. Stop here if a command above failed.
+allow_partial=no
+test -s "$dump"
+case $dump in *-partial.dump) test "$allow_partial" = yes ;; esac
+docker exec -i oteryn-staging-postgres-1 pg_restore --list < "$dump" >/dev/null
+for service in portal portal-public worker sample-feed; do
+  container=$(docker ps -aq --filter "name=^oteryn-staging-$service-1\$")
+  if [ -n "$container" ]; then docker stop "$container"; fi
+done
+# Warning: this erases the database.
 docker exec oteryn-staging-postgres-1 dropdb -U portal --force portal_e2e_staging
 docker exec oteryn-staging-postgres-1 createdb -U portal portal_e2e_staging
 docker exec -i oteryn-staging-postgres-1 pg_restore -U portal -d portal_e2e_staging \
   --exit-on-error --single-transaction < "$dump"
-rm -f migration-unfinished
+case $dump in
+  *-partial.dump) touch migration-unfinished ;;
+  *) rm -f migration-unfinished ;;
+esac
 python3 staging-deploy.py deploy <older full-sha> --deploy-only
+)
 ```
 
 The older build writes a dump of its own before it migrates. That dump still carries the

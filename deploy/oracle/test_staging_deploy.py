@@ -995,6 +995,17 @@ class StagingDeploy(unittest.TestCase):
                     self.build_published(host={'portal_image': value})
                 self.assertFalse(self.commands)
 
+    def test_portal_image_is_refused_on_the_production_host(self):
+        staging = self.staging
+        production = self.root / 'production-state'
+        production.mkdir()
+        with patch.object(staging, 'PRODUCTION_STATE', production):
+            with self.assertRaisesRegex(staging.Refusal, 'portal_image is for a test host'):
+                self.build_published(host={'portal_image': staging.PORTAL_IMAGE})
+            self.assertFalse(self.commands)
+            self.build_published(host={})
+            self.assertEqual(len(self.built()), 1)
+
     def test_deploy_summary_says_where_the_portal_image_came_from(self):
         staging = self.staging
         directory = self.root / 'run' / SHA
@@ -1042,8 +1053,7 @@ class StagingDeploy(unittest.TestCase):
             directory.mkdir(parents=True)
             (directory / 'status.json').write_text('{}')
             os.utime(directory / 'status.json', ns=(number, number))
-        (self.root / 'run' / heads[0] / staging.BUILD_EVIDENCE).write_text(
-            json.dumps({'source': staging.PORTAL_IMAGE}))
+        # No evidence names the published image: the pull can precede a failed deploy.
         removed = []
 
         def run(args, **kwargs):
@@ -1537,6 +1547,8 @@ class StagingDeploy(unittest.TestCase):
             ({create: None}, create), ({web: 'TRUE'}, web), ({create: '1'}, create),
             ({'OTERYN_LCFA_ENABLED': 'false'}, 'OTERYN_LCFA_ENABLED'),
             ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'staging-sample'}, 'OTERYN_LCFA_SOURCE_AUTHORITY'),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'hidden value'}, 'invalid value for OTERYN_LCFA'),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'a' * 129}, 'invalid value for OTERYN_LCFA'),
             ({'PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY': 'other-commands'}, 'must be equal'),
             ({'OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY': 'a b',
               'PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY': 'a b'}, 'invalid value'),
@@ -1810,6 +1822,8 @@ class StagingDeploy(unittest.TestCase):
             ({'OTERYN_LCFA_ENABLED': 'false'}, 'OTERYN_LCFA_ENABLED'),
             ({staging.STORE_AUTHORITY: 'hidden value'}, staging.STORE_AUTHORITY),
             ({staging.STORE_AUTHORITY: 'a' * 129}, staging.STORE_AUTHORITY),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'hidden value'}, 'OTERYN_LCFA_SOURCE_AUTHORITY'),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'hidden,value'}, 'OTERYN_LCFA_SOURCE_AUTHORITY'),
             ({store: 'hidden_value.invalid'}, store),
             ({premium: '-hidden.invalid'}, premium),
             ({store: '.'.join(['hidden'] * 40)}, store),
@@ -2304,6 +2318,74 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaisesRegex(staging.Refusal, '0700'):
             self.kept_deploy(sha='b' * 40)
         self.assertFalse(self.ran('migrate'))
+
+    def test_rotation_never_drops_the_newest_dump_without_partial(self):
+        staging = self.staging
+        self.kept_deploy(volume=False)
+        dumps = self.root / staging.DUMPS
+        dumps.mkdir(mode=0o700)
+        older, clean = '20250101T000000Z-aaaaaaaa.dump', '20250102T000000Z-aaaaaaaa.dump'
+        partial = [f'2025020{day}T000000Z-aaaaaaaa-partial.dump' for day in range(1, 8)]
+        for name in (older, clean, *partial):
+            (dumps / name).write_text('old')
+        (self.root / staging.MIGRATION_UNFINISHED).write_text('')
+        self.kept_deploy(sha='b' * 40)
+        names = sorted(path.name for path in dumps.iterdir())
+        self.assertEqual(len(names), staging.DUMPS_KEPT)
+        self.assertEqual(names[:-1], [clean, *partial[2:]])
+        self.assertTrue(names[-1].endswith('-partial.dump'))
+
+    def test_readme_restore_block_fails_closed(self):
+        readme = (HERE / 'README.md').read_text()
+        block = readme.split('### Going back to the previous build\n')[1]
+        block = block.split('```sh\n')[1].split('```\n')[0]
+        tools = self.root / 'tools'
+        tools.mkdir()
+        calls = self.root / 'calls'
+        for name in ('docker', 'python3'):
+            (tools / name).write_text(
+                '#!/bin/sh\necho "$0 $*" >> "$CALLS"\n'
+                'case "$*" in *"$FAIL"*) exit 1 ;; esac\n'
+                'case "$*" in "ps "*worker*) echo id-worker ;; esac\n')
+            (tools / name).chmod(0o755)
+        marker = self.root / 'migration-unfinished'
+
+        def restore(dump, content='dump', fail='never', partial='no'):
+            calls.write_text('')
+            marker.write_text('')
+            (self.root / 'x.dump').unlink(missing_ok=True)
+            if content is not None:
+                (self.root / dump).write_text(content)
+            script = (block.replace('/opt/oteryn-staging', str(self.root))
+                      .replace('dumps/<UTC time>-<build>.dump', dump)
+                      .replace('allow_partial=no', f'allow_partial={partial}')
+                      .replace('<older full-sha>', SHA))
+            result = subprocess.run(['bash', '-c', script], capture_output=True, env={
+                'PATH': f'{tools}:/usr/bin:/bin', 'CALLS': str(calls), 'FAIL': fail})
+            return result.returncode, calls.read_text()
+
+        # A container the failed deploy removed is skipped, an existing one stopped.
+        code, ran = restore('x.dump')
+        self.assertEqual(code, 0)
+        self.assertEqual([line for line in ran.splitlines() if ' stop ' in line],
+                         [f'{tools}/docker stop id-worker'])
+        self.assertIn('--deploy-only', ran)
+        self.assertFalse(marker.exists())
+        # A restored partial schema keeps the mark, so its dumps are not named clean.
+        self.assertEqual(restore('x-partial.dump', partial='yes')[0], 0)
+        self.assertTrue(marker.exists())
+        for case in ({'dump': 'absent.dump', 'content': None}, {'dump': 'x.dump', 'content': ''},
+                     {'dump': 'x-partial.dump'}, {'dump': 'x.dump', 'fail': '--list'},
+                     {'dump': 'x.dump', 'fail': 'stop id-worker'}):
+            with self.subTest(case=case):
+                code, ran = restore(**case)
+                self.assertNotEqual(code, 0)
+                self.assertNotIn('dropdb', ran)
+                self.assertTrue(marker.exists())
+        code, ran = restore('x.dump', fail='--exit-on-error')
+        self.assertNotEqual(code, 0)
+        self.assertNotIn('deploy', ran)
+        self.assertTrue(marker.exists())
 
     def test_kept_database_refusals_leave_the_serving_stack(self):
         staging = self.staging
@@ -3456,7 +3538,8 @@ class StagingDeploy(unittest.TestCase):
             staging.retain(heads[-1])
         images = [staging.image_tag(heads[0], target) for target in ('runtime', 'browser', 'builder')]
         commands = [entry.args[0] for entry in command.call_args_list]
-        self.assertEqual([item[-1] for item in commands if 'rm' in item], images)
+        self.assertEqual([item[-1] for item in commands if 'rm' in item],
+                         [*images, f'{staging.PORTAL_IMAGE}:{heads[0]}'])
         self.assertEqual(verify.call_args_list, [call(image, heads[0]) for image in images])
         self.assertEqual(sorted(p.name for p in (self.root / 'src').iterdir()), heads[1:])
         self.assert_isolated(commands)
