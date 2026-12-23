@@ -1,7 +1,8 @@
 //! Command, receipt and sequence state. A command is `requested` until the relay
 //! first asks for it; only then is it given the next sequence and signed, so a
 //! command nobody collects consumes nothing. A signed command stays `pending`,
-//! and keeps its sequence, until its receipt arrives or staff withdraw it. One
+//! and keeps its sequence, until its receipt arrives, staff withdraw it, or a late
+//! receipt consumes its number. One
 //! command per host is open at a time, and every writer holds the host row.
 //! Writers that also need accounts and the role fence take those first.
 use super::{
@@ -225,7 +226,8 @@ struct Open {
 /// Close an unanswered signed command once the host can no longer be working on
 /// it. The sequence is not consumed: an envelope the host never admitted is
 /// refused after its lifetime, so the next command reuses the number. A receipt
-/// that arrives later is still recorded.
+/// that arrives later is still recorded; [`pending`] asks for it if the command
+/// reusing the number goes unanswered too.
 pub async fn withdraw(
     pool: &PgPool,
     authority: &dyn MutationCheck,
@@ -271,9 +273,39 @@ pub async fn withdraw(
     Ok(())
 }
 
+/// Once the open command `open_id` is past its lifetime, a withdrawn command
+/// signed with the same number may be what the host executed. Their envelopes
+/// take turns with the open one, least recently offered first; all are expired,
+/// so none can execute and each can only fetch its stored receipt. `None` while
+/// the open command can still be admitted.
+async fn offer_expired(
+    tx: &mut Transaction<'_, Postgres>,
+    open_id: &str,
+    at: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH due AS (
+           SELECT c.command_id,c.state,c.offered,c.requested_at
+             FROM admin_host_lifecycle_commands o
+             JOIN admin_host_lifecycle_commands c ON c.host_id=o.host_id AND c.seq=o.seq
+            WHERE o.command_id=$1 AND o.expires_at<=$2
+              AND c.state IN ('pending','withdrawn'))
+         UPDATE admin_host_lifecycle_commands
+            SET offered=(SELECT max(offered)+1 FROM due)
+          WHERE command_id=(SELECT command_id FROM due
+                  ORDER BY offered,state='pending',requested_at,command_id LIMIT 1)
+         RETURNING envelope",
+    )
+    .bind(open_id)
+    .bind(at)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 /// The open command's signed envelope, signing it on first collection. The same
-/// bytes are returned, also past their lifetime, until a receipt arrives or
-/// staff withdraw the command.
+/// bytes are returned, also past their lifetime, until a receipt arrives or the
+/// command is withdrawn. Past its lifetime it takes turns with the
+/// withdrawn envelopes of the same number (see [`offer_expired`]).
 pub async fn pending(pool: &PgPool, settings: &Settings) -> Result<Option<String>, Error> {
     let mut tx = pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
@@ -304,9 +336,10 @@ pub async fn pending(pool: &PgPool, settings: &Settings) -> Result<Option<String
         tx.commit().await?;
         return Ok(None);
     };
-    if open.envelope.is_some() {
+    if let Some(envelope) = open.envelope {
+        let offered = offer_expired(&mut tx, &open.command_id, at).await?;
         tx.commit().await?;
-        return Ok(open.envelope);
+        return Ok(Some(offered.unwrap_or(envelope)));
     }
     // A request made after the first read has no lock yet; the next poll signs it.
     if unsigned != Some(open.requester) {
@@ -497,6 +530,27 @@ pub async fn receive(pool: &PgPool, settings: &Settings, bytes: &[u8]) -> Result
         .bind(seq)
         .execute(&mut *tx)
         .await?;
+        // A command still open at a consumed number can only be refused. The
+        // receipt's own command is already final.
+        let stranded: Vec<String> = sqlx::query_scalar(
+            "UPDATE admin_host_lifecycle_commands SET state='withdrawn'
+              WHERE host_id=$1 AND state='pending' AND seq<=$2
+             RETURNING command_id",
+        )
+        .bind(&receipt.host_id)
+        .bind(seq)
+        .fetch_all(&mut *tx)
+        .await?;
+        for command_id in stranded {
+            record(
+                &mut tx,
+                None,
+                "admin.host.command.withdrawn",
+                &command_id,
+                json!({ "host_id": receipt.host_id, "consumed_by": receipt.command_id }),
+            )
+            .await?;
+        }
     }
     record(
         &mut tx,
@@ -545,15 +599,18 @@ pub async fn overview(pool: &PgPool, host_id: &str) -> Result<Overview, Error> {
     let at = now(&mut tx).await?;
     expire(&mut tx, host_id, at).await?;
     // Out-of-range times are dropped before the limit, so that one receipt with
-    // a future time cannot hide the reports that follow it.
+    // a future time cannot hide the reports that follow it. A time ahead of the
+    // receipt's own arrival stays wrong after the clock catches up with it.
     let observed: Option<(String, i64)> = sqlx::query_as(
         "SELECT state,recorded_at FROM admin_host_lifecycle_receipts
           WHERE host_id=$1 AND recorded_at BETWEEN $2 AND $3
+            AND recorded_at<=received_at+$4
           ORDER BY recorded_at DESC,received_at DESC LIMIT 1",
     )
     .bind(host_id)
     .bind(at - STATE_FRESH_SECONDS)
     .bind(at + CLOCK_SKEW_SECONDS)
+    .bind(CLOCK_SKEW_SECONDS)
     .fetch_optional(&mut *tx)
     .await?
     .map(|(state, recorded_at): (String, i64)| (state, at.saturating_sub(recorded_at).max(0)));

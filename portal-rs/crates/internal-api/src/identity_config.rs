@@ -20,8 +20,10 @@ pub fn analytics_ingest<T: AsRef<str>>(lookup: impl Fn(&str) -> Option<T>) -> bo
 
 /// An empty SAN is an unset placeholder only for disabled analytics ingest.
 /// A populated analytics SAN remains reserved for collision checks.
-/// An unusable host relay SAN reserves nothing: the host facility refuses
-/// itself, and the other purposes stay available.
+/// An unusable host relay SAN reserves nothing here. The composed binary's
+/// route check (`bin/oteryn-portal/src/game_routes.rs`) skips it only while the
+/// host facility is off; with the facility on it rejects the SAN and every
+/// `/internal/` route becomes invalid.
 pub fn single_san(
     key: &str,
     raw: &str,

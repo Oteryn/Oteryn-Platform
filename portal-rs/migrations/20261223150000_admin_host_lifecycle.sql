@@ -20,6 +20,8 @@ CREATE TABLE admin_host_lifecycle_commands (
     envelope text,
     request_digest text CHECK (request_digest ~ '^[0-9a-f]{64}$'),
     expires_at bigint,
+    -- Turn order among expired envelopes that share a sequence.
+    offered bigint NOT NULL DEFAULT 0,
     CHECK (verb <> 'start' OR step_up_at IS NOT NULL),
     CHECK (state <> 'pending' OR (seq IS NOT NULL AND envelope IS NOT NULL
         AND request_digest IS NOT NULL AND expires_at IS NOT NULL))

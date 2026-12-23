@@ -390,6 +390,47 @@ impl Db {
         )
     }
 
+    async fn state_of(&self, envelope: &Envelope) -> TestResult<String> {
+        Ok(sqlx::query_scalar(
+            "SELECT state FROM admin_host_lifecycle_commands WHERE command_id=$1",
+        )
+        .bind(&envelope.command_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn consumed(&self) -> TestResult<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT consumed_seq FROM admin_host_lifecycle_hosts")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn poll(&self, settings: &Settings) -> TestResult<String> {
+        Ok(store::pending(&self.pool, settings)
+            .await?
+            .ok_or("no command")?)
+    }
+
+    /// Sign a `status`, withdraw it unanswered and sign the next one, which
+    /// reuses its number. Returns both envelopes as served.
+    async fn withdraw_and_reuse(
+        &self,
+        settings: &Settings,
+        context: CheckContext,
+    ) -> TestResult<(String, String)> {
+        self.request(settings, context, STATUS, None).await?;
+        let first = self.poll(settings).await?;
+        let envelope: Envelope = serde_json::from_str(&first)?;
+        self.lapse().await?;
+        self.withdraw(settings, context, &envelope.command_id)
+            .await?;
+        self.request(settings, context, STATUS, None).await?;
+        let second = self.poll(settings).await?;
+        Ok((first, second))
+    }
+
     async fn latest_state(&self) -> TestResult<String> {
         Ok(sqlx::query_scalar(
             "SELECT state FROM admin_host_lifecycle_commands
@@ -895,6 +936,142 @@ async fn a_receipt_from_the_future_does_not_hide_the_reported_state() -> TestRes
         overview.observed.map(|(state, _)| state).as_deref(),
         Some("running")
     );
+
+    // A newer report that arrived before its own time stays ignored once the
+    // clock has caught up with it.
+    db.request(settings, admin, STATUS, None).await?;
+    let envelope = db.collect(settings).await?;
+    let body = receipt_at(
+        &envelope,
+        ReceiptStatus::Succeeded,
+        None,
+        SUPERVISOR_SEED,
+        HostState::Stopped,
+        envelope.not_before + 5,
+    )?;
+    store::receive(&db.pool, settings, body.as_bytes()).await?;
+    for (lead, expected) in [(31, "running"), (30, "stopped")] {
+        sqlx::query(
+            "UPDATE admin_host_lifecycle_receipts SET received_at=recorded_at-$2
+              WHERE command_id=$1",
+        )
+        .bind(&envelope.command_id)
+        .bind(i64::from(lead))
+        .execute(&db.pool)
+        .await?;
+        let overview = store::overview(&db.pool, &settings.host_id).await?;
+        assert_eq!(
+            overview.observed.map(|(state, _)| state).as_deref(),
+            Some(expected),
+            "{lead}"
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn a_withdrawn_command_takes_its_receipt_before_its_number_is_reused() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    db.request(settings, admin, STATUS, None).await?;
+    let envelope = db.collect(settings).await?;
+    db.lapse().await?;
+    db.withdraw(settings, admin, &envelope.command_id).await?;
+    assert!(store::pending(&db.pool, settings).await?.is_none());
+
+    let done = receipt(&envelope, ReceiptStatus::Succeeded, None, SUPERVISOR_SEED)?;
+    store::receive(&db.pool, settings, done.as_bytes()).await?;
+    assert_eq!(db.state_of(&envelope).await?, "final");
+    assert_eq!(db.consumed().await?, i64::try_from(envelope.seq)?);
+    db.request(settings, admin, STATUS, None).await?;
+    assert_eq!(db.collect(settings).await?.seq, envelope.seq + 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn a_withdrawn_envelope_is_offered_again_and_its_receipt_closes_the_next() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    let (first, second) = db.withdraw_and_reuse(settings, admin).await?;
+    let withdrawn: Envelope = serde_json::from_str(&first)?;
+    let open: Envelope = serde_json::from_str(&second)?;
+    assert_eq!(open.seq, withdrawn.seq);
+    // While the open command can still be admitted it is served alone.
+    assert_eq!(db.poll(settings).await?, second);
+
+    db.lapse().await?;
+    for expected in [&first, &second, &first, &second] {
+        assert_eq!(&db.poll(settings).await?, expected);
+    }
+
+    let done = receipt(&withdrawn, ReceiptStatus::Succeeded, None, SUPERVISOR_SEED)?;
+    store::receive(&db.pool, settings, done.as_bytes()).await?;
+    assert_eq!(db.state_of(&withdrawn).await?, "final");
+    assert_eq!(db.state_of(&open).await?, "withdrawn");
+    assert_eq!(db.consumed().await?, i64::try_from(withdrawn.seq)?);
+    // One withdrawal by staff, one of the stranded command.
+    assert_eq!(db.audit_count("admin.host.command.withdrawn").await?, 2);
+    let consumed_by: String = sqlx::query_scalar(
+        "SELECT after->>'consumed_by' FROM audit_log
+          WHERE action='admin.host.command.withdrawn' AND target=$1",
+    )
+    .bind(&open.command_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(consumed_by, withdrawn.command_id);
+    assert!(store::pending(&db.pool, settings).await?.is_none());
+
+    db.request(settings, admin, STATUS, None).await?;
+    let next = db.collect(settings).await?;
+    assert_eq!(next.seq, open.seq + 1);
+    // The closed command's receipt is still recorded and touches nothing else.
+    let refused = receipt(
+        &open,
+        ReceiptStatus::Rejected,
+        Some(HostError::Replay),
+        SUPERVISOR_SEED,
+    )?;
+    store::receive(&db.pool, settings, refused.as_bytes()).await?;
+    assert_eq!(db.state_of(&next).await?, "pending");
+    db.close().await
+}
+
+#[tokio::test]
+async fn the_next_commands_receipt_may_arrive_before_the_withdrawn_one() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    let (first, second) = db.withdraw_and_reuse(settings, admin).await?;
+    let withdrawn: Envelope = serde_json::from_str(&first)?;
+    let open: Envelope = serde_json::from_str(&second)?;
+
+    let refused = receipt(
+        &open,
+        ReceiptStatus::Rejected,
+        Some(HostError::Replay),
+        SUPERVISOR_SEED,
+    )?;
+    store::receive(&db.pool, settings, refused.as_bytes()).await?;
+    assert_eq!(db.consumed().await?, i64::try_from(withdrawn.seq)?);
+    let done = receipt(&withdrawn, ReceiptStatus::Succeeded, None, SUPERVISOR_SEED)?;
+    store::receive(&db.pool, settings, done.as_bytes()).await?;
+    assert_eq!(db.state_of(&withdrawn).await?, "final");
+    assert_eq!(db.state_of(&open).await?, "final");
+    assert_eq!(db.consumed().await?, i64::try_from(withdrawn.seq)?);
+    assert_eq!(db.audit_count("admin.host.command.withdrawn").await?, 1);
+    db.request(settings, admin, STATUS, None).await?;
+    assert_eq!(db.collect(settings).await?.seq, open.seq + 1);
     db.close().await
 }
 
