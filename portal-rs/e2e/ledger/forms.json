@@ -5238,7 +5238,21 @@
   },
   {
     "template": "templates/components/thais-header.html",
-    "line": 155,
+    "line": 154,
+    "action": "/{lang}/logout",
+    "method": "POST",
+    "route_pattern": "/{lang}/logout",
+    "crate": "identity",
+    "fields": [
+      "_csrf"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/components/thais-header.html",
+    "line": 158,
     "action": "/{lang}/logout",
     "method": "POST",
     "route_pattern": "/{lang}/logout",

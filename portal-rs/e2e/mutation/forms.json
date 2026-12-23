@@ -2859,7 +2859,19 @@
       ]
     },
     {
-      "source": "templates/components/thais-header.html:155",
+      "source": "templates/components/thais-header.html:154",
+      "ordinal": 1,
+      "action": "/{{ chrome.lang }}/logout",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/components/thais-header.html:158",
       "ordinal": 1,
       "action": "/{{ chrome.lang }}/logout",
       "actionVariants": [],
@@ -6033,7 +6045,7 @@
       "route": "/admin/audit-evidence",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:708",
+          "source": "crates/admin/src/web.rs:719",
           "handler": "crate::audit_evidence::export::"
         }
       ]
@@ -6153,7 +6165,7 @@
       "route": "/admin/console/players",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:594",
+          "source": "crates/admin/src/console/access.rs:603",
           "handler": "super::players::search::"
         }
       ]
@@ -6163,7 +6175,7 @@
       "route": "/admin/console/players/retry",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:598",
+          "source": "crates/admin/src/console/access.rs:607",
           "handler": "super::players::retry::"
         }
       ]
@@ -6370,7 +6382,7 @@
       "route": "/admin/incidents",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:712",
+          "source": "crates/admin/src/web.rs:723",
           "handler": "incidents::create::"
         }
       ]
@@ -6380,7 +6392,7 @@
       "route": "/admin/incidents/assign",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:717",
+          "source": "crates/admin/src/web.rs:728",
           "handler": "incidents::assign::"
         }
       ]
@@ -6390,7 +6402,7 @@
       "route": "/admin/mail-outbox/cancel",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:680",
+          "source": "crates/admin/src/web.rs:691",
           "handler": "crate::mail_ops::cancel::"
         }
       ]
@@ -6400,7 +6412,7 @@
       "route": "/admin/mail-outbox/retry",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:672",
+          "source": "crates/admin/src/web.rs:683",
           "handler": "crate::mail_ops::retry::"
         }
       ]
@@ -6410,7 +6422,7 @@
       "route": "/admin/mail-outbox/retry-kind",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:676",
+          "source": "crates/admin/src/web.rs:687",
           "handler": "crate::mail_ops::retry_kind::"
         }
       ]
@@ -6630,7 +6642,7 @@
       "route": "/admin/registration-policy",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:692",
+          "source": "crates/admin/src/web.rs:703",
           "handler": "registration_policy::save::"
         }
       ]
@@ -6640,7 +6652,7 @@
       "route": "/admin/registration-policy/confirm",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:696",
+          "source": "crates/admin/src/web.rs:707",
           "handler": "registration_policy::confirm::"
         }
       ]
@@ -6650,7 +6662,7 @@
       "route": "/admin/roles",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:667",
+          "source": "crates/admin/src/web.rs:678",
           "handler": "change::"
         }
       ]
@@ -6660,7 +6672,7 @@
       "route": "/admin/roles/invitations",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:684",
+          "source": "crates/admin/src/web.rs:695",
           "handler": "invitations::create::"
         }
       ]
@@ -6670,7 +6682,7 @@
       "route": "/admin/roles/invitations/{id}/revoke",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:688",
+          "source": "crates/admin/src/web.rs:699",
           "handler": "invitations::revoke::"
         }
       ]
@@ -6970,7 +6982,7 @@
       "route": "/console/agents",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:684",
+          "source": "crates/admin/src/console/mod.rs:686",
           "handler": "submit::"
         }
       ]
@@ -6980,7 +6992,7 @@
       "route": "/console/analytics-catalog",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:688",
+          "source": "crates/admin/src/console/mod.rs:690",
           "handler": "submit::"
         }
       ]
@@ -7070,7 +7082,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:668",
+          "source": "crates/admin/src/console/mod.rs:670",
           "handler": "submit::"
         }
       ]
@@ -7080,7 +7092,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:680",
+          "source": "crates/admin/src/console/mod.rs:682",
           "handler": "submit::"
         }
       ]
@@ -7230,7 +7242,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:676",
+          "source": "crates/admin/src/console/mod.rs:678",
           "handler": "submit::"
         }
       ]
@@ -7250,7 +7262,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:672",
+          "source": "crates/admin/src/console/mod.rs:674",
           "handler": "submit::"
         }
       ]

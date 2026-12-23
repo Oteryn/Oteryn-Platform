@@ -416,6 +416,8 @@ body.op-shell::before {
   cursor: pointer;
 }
 .om-fallback-account[open] { flex-basis: 100%; }
+.om-logout { margin: 0; }
+.om-logout > .om-login { min-height: 44px; background: none; font: inherit; font-weight: 700; cursor: pointer; }
 .om-fallback-account[open] > summary { width: fit-content; }
 .om-fallback-account .account-grid { margin-block: .75rem; }
 .om-interior .om-fallback-account .account-grid h3 { color: var(--gilt-light); }

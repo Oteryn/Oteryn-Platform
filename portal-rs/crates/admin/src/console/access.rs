@@ -25,6 +25,8 @@ pub enum Error {
     Conflict,
     Retryable(uuid::Uuid, super::QueryStatus, String),
     SanctionsUnavailable,
+    /// The query is queued or running in Game; no verified result exists yet.
+    Waiting,
     Unavailable,
     Read(super::GameReadError, &'static str),
 }
@@ -33,6 +35,7 @@ impl Error {
         match error {
             super::Error::Read(error) => Self::Read(error, lang),
             super::Error::RetryConflict => Self::Conflict,
+            super::Error::Waiting => Self::Waiting,
             super::Error::Retryable(request, status, world) => {
                 Self::Retryable(request, status, world)
             }
@@ -46,9 +49,10 @@ impl IntoResponse for Error {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::BadInput => StatusCode::BAD_REQUEST,
             Self::Conflict => StatusCode::CONFLICT,
-            Self::Unavailable | Self::SanctionsUnavailable | Self::Retryable(..) => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::Unavailable
+            | Self::SanctionsUnavailable
+            | Self::Waiting
+            | Self::Retryable(..) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Read(error, lang) => {
                 return super::locale::error_page(lang, error.status(), tr(lang, error.key()));
             }
@@ -107,7 +111,8 @@ fn contact_lost(
 /// Every call rechecks current authoritative permissions. `advertised` is true only
 /// for a unique owning agent, live heartbeat/poll <30s, and operation version 1.
 /// Results must be verified, correlated to this actor/input, unexpired and bounded.
-/// None means unavailable, never an empty successful response. No raw result JSON
+/// None means unavailable, never an empty successful response. `Error::Waiting`
+/// means the query was admitted and Game has not answered it yet. No raw result JSON
 /// or unfiltered free-text secrets may be passed to these presentation types.
 pub trait Backend: Clone + Send + Sync + 'static {
     /// The configured adapter can present request-bound approval reviews.
@@ -379,9 +384,13 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         operation: &'static str,
         request: uuid::Uuid,
     ) -> Result<(), Error> {
-        self.player_query(actor, input, operation, Some(request))
-            .await?;
-        Ok(())
+        match self
+            .player_query(actor, input, operation, Some(request))
+            .await
+        {
+            Ok(_) | Err(Error::Waiting) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn ledger(
@@ -579,7 +588,7 @@ where
     for (path, permission, area) in [
         ("/admin/console/players", Permission::Access, "players"),
         ("/admin/console/audit", Permission::Access, "audit"),
-        ("/admin/console/access", Permission::ManageRoles, "access"),
+        ("/admin/console/access", Permission::Access, "access"),
         (
             "/admin/console/approvals",
             super::approvals::PERMISSION,
@@ -604,6 +613,24 @@ where
             _ => Router::new().route(path, get(page::<B>)),
         }
         .with_state(state.clone());
+        if area == "access" {
+            // Role managers and Game staff share this page. The guard decides, so
+            // a refusal is audited like every other panel refusal.
+            routes = routes.merge(crate::web::guarded_any_with(
+                page,
+                pool.clone(),
+                panel.clone(),
+                identity.clone(),
+                crate::rbac::Authorizer::new(pool.clone(), accounts.clone()).with_game_flags(
+                    crate::rbac::GamePermissionFlags {
+                        enabled: flags.console,
+                        deploy: false,
+                    },
+                ),
+                &[Permission::ManageRoles, Permission::GameOpsRead],
+            ));
+            continue;
+        }
         routes = routes.merge(crate::web::guarded(
             page,
             pool.clone(),
@@ -702,6 +729,8 @@ pub(crate) struct Page {
     pub audit_rows: Option<super::audit::Rows>,
     pub source: String,
     pub sections: Vec<Section>,
+    /// Section titles whose Game query is still being answered.
+    pub(super) waiting: Vec<&'static str>,
     pub audit_diff: Option<super::audit::DiffLabels>,
 
     pub next_page_label: String,
@@ -765,6 +794,7 @@ impl Page {
             audit_rows: None,
             source: tr(lang, "source"),
             sections: vec![],
+            waiting: vec![],
             audit_diff: None,
 
             next_page_label: tr(lang, "next-page"),
@@ -861,10 +891,12 @@ impl Page {
                     identifier: None,
                     text: tr(
                         self.lang,
-                        if other.is_none() {
-                            "unavailable"
-                        } else {
+                        if other.is_some() {
                             "empty"
+                        } else if self.waiting.contains(&title) {
+                            "waiting"
+                        } else {
+                            "unavailable"
                         },
                     ),
                     changes: vec![],
@@ -926,11 +958,64 @@ pub(crate) async fn page<B: Backend>(
     headers: axum::http::HeaderMap,
     Query(input): Query<Locale>,
 ) -> Result<Response, Error> {
-    state.check(actor, Permission::ManageRoles.as_str()).await?;
+    let manages_roles = state.check(actor, "admin.roles.manage").await.is_ok();
+    if !manages_roles {
+        state.check(actor, "game.ops.read").await?;
+    }
     let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
+    let mut page = Page::new(lang, "access");
+    if manages_roles {
+        platform_access(&state, actor, &mut page).await?;
+    }
+    let backend = state.backend.for_navigation(session, &headers);
+    let policy = if backend.permitted(actor, "game.ops.read").await
+        && backend.advertised("admin.policy.get").await
+    {
+        match backend.policy(actor).await {
+            Err(Error::Waiting) => {
+                page.waiting.push("policy");
+                None
+            }
+            other => other?,
+        }
+    } else {
+        None
+    };
+    page.game_section(
+        "policy",
+        policy.as_ref().map(|snapshot| {
+            snapshot
+                .rows
+                .iter()
+                .map(|p| format!("{} · {} · {}", p.operation, p.minimum_risk, p.permission))
+                .collect()
+        }),
+        None,
+        policy
+            .as_ref()
+            .map(|snapshot| (snapshot.observed_at.as_str(), false)),
+    );
+    super::record_console_view(
+        &state.pool,
+        actor,
+        uuid::Uuid::now_v7(),
+        "access",
+        serde_json::json!({"policy": policy.is_some(), "platform": manages_roles}),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    page.response()
+}
+
+/// Roles, signing keys and agents: only for staff who may manage roles.
+async fn platform_access<B: Backend>(
+    state: &Console<B>,
+    actor: CheckContext,
+    page: &mut Page,
+) -> Result<(), Error> {
+    let lang = page.lang;
     let roles: Vec<(String,String)> = sqlx::query_as("SELECT r.key, COALESCE(rp.permission,'') FROM roles r LEFT JOIN role_permissions rp ON rp.role_id = r.id ORDER BY r.key, rp.permission LIMIT 1000").fetch_all(&state.pool).await?;
     let metadata = state.backend.access().await?;
-    let mut page = Page::new(lang, "access");
     if state.backend.approval_review() {
         page.show_approvals();
     }
@@ -1036,38 +1121,7 @@ pub(crate) async fn page<B: Backend>(
                 .collect()
         }),
     );
-    let backend = state.backend.for_navigation(session, &headers);
-    let policy = if backend.permitted(actor, "game.ops.read").await
-        && backend.advertised("admin.policy.get").await
-    {
-        backend.policy(actor).await?
-    } else {
-        None
-    };
-    page.game_section(
-        "policy",
-        policy.as_ref().map(|snapshot| {
-            snapshot
-                .rows
-                .iter()
-                .map(|p| format!("{} · {} · {}", p.operation, p.minimum_risk, p.permission))
-                .collect()
-        }),
-        None,
-        policy
-            .as_ref()
-            .map(|snapshot| (snapshot.observed_at.as_str(), false)),
-    );
-    super::record_console_view(
-        &state.pool,
-        actor,
-        uuid::Uuid::now_v7(),
-        "access",
-        serde_json::json!({"policy": policy.is_some()}),
-    )
-    .await
-    .map_err(|_| Error::Unavailable)?;
-    page.response()
+    Ok(())
 }
 
 pub(super) async fn audit_view(

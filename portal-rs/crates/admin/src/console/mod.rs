@@ -148,6 +148,8 @@ pub enum Error {
     Retryable(Uuid, QueryStatus, String),
     #[error("Game read refused")]
     Read(GameReadError),
+    #[error("query is waiting for its Game result")]
+    Waiting,
     #[error("channel unavailable")]
     Unavailable,
     #[error("storage unavailable")]

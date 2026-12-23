@@ -131,8 +131,8 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
   });
   const lang = info.project.metadata.locale;
   const copy = lang === 'en'
-    ? { player: 'Players', source: 'Game agent · observed at', unavailable: 'Unavailable', inventory: 'Inventory', sanctions: 'Sanctions', activeSanction: 'Warning · Active', inactiveSanction: 'Notation · Inactive', rejected: 'Query rejected' }
-    : { player: 'Gracze', source: 'Agent gry · czas obserwacji', unavailable: 'Niedostępne', inventory: 'Ekwipunek', sanctions: 'Kary', activeSanction: 'Ostrzeżenie · Aktywna', inactiveSanction: 'Adnotacja · Nieaktywna', rejected: 'Zapytanie odrzucone' };
+    ? { player: 'Players', source: 'Game agent · observed at', unavailable: 'Unavailable', waiting: 'Waiting for data from the game. Refresh the page in a few seconds.', inventory: 'Inventory', sanctions: 'Sanctions', activeSanction: 'Warning · Active', inactiveSanction: 'Notation · Inactive', rejected: 'Query rejected' }
+    : { player: 'Gracze', source: 'Agent gry · czas obserwacji', unavailable: 'Niedostępne', waiting: 'Czekam na dane z gry. Odśwież stronę za kilka sekund.', inventory: 'Ekwipunek', sanctions: 'Kary', activeSanction: 'Ostrzeżenie · Aktywna', inactiveSanction: 'Adnotacja · Nieaktywna', rejected: 'Zapytanie odrzucone' };
   const agent = adminAgent(setup);
   const options = {baseURL: setup.origin, locale: lang, viewport: info.project.use.viewport};
   const manager = await browser.newContext(options);
@@ -204,6 +204,7 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
     const found = await agent.poll(3);
     expect(found).toHaveLength(1);
     expectRequest(found[0], 'player.search', gm.accountId, null, {limit: 100, name_prefix: fields.q});
+    await expect(page.getByText(copy.waiting, {exact: true})).toHaveCount(1);
     await expect(page.getByText(copy.unavailable, {exact: true}).first()).toBeVisible();
     await agent.answer(found[0], 'success');
     expect((await page.reload()).status()).toBe(200);
@@ -230,6 +231,8 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
     const dossier = await agent.poll(3);
     expect(dossier).toHaveLength(1);
     expectRequest(dossier[0], 'player.character.get', gm.accountId, characterId);
+    await expect(page.getByText(copy.waiting, {exact: true})).toHaveCount(3);
+    await expect(page.getByText(copy.unavailable, {exact: true})).toHaveCount(0);
     await agent.answer(dossier[0], 'success');
     expect((await page.reload()).status()).toBe(200);
     await expect(page.locator('main > h1 + p')).toContainText(dossier[0].request_id);
@@ -300,7 +303,7 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
       [mismatch[0].request_id])).toEqual([]);
     const rejectedProjection = await page.reload();
     expect(rejectedProjection.status()).toBe(200);
-    await expect(page.getByText(copy.unavailable, {exact: true}).first()).toBeVisible();
+    await expect(page.getByText(copy.waiting, {exact: true}).first()).toBeVisible();
     expect(await rejectedProjection.text()).not.toContain(characterName);
     expect(await query("SELECT id FROM audit_log WHERE request_id=$1 AND outcome='succeeded'",
       [mismatch[0].request_id])).toEqual([]);

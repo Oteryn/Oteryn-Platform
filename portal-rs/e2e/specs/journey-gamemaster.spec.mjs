@@ -86,12 +86,17 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
 
     await test.step('GM cannot request Platform administration pages', async () => {
       for (const path of [
-        '/admin/roles', '/admin/console/access', '/admin/console/approvals',
+        '/admin/roles', '/admin/console/approvals',
         '/admin/world', '/admin/news', '/admin/pages', '/admin/events',
         '/admin/media', '/admin/wiki', '/admin/moderation/enforcement', `/admin/${lang}/bazaar`,
       ]) {
         expect.soft((await get(path)).status(), path).toBe(403);
       }
+      const access = await get(`/admin/console/access?lang=${lang}`);
+      expect(access.status()).toBe(200);
+      const html = await access.text();
+      expect(html).toContain(['Polityka gry', 'Game policy'][language]);
+      expect(html).not.toContain('security_admin: ');
     });
 
     const tokens = await test.step('Enter the staff panel and obtain session-bound CSRF tokens', async () => {

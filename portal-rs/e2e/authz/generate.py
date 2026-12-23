@@ -784,9 +784,11 @@ def guard_for(files, file, url, method, permission, permissions):
                 result["actions"] = {action: command_permissions[variant] for action, variant in actions}
         if group == "admin/src/console/access.rs" and method == "get":
             area = path.rsplit("/", 1)[1]
-            if area in ("audit", "players"):
+            if area in ("access", "audit", "players"):
                 handler = files[f"crates/admin/src/console/{area}.rs"]
-                if area == "audit":
+                if area == "access":
+                    expression = section(handler, r"pub\(crate\) async fn page<(.*?)let lang =")
+                elif area == "audit":
                     expression = section(handler, r"pub\(crate\) async fn page(.*?)if !platform && !game")
                 else:
                     expression = section(handler, r"let can_search = (.*?)let lang =")
