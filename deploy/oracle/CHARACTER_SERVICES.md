@@ -246,8 +246,12 @@ These keys need `"sample_data": false` in [`host.json`](README.md#real-data-inst
 and are refused while the sample data is on. Each is optional, and a flag stays
 off unless this file or the test-host switches turn it on. An ingest flag needs
 the authority, the SAN and the Game mTLS listener; every other flag set to
-`true` needs the authority. The character watches also need the deaths ingest
-and `OTERYN_LCFA_SOURCE_AUTHORITY`. With `"sample_data": false`,
+`true` needs the authority. `PORTAL_GUILDS_ENABLED=true` and
+`PORTAL_HOUSES_SERVING_ENABLED=true` here also need
+`PORTAL_G4_PUBLIC_SERVING_QUALIFIED=true`; death pages have no key of their own and
+follow the same qualification. The character watches also need
+`PORTAL_DEATHS_V2_INGEST_ENABLED=true` and `OTERYN_LCFA_SOURCE_AUTHORITY`, and are
+refused if this file sets `OTERYN_LCFA_ENABLED` to anything but `true`. With `"sample_data": false`,
 `OTERYN_CHARACTER_SERVICES_ENABLED=true` or `OTERYN_LCFA_ENABLED=true` in this file
 also needs `OTERYN_LCFA_SOURCE_AUTHORITY`.
 
@@ -274,7 +278,7 @@ also needs `OTERYN_LCFA_SOURCE_AUTHORITY`.
 | `PORTAL_G4_ACHIEVEMENTS_SERVING_ENABLED` | Character achievements on pages | `true` or `false` | Owner |
 | `PORTAL_G4_EQUIPMENT_SERVING_ENABLED` | Character equipment on pages | `true` or `false` | Owner |
 | `PORTAL_G4_OUTFIT_SERVING_ENABLED` | Character outfit on pages | `true` or `false` | Owner |
-| `PORTAL_G4_PUBLIC_SERVING_QUALIFIED` | Public serving of the character families | `true` or `false` | Owner |
+| `PORTAL_G4_PUBLIC_SERVING_QUALIFIED` | Public serving of the guild, house, death and character family pages | `true` or `false` | Owner |
 | `PORTAL_WORLD_DAILY_PUBLIC_ENABLED` | Public daily world reports | `true` or `false` | Owner |
 | `PORTAL_STATS_WATCHES_ENABLED` | Character watches | `true` or `false` | Owner |
 | `PORTAL_STATS_WATCHES_G4_QUALIFIED` | Qualification of the watches | `true` or `false` | Owner |
@@ -292,6 +296,16 @@ publisher IDs and SANs (lowercase DNS names) and worlds are unique, IDs and epoc
 use lowercase letters, digits, `.`, `_` and `-`, `ruleset_id` and
 `content_profile_id` are `name:name`, and UUIDs are lowercase. The push replaces a
 pinned catalogue source, so this file accepts none of its settings.
+
+Before it stops anything, the deploy also refuses an enabled push when:
+
+- the deployed SHA has no world catalogue push;
+- the publisher of the primary world has the epoch `preproduction-unallocated`,
+  which the portal never activates;
+- `host.json` does not give `portal-public` at least 1g, for example
+  `"limits": {"portal-public": {"cpus": 0.1, "memory": "1g"}}`.
+
+Wiki entity pages answer "unavailable" until the first push activates.
 
 | Key | Holds | Format | Source |
 |---|---|---|---|

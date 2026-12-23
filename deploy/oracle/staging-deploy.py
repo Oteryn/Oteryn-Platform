@@ -357,6 +357,8 @@ TOTP_ACCOUNTS = {*STAFF, 'player-mfa@staging.invalid'}
 SAMPLE_SQL = 'deploy/oracle/staging-sample-data.sql'
 # The catalogue the portal compiles in; read at the deployed SHA.
 ADMIN_CATALOG = 'portal-rs/crates/admin/src/control/catalog.rs'
+CATALOG_MINIMUM_MEMORY_MB = 1024
+CATALOG_SOURCE = 'portal-rs/crates/world/src/catalog/push.rs'
 
 # Staging has no egress, so the breached-password check could never reach the
 # range API and registration and reset would fail closed (503). Every prefix is
@@ -1305,6 +1307,23 @@ def require_known_operations(directory, checkout, sha):
         raise admin_refusal(ADMIN_OPERATIONS, f'names operations this build does not have: {", ".join(unknown)}')
 
 
+def require_catalog_build(directory, checkout, sha):
+    """Refuses, before the teardown, a push that the build would not serve."""
+    overlay = directory / CHARACTER_COMPOSE
+    if not overlay.exists():
+        return
+    environment = json.loads(overlay.read_text())['services'].get('portal-public', {}).get('environment', {})
+    if environment.get(CATALOG_PUSH) != 'true':
+        return
+    try:
+        source = git(checkout, 'show', f'{sha}:{CATALOG_SOURCE}')
+    except subprocess.CalledProcessError:
+        source = ''
+    if CATALOG_PUSH not in source:
+        raise Refusal(f'character-services.env: {CATALOG_PUSH} is true, but this build has no world '
+                      'catalogue push; turn it off or deploy a build that has it')
+
+
 def admin_control(control, character, listener):
     """Adds the admin-agent transport to the staff portal, and only its flag to the worker."""
     enabled = control.get(ADMIN_CONTROL, 'false')
@@ -1396,9 +1415,18 @@ def require_public_projections(values, sample):
     for key in ('PORTAL_WORLD_DAILY_INGEST_ENABLED', 'PORTAL_WORLD_DAILY_PUBLIC_ENABLED'):
         if key in on and worlds is None:
             raise Refusal(f'character-services.env: {key} needs {WORLD_DAILY_WORLDS}')
+    for key in ('PORTAL_GUILDS_ENABLED', 'PORTAL_HOUSES_SERVING_ENABLED'):
+        # The portal serves no guild, house or death page without the qualification.
+        if key in on and 'PORTAL_G4_PUBLIC_SERVING_QUALIFIED' not in on:
+            raise Refusal(f'character-services.env: {key} needs PORTAL_G4_PUBLIC_SERVING_QUALIFIED=true')
     for key in ('PORTAL_STATS_WATCHES_ENABLED', 'PORTAL_STATS_WATCHES_G4_QUALIFIED'):
-        if key in on:
-            require_character_keys(values, ('PORTAL_DEATHS_V2_INGEST_ENABLED', 'OTERYN_LCFA_SOURCE_AUTHORITY'))
+        if key not in on:
+            continue
+        if 'PORTAL_DEATHS_V2_INGEST_ENABLED' not in on:
+            raise Refusal(f'character-services.env: {key} needs PORTAL_DEATHS_V2_INGEST_ENABLED=true')
+        if values.get('OTERYN_LCFA_ENABLED', 'true') != 'true':
+            raise Refusal(f'character-services.env: {key} needs OTERYN_LCFA_ENABLED=true')
+        require_character_keys(values, ('OTERYN_LCFA_SOURCE_AUTHORITY',))
 
 
 def require_catalog_publishers(raw, allow_unallocated):
@@ -1445,7 +1473,7 @@ def require_catalog_publishers(raw, allow_unallocated):
         if len(set(values)) != len(values):
             refuse(f'repeats a {key}')
     return ([entry['san'] for entry in publishers],
-            {world for entry in publishers for world in entry['worlds']})
+            {world: entry['authority_epoch'] for entry in publishers for world in entry['worlds']})
 
 
 def require_catalog_push(catalog, character):
@@ -1456,12 +1484,17 @@ def require_catalog_push(catalog, character):
         require_test_host(CATALOG_PUSH, 'character-services.env')
         require_character_keys(catalog, (CATALOG_PUBLISHERS, CATALOG_PRIMARY))
         require_character_keys(character, (CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES))
-    sans, worlds = [], set()
+    sans, worlds = [], {}
     if CATALOG_PUBLISHERS in catalog:
         sans, worlds = require_catalog_publishers(
             catalog[CATALOG_PUBLISHERS], catalog.get(CATALOG_UNALLOCATED) == 'true')
     if CATALOG_PRIMARY in catalog and catalog[CATALOG_PRIMARY] not in worlds:
         raise Refusal(f'character-services.env: {CATALOG_PRIMARY} must be a world of one {CATALOG_PUBLISHERS} entry')
+    if enabled and worlds[catalog[CATALOG_PRIMARY]] == 'preproduction-unallocated':
+        # The portal never activates it, so the publication would stay unavailable.
+        raise Refusal(f'character-services.env: the {CATALOG_PRIMARY} publisher has the authority_epoch '
+                      'preproduction-unallocated, which would keep the wiki at 503 for good; '
+                      'set an allocated epoch')
     size = catalog.get(CATALOG_MAX_BYTES)
     if size is not None and not (re.fullmatch(r'[1-9][0-9]{0,8}', size) and int(size) <= CATALOG_MAX_LIMIT):
         raise Refusal(f'character-services.env: {CATALOG_MAX_BYTES} must be from 1 to {CATALOG_MAX_LIMIT}')
@@ -1481,6 +1514,14 @@ def catalog_push(catalog, character, listener, agent_sans):
         # Compose interpolates "$" in an overlay.
         listener['services']['portal-public'].setdefault('environment', {}).update(
             {key: value.replace('$', '$$') for key, value in catalog.items()} | {CATALOG_PUBLICATION: 'true'})
+
+
+def require_catalog_memory(limits):
+    """A publication is held in memory; the default limit of portal-public is too small."""
+    size = MEMORY_RE.fullmatch(limits.get('portal-public', {}).get('memory', ''))
+    if not size or int(size[1]) * (1024 if size[2] == 'g' else 1) < CATALOG_MINIMUM_MEMORY_MB:
+        raise Refusal(f'character-services.env: {CATALOG_PUSH} needs at least 1g for portal-public; set '
+                      f'"limits": {{"portal-public": {{"cpus": 0.1, "memory": "1g"}}}} in {HOST_FILE}')
 
 
 def store_kinds(values):
@@ -1703,7 +1744,8 @@ def private_json(name, create=None):
 def database_state():
     state = private_json(DATABASE_STATE)
     if state is not None and (
-            not isinstance(state, dict) or state.keys() != {'state', 'sha', 'catalogue'}
+            not isinstance(state, dict) or state.keys() - {'data'} != {'state', 'sha', 'catalogue'}
+            or state.get('data', 'sample') not in ('sample', 'real')
             or state['state'] not in ('pending', 'complete')
             or not isinstance(state['sha'], str) or not SHA_RE.fullmatch(state['sha'])
             or not isinstance(state['catalogue'], (str, type(None)))):
@@ -1711,9 +1753,9 @@ def database_state():
     return state
 
 
-def write_database_state(state, sha, catalogue):
+def write_database_state(state, sha, catalogue, data):
     with tempfile.NamedTemporaryFile(mode='w', dir=ROOT, delete=False) as stream:
-        json.dump({'state': state, 'sha': sha, 'catalogue': catalogue}, stream)
+        json.dump({'state': state, 'sha': sha, 'catalogue': catalogue, 'data': data}, stream)
         stream.write('\n')
         stream.flush()
         os.fsync(stream.fileno())
@@ -1804,6 +1846,8 @@ def configure(directory, sha):
         host_tunnel(listener)
     agent_sans = admin_control(control, character, listener)
     catalog_push(catalog, character, listener, agent_sans)
+    if catalog.get(CATALOG_PUSH) == 'true':
+        require_catalog_memory(limits)
     store, catalogue, store_status = store_profile(character)
     write(directory / STORE_STATUS, store_status + '\n')
     catalogue_path = directory / STORE_CATALOG
@@ -2185,7 +2229,7 @@ SAMPLE_REMOVAL = (
     ('account_character_feed', """UPDATE account_character_feed SET highest_epoch = NULL, watermark_epoch = NULL,
             source_authority = NULL, complete_through = NULL, observed_at = NULL, updated_at = now()
         WHERE id = 1 AND (source_authority = 'staging-sample' OR (source_authority IS NULL
-            AND highest_epoch IS NOT NULL AND NOT EXISTS (SELECT 1 FROM account_character_snapshots)))"""),
+            AND highest_epoch = '1' AND NOT EXISTS (SELECT 1 FROM account_character_snapshots)))"""),
     ('sanctions', 'DELETE FROM sanctions WHERE id = v_sanction'),
     ('collection_cards', 'DELETE FROM collection_cards WHERE id = ANY(v_cards)'),
     # Absence hides an entry. A key that real content also has keeps its row.
@@ -2234,6 +2278,16 @@ SAMPLE_BLOCKERS = (
     ('support_character_enforcement_decisions.sanction_id',
      'SELECT count(*) FROM support_character_enforcement_decisions WHERE sanction_id = v_sanction'),
     ('collection_decks.cards', 'SELECT count(*) FROM collection_decks WHERE cards && v_cards'),
+    ('support_appeal_workflows.sanction_id',
+     'SELECT count(*) FROM support_appeal_workflows WHERE sanction_id = v_sanction'),
+    ('stats_watches.target_id',
+     'SELECT count(*) FROM stats_watches WHERE target_id = ANY(v_characters || v_guilds)'),
+    ('pd_scoped_reminders.character_id',
+     'SELECT count(*) FROM pd_scoped_reminders WHERE character_id = ANY(v_characters)'),
+    ('collection_decks.character_id',
+     'SELECT count(*) FROM collection_decks WHERE character_id = ANY(v_characters)'),
+    ('collection_battles.character_id',
+     'SELECT count(*) FROM collection_battles WHERE character_id = ANY(v_characters)'),
 )
 
 
@@ -2357,7 +2411,7 @@ def remove_sample_data(apply):
             print('Dry run: nothing changed. Run again with --apply to remove these rows.')
             return 0
         # Checks the free space for the dump.
-        installed_database(True)
+        installed_database(True, False)
         # A stack deployed for real data has no sample feed to stop.
         stopped = ('worker',) if (directory / REAL_DATA).exists() else ('sample-feed', 'worker')
         restart = stopped
@@ -2368,6 +2422,7 @@ def remove_sample_data(apply):
                 dump_database(directory, state['sha'])
                 run_sample_removal(directory, True)
                 restart = ('worker',)
+                write_database_state('complete', state['sha'], state['catalogue'], 'real')
             finally:
                 compose(directory, 'start', *restart)
         except subprocess.SubprocessError:
@@ -2401,7 +2456,7 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql, *, prepar
         replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared)
 
 
-def installed_database(keep):
+def installed_database(keep, sample):
     """Returns the state of a finished kept database, or None for a fresh one.
     Runs before the teardown and refuses whatever could lose or orphan rows."""
     state = database_state()
@@ -2418,6 +2473,9 @@ def installed_database(keep):
     if state['state'] == 'pending':
         # That installation never served, so nobody wrote to it.
         return None
+    if sample and state.get('data') == 'real':
+        raise Refusal(f'{HOST_FILE}: sample_data is true, but the kept database holds real data '
+                      f'(installed or cleaned without samples); keep "sample_data": false')
     source = Path(run(['docker', 'volume', 'inspect', '--format', '{{.Mountpoint}}', DATABASE_VOLUME],
                       output=True).strip())
     if not source.is_absolute() or not source.is_dir():
@@ -2488,9 +2546,11 @@ def migrate_kept_database(directory):
 
 def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared):
     keep = (prepared / KEEP_DATABASE).exists()
-    installed = installed_database(keep)
-    current = ROOT / 'run' / 'current'
     sample = not (prepared / REAL_DATA).exists()
+    installed = installed_database(keep, sample)
+    # A property of the database: only a fresh install or the removal changes it.
+    data = installed.get('data', 'sample') if installed else ('sample' if sample else 'real')
+    current = ROOT / 'run' / 'current'
     current.unlink(missing_ok=True)
     # Tear down optional services even when their host configuration was removed.
     compose(prepared, 'down', '--remove-orphans', '--timeout', '15',
@@ -2505,7 +2565,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     write(directory / 'tunnel-profile', 'enabled\n' if tunnel else 'disabled\n')
     if keep and not installed:
         # Until this says complete, a later deploy starts over with a new volume.
-        write_database_state('pending', sha, None)
+        write_database_state('pending', sha, None, data)
     for suffix in ('data', 'trust', 'mail_tls', 'browser_tls'):
         if suffix == 'data' and installed:
             continue
@@ -2522,7 +2582,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
         write(unfinished, f'{sha}\n')
         sync_directory(ROOT)
         migrate_kept_database(directory)
-        write_database_state('complete', sha, installed['catalogue'])
+        write_database_state('complete', sha, installed['catalogue'], data)
     # A fresh volume has nothing left over from an earlier migration.
     unfinished.unlink(missing_ok=True)
     oneoff = ('run', '--rm', '--no-deps', '-T', 'portal')
@@ -2550,7 +2610,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     if profile.get('x-game-lcfa'):
         compose(directory, *STAGING_PSQL, data=GAME_LCFA_HANDOFF)
     if keep:
-        write_database_state('complete', sha, digest or (installed or {}).get('catalogue'))
+        write_database_state('complete', sha, digest or (installed or {}).get('catalogue'), data)
     services = ['portal', 'portal-public', 'worker', 'ingress', *(['sample-feed'] if sample else [])]
     profiles = tunnel.copy()
     listeners = [name for name in ('character-services', 'staging-gateway')
@@ -2981,6 +3041,7 @@ def deploy(directory, sha, spec, crates, lock, attempt=None):
             prepared = Path(temporary)
             smtp_password, test_password, accounts, sensitive = configure(prepared, sha)
             require_known_operations(prepared, checkout, sha)
+            require_catalog_build(prepared, checkout, sha)
             summary.extend(optional_text(prepared / STORE_STATUS).splitlines())
             replace_stack(directory, sha, smtp_password, accounts, sample_sql, prepared=prepared)
         outcome = 'passed'

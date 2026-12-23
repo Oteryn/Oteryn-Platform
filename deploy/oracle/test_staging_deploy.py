@@ -1,5 +1,6 @@
 """Exercise the staging host boundary without building a portal or touching Oracle."""
 import hashlib
+import contextlib
 import fcntl
 import importlib.util
 import io
@@ -2263,7 +2264,7 @@ class StagingDeploy(unittest.TestCase):
 
     def test_kept_database_refuses_new_account_credentials(self):
         staging = self.staging
-        staging.write_database_state('complete', SHA, None)
+        staging.write_database_state('complete', SHA, None, 'sample')
         with self.host_file({'keep_database': True}), self.assertRaisesRegex(staging.Refusal, 'test-accounts.json'):
             staging.configure(self.root, SHA)
         self.assertFalse((self.root / 'test-accounts.json').exists())
@@ -2322,7 +2323,7 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaises(staging.Refusal):
             self.kept_deploy(volume=False, fail='store-catalog', catalogue='{}')
         self.assertTrue(self.ran('seed_accounts'))
-        self.assertEqual(staging.database_state(), {'state': 'pending', 'sha': SHA, 'catalogue': None})
+        self.assertEqual(staging.database_state(), {'state': 'pending', 'sha': SHA, 'catalogue': None, 'data': 'sample'})
         # The half-seeded volume is dropped, not migrated, dumped or served.
         self.kept_deploy(volume=True, catalogue='{}')
         self.assertEqual(self.removed_volumes(), ['data', 'trust', 'mail_tls', 'browser_tls'])
@@ -2330,7 +2331,7 @@ class StagingDeploy(unittest.TestCase):
         for word in ('seed_accounts', 'store-catalog', staging.REGISTRATION_POLICY, b'sample SQL'):
             self.assertEqual(len(self.ran(word)), 1, word)
         self.assertEqual(staging.database_state(), {
-            'state': 'complete', 'sha': SHA, 'catalogue': hashlib.sha256(b'{}').hexdigest()})
+            'state': 'complete', 'sha': SHA, 'catalogue': hashlib.sha256(b'{}').hexdigest(), 'data': 'sample'})
         self.assertEqual(stat.S_IMODE((self.root / staging.DATABASE_STATE).stat().st_mode), 0o600)
 
     def test_later_deploy_dumps_then_migrates_and_never_seeds_over_users(self):
@@ -2366,7 +2367,7 @@ class StagingDeploy(unittest.TestCase):
         newer = 'b' * 40
         with self.assertRaises(subprocess.CalledProcessError):
             self.kept_deploy(sha=newer, fail='migrate')
-        self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': SHA, 'catalogue': None})
+        self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': SHA, 'catalogue': None, 'data': 'sample'})
         dumps = self.root / staging.DUMPS
 
         def partial():
@@ -2382,7 +2383,7 @@ class StagingDeploy(unittest.TestCase):
         # A failure after the migration leaves the newer schema and its name.
         with self.assertRaises(subprocess.CalledProcessError):
             self.kept_deploy(sha=newer, fail='install-legal-pages')
-        self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': newer, 'catalogue': None})
+        self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': newer, 'catalogue': None, 'data': 'sample'})
         # That migration succeeded, so the next dump carries no mark.
         self.assertFalse((self.root / staging.MIGRATION_UNFINISHED).exists())
         for path in dumps.iterdir():
@@ -2437,7 +2438,7 @@ class StagingDeploy(unittest.TestCase):
             self.assertFalse(self.ran('migrate'))
             self.assertNotIn('data', self.removed_volumes())
             self.assertEqual(sorted(path.name for path in dumps.iterdir()), old)
-            self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': SHA, 'catalogue': None})
+            self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': SHA, 'catalogue': None, 'data': 'sample'})
         self.kept_deploy(sha='b' * 40)
         names = sorted(path.name for path in dumps.iterdir())
         self.assertEqual(len(names), staging.DUMPS_KEPT)
@@ -4023,7 +4024,7 @@ class StagingDeploy(unittest.TestCase):
                 self.configure_store({key: 'true'})
 
     def test_real_data_names_no_sample_authority_in_any_rendered_file(self):
-        with self.real_data():
+        with self.real_data(), self.roomy():
             self.configure_store({**self.projection_values(), **self.catalog_values()})
         rendered = [path for path in self.root.iterdir()
                     if path.suffix in ('.env', '.json') and path.name != 'character-services.env']
@@ -4052,6 +4053,85 @@ class StagingDeploy(unittest.TestCase):
                 self.assertEqual(staging.main(argv), 0)
             remove.assert_called_once_with(apply)
 
+    def test_the_sample_seeds_no_blocker_table(self):
+        seeded = set(re.findall(r'INSERT INTO\s+(\w+)', (HERE / 'staging-sample-data.sql').read_text()))
+        self.assertIn('collection_cards', seeded)
+        for name, _ in self.staging.SAMPLE_BLOCKERS:
+            if name != 'player_reports.sanction_id':
+                self.assertNotIn(name.split('.')[0], seeded, name)
+        removal = self.staging.sample_removal_sql(True).decode()
+        for name, query in self.staging.SAMPLE_BLOCKERS:
+            self.assertIn(f'v_total := ({query});', removal, name)
+
+    def test_the_feed_fence_is_reset_only_at_the_sample_epoch(self):
+        statement = dict(self.staging.SAMPLE_REMOVAL)['account_character_feed']
+        self.assertIn("source_authority IS NULL\n            AND highest_epoch = '1' AND NOT EXISTS", statement)
+
+    def test_the_guide_names_the_rows_that_block_for_good(self):
+        text = ' '.join((HERE / 'README.md').read_text().split())
+        for words in ('party posts marked removed', 'incidents or maintenance on a sample world',
+                      'party reports', 'PvP set grants', 'collection battles', 'character reminders',
+                      'appeals of the sample sanction', 'The supported way out is a fresh database'):
+            self.assertIn(words, text)
+
+    def test_the_data_mode_stays_with_the_database(self):
+        staging = self.staging
+        real = self.root / 'run' / SHA / '.prepare' / staging.REAL_DATA
+
+        def deploy(without_samples, **kwargs):
+            real.parent.mkdir(parents=True, exist_ok=True)
+            real.unlink(missing_ok=True)
+            if without_samples:
+                real.write_text('')
+            return self.kept_deploy(**kwargs)
+
+        # A first install records its mode.
+        deploy(True, volume=False)
+        self.assertEqual(staging.database_state()['data'], 'real')
+        with self.assertRaisesRegex(staging.Refusal, 'sample_data is true'):
+            deploy(False)
+        self.assertEqual(staging.database_state()['data'], 'real')
+        # Turning the samples off does not clean an installed database.
+        deploy(False, volume=False)
+        self.assertEqual(staging.database_state()['data'], 'sample')
+        deploy(True)
+        self.assertEqual(staging.database_state()['data'], 'sample')
+        deploy(False)
+        # A file written before the field existed means sample.
+        (self.root / staging.DATABASE_STATE).write_text(
+            json.dumps({'state': 'complete', 'sha': SHA, 'catalogue': None}))
+        deploy(False)
+        self.assertEqual(staging.database_state()['data'], 'sample')
+        # A dropped volume holds nothing to protect.
+        staging.write_database_state('complete', SHA, None, 'real')
+        deploy(False, volume=False)
+        self.assertEqual(staging.database_state()['data'], 'sample')
+
+    def test_a_refused_data_mode_stops_nothing(self):
+        staging = self.staging
+        staging.write_database_state('complete', SHA, None, 'real')
+        directory = self.root / 'run' / SHA
+        (directory / '.prepare').mkdir(parents=True, exist_ok=True)
+        (directory / '.prepare' / staging.KEEP_DATABASE).write_text('')
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(args)
+            return f'{self.root}\n' if '{{.Mountpoint}}' in args else 'oteryn-staging_data\n'
+
+        with patch.object(staging, 'run', side_effect=run), self.assertRaisesRegex(staging.Refusal, 'real data'):
+            staging.replace_live_stack(directory, SHA, 'x', {}, b'', {}, directory / '.prepare')
+        self.assertFalse([args for args in calls if 'down' in args or 'rm' in args])
+
+    def test_only_an_applied_removal_records_real_data(self):
+        staging = self.staging
+        for apply, report, mode in ((False, (), 'sample'), (True, ['blocked pd_party_posts'], 'sample'),
+                                    (True, (), 'real')):
+            (self.root / staging.DATABASE_STATE).unlink(missing_ok=True)
+            with contextlib.suppress(staging.Refusal):
+                self.removal(apply, report)
+            self.assertEqual(staging.database_state()['data'], mode, (apply, report))
+
     def test_the_removal_names_only_tables_and_columns_of_the_migrations(self):
         staging = self.staging
         columns = {}
@@ -4060,6 +4140,8 @@ class StagingDeploy(unittest.TestCase):
             for table, body in re.findall(r'CREATE TABLE (?:IF NOT EXISTS )?(\w+)\s*\((.*?)\n\)', sql, re.S):
                 columns.setdefault(table, set()).update(re.findall(r'(?:^|,)\s*([a-z_]+)\s+[a-z]',
                                                                    body, re.M))
+            for table, other in re.findall(r'CREATE TABLE (\w+)\s*\(\s*LIKE (\w+)', sql):
+                columns.setdefault(table, set()).update(columns[other])
             for table, body in re.findall(r'ALTER TABLE (?:ONLY )?(\w+)([^;]*)', sql):
                 columns.setdefault(table, set()).update(re.findall(r'ADD COLUMN (?:IF NOT EXISTS )?(\w+)', body))
         words = {'delete', 'from', 'where', 'or', 'and', 'not', 'exists', 'select', 'count', 'update', 'set', 'any',
@@ -4106,6 +4188,18 @@ class StagingDeploy(unittest.TestCase):
             ({'PORTAL_WORLD_DAILY_WORLDS': '019a0000-0000-7001-8000-000000000001'}, 'real world'),
             ({'PORTAL_WORLD_DAILY_WORLDS': f'{self.REAL_WORLD},{self.REAL_WORLD}'}, 'real world'),
             (watches, 'OTERYN_LCFA_SOURCE_AUTHORITY'),
+            ({'PORTAL_GUILDS_ENABLED': 'true'}, 'PORTAL_G4_PUBLIC_SERVING_QUALIFIED'),
+            ({'PORTAL_HOUSES_SERVING_ENABLED': 'true'}, 'PORTAL_G4_PUBLIC_SERVING_QUALIFIED'),
+            ({'PORTAL_HOUSES_SERVING_ENABLED': 'true', 'PORTAL_G4_PUBLIC_SERVING_QUALIFIED': 'false'},
+             'PORTAL_G4_PUBLIC_SERVING_QUALIFIED'),
+            ({'PORTAL_STATS_WATCHES_ENABLED': 'true', 'PORTAL_DEATHS_V2_INGEST_ENABLED': 'false'},
+             'PORTAL_DEATHS_V2_INGEST_ENABLED=true'),
+            ({'PORTAL_STATS_WATCHES_G4_QUALIFIED': 'true', 'PORTAL_DEATHS_V2_INGEST_ENABLED': None},
+             'PORTAL_DEATHS_V2_INGEST_ENABLED=true'),
+            ({'PORTAL_STATS_WATCHES_ENABLED': 'true', 'OTERYN_LCFA_ENABLED': 'false'},
+             'OTERYN_LCFA_ENABLED=true'),
+            ({'PORTAL_STATS_WATCHES_ENABLED': 'true', 'OTERYN_LCFA_ENABLED': 'TRUE'},
+             'OTERYN_LCFA_ENABLED=true'),
         )
         for changes, message in cases:
             values = {**self.projection_values(), **changes}
@@ -4113,15 +4207,76 @@ class StagingDeploy(unittest.TestCase):
             with self.real_data(), self.assertRaisesRegex(staging.Refusal, message, msg=changes):
                 self.configure_store(values)
 
+    def test_qualified_guild_and_house_serving_is_accepted(self):
+        # Death pages have no key in this file, so no rule names one.
+        self.assertNotIn('PORTAL_DEATHS_ENABLED', self.staging.CHARACTER_KEYS)
+        with self.real_data():
+            self.configure_store({**self.projection_values(), 'PORTAL_GUILDS_ENABLED': 'true',
+                                  'PORTAL_HOUSES_SERVING_ENABLED': 'true',
+                                  'PORTAL_G4_PUBLIC_SERVING_QUALIFIED': 'true'})
+
     def test_projection_keys_are_names_the_portal_reads(self):
         source = ''.join(path.read_text() for path in (HERE.parents[1] / 'portal-rs/crates').rglob('*.rs'))
         for key in self.staging.PROJECTION_KEYS:
             self.assertIn(key, source)
 
+    @contextlib.contextmanager
+    def roomy(self, memory='1g'):
+        """A host file whose portal-public limit can take a publication."""
+        limits = {'portal-public': {'cpus': 1, 'memory': memory}}
+        with patch.object(self.staging, 'host_settings', return_value=(False, limits, False, False)):
+            yield
+
+    def test_catalog_push_needs_a_gigabyte_for_portal_public(self):
+        staging = self.staging
+        with self.assertRaisesRegex(staging.Refusal, r'"portal-public".*"cpus": 0\.1, "memory": "1g".*host\.json'):
+            self.configure_store(self.catalog_values())
+        for memory in ('1023m', '512m'):
+            with self.roomy(memory), self.assertRaisesRegex(staging.Refusal, 'at least 1g', msg=memory):
+                self.configure_store(self.catalog_values())
+        for memory in ('1g', '1024m', '4g'):
+            with self.roomy(memory):
+                self.configure_store(self.catalog_values())
+        # Off: the default limit will do.
+        self.configure_store({**self.catalog_values(), staging.CATALOG_PUSH: 'false'})
+
+    def test_catalog_push_needs_a_build_that_has_it(self):
+        staging = self.staging
+        overlay = self.root / staging.CHARACTER_COMPOSE
+        overlay.write_text(json.dumps({'services': {'portal-public': {'environment': {
+            staging.CATALOG_PUSH: 'true'}}}}))
+        missing = subprocess.CalledProcessError(128, ['git'])
+        for result in ({'side_effect': missing}, {'return_value': 'const OTHER: &str = "x";'}):
+            with patch.object(staging, 'git', **result), \
+                    self.assertRaisesRegex(staging.Refusal, f'{staging.CATALOG_PUSH}.*no world'):
+                staging.require_catalog_build(self.root, self.root, SHA)
+        with patch.object(staging, 'git', return_value=f'"{staging.CATALOG_PUSH}"') as git:
+            staging.require_catalog_build(self.root, self.root, SHA)
+        git.assert_called_once_with(self.root, 'show', f'{SHA}:{staging.CATALOG_SOURCE}')
+        overlay.write_text(json.dumps({'services': {}}))
+        with patch.object(staging, 'git', side_effect=missing):
+            staging.require_catalog_build(self.root, self.root, SHA)
+        deploy = (HERE / 'staging-deploy.py').read_text()
+        self.assertLess(deploy.index('require_catalog_build(prepared, checkout, sha)'),
+                        deploy.rindex('replace_stack(directory, sha, smtp_password'))
+
+    def test_catalog_keys_are_names_the_portal_reads(self):
+        root = HERE.parents[1]
+        if not (root / self.staging.CATALOG_SOURCE).exists():
+            self.skipTest('this portal source has no world catalogue push')
+        source = ''.join(path.read_text() for path in (root / 'portal-rs/crates').rglob('*.rs'))
+        for key in (*self.staging.CATALOG_KEYS, self.staging.CATALOG_PUBLICATION):
+            self.assertIn(f'"{key}"', source)
+
+    def test_the_catalogue_push_limits_are_documented(self):
+        text = ' '.join((HERE / 'CHARACTER_SERVICES.md').read_text().split())
+        self.assertIn('answer "unavailable" until the first push activates', text)
+        self.assertIn('at least 1g', text)
+
     def test_catalog_push_reaches_portal_public_only(self):
         staging = self.staging
         for sample in (True, False):
-            with patch.object(staging, 'host_sample_data', return_value=sample):
+            with patch.object(staging, 'host_sample_data', return_value=sample), self.roomy():
                 *_, sensitive = self.configure_store(self.catalog_values())
             services = json.loads((self.root / staging.CHARACTER_COMPOSE).read_text())['services']
             self.assertEqual({name for name, service in services.items()
@@ -4170,18 +4325,28 @@ class StagingDeploy(unittest.TestCase):
         for changes in cases:
             values = {**self.catalog_values(), **changes}
             values = {key: value for key, value in values.items() if value is not None}
-            with self.assertRaises(staging.Refusal, msg=changes):
+            with self.roomy(), self.assertRaises(staging.Refusal, msg=changes):
                 self.configure_store(values)
         # One certificate name is one identity.
-        with self.real_data(), self.assertRaisesRegex(staging.Refusal, 'repeats an identity'):
+        with self.real_data(), self.roomy(), \
+                self.assertRaisesRegex(staging.Refusal, 'repeats an identity'):
             self.configure_store({**self.projection_values(),
                                   **self.catalog_values(san='projections.fixture.invalid')})
 
-    def test_an_unallocated_epoch_needs_the_allow_key(self):
+    def test_an_unallocated_epoch_is_never_the_primary_one(self):
         staging = self.staging
         values = {**self.catalog_values(authority_epoch='preproduction-unallocated'),
                   staging.CATALOG_UNALLOCATED: 'true'}
-        self.configure_store(values)
+        with self.roomy(), self.assertRaisesRegex(staging.Refusal, 'wiki at 503 for good'):
+            self.configure_store(values)
+        first = json.loads(self.catalog_values()['OTERYN_WORLD_CATALOG_PUBLISHERS'])[0]
+        second = {**first, 'publisher_id': 'second', 'san': 'second.fixture.invalid',
+                  'worlds': ['01982222-2222-7222-8222-222222222222'],
+                  'authority_epoch': 'preproduction-unallocated'}
+        values = {**self.catalog_values(), 'OTERYN_WORLD_CATALOG_PUBLISHERS': json.dumps([first, second]),
+                  staging.CATALOG_UNALLOCATED: 'true'}
+        with self.roomy():
+            self.configure_store(values)
         services = json.loads((self.root / staging.CHARACTER_COMPOSE).read_text())['services']
         self.assertEqual(services['portal-public']['environment'][staging.CATALOG_UNALLOCATED], 'true')
 
@@ -4192,19 +4357,21 @@ class StagingDeploy(unittest.TestCase):
         names = [f'OTERYN_WORLD_CATALOG_{name}' for name in (
             'FILE', 'SOURCE_REVISION', 'AUTHORITY_EPOCH', 'RULESET_ID', 'PROFILE_ID', 'SNAPSHOT_ID',
             'SHA256', 'URL')]
-        self.configure_store(self.catalog_values())
+        with self.roomy():
+            self.configure_store(self.catalog_values())
         for filename in ('portal.env', 'public.env', 'worker.env', staging.CHARACTER_COMPOSE):
             text = (self.root / filename).read_text()
             for name in names:
                 self.assertNotRegex(text, rf'{name}\b', filename)
         for name in names:
-            with self.assertRaisesRegex(staging.Refusal, name, msg=name):
+            with self.roomy(), self.assertRaisesRegex(staging.Refusal, name, msg=name):
                 self.configure_store({**self.catalog_values(), name: 'x'})
 
     def test_catalog_push_is_refused_on_a_production_host(self):
         self.staging.PRODUCTION_STATE.mkdir(parents=True)
-        with self.assertRaisesRegex(self.staging.Refusal,
-                                    'character-services.env: OTERYN_WORLD_CATALOG_PUSH_ENABLED'):
+        with self.roomy(), self.assertRaisesRegex(
+                self.staging.Refusal,
+                'character-services.env: OTERYN_WORLD_CATALOG_PUSH_ENABLED.*production'):
             self.configure_store(self.catalog_values())
 
     def test_real_data_stack_loads_no_sample_and_starts_no_sample_feed(self):

@@ -1985,12 +1985,27 @@ from them. Accounts, staff, wallets, orders and what people created stay. The sa
 premium history is immutable and stays (`kept`). If something people made refers to a
 sample world or another row that would go, nothing is removed and the command names
 it (`blocked <table or column>`); remove that reference in the portal and run it
-again. A sample catalogue version that is still referred to stays, inactive
+again.
+
+Some finished rows stay in the database and can block the removal for good: party
+posts marked removed, incidents or maintenance on a sample world, party reports, PvP
+set grants, collection battles and character reminders of a sample character, and
+appeals of the sample sanction. Nothing is removed then. The supported way out is a fresh database:
+set `"sample_data": false`, remove the containers that use the data
+volume, remove the volume (`oteryn-staging_data`) and deploy. Its accounts and everything else in it are lost.
+A sample catalogue version that is still referred to stays, inactive
 (`hidden`). The command is refused on the production host, without `keep_database`,
 while a migration is unfinished and, with `--apply`, while `sample_data` is `true`.
 To go back, restore the dump as in
 [Going back to the previous build](#going-back-to-the-previous-build) with the current
-SHA, and remove `sample_data` from `host.json`.
+SHA, and remove `sample_data` from `host.json`. The restored dump holds sample data
+again. Before you run the restore block, which ends with a deploy, make both edits:
+`host.json`, and remove the `data` field from `database-state.json`.
+
+`database-state.json` records whether the kept database holds `sample` or `real` data
+(a file without the field means `sample`). A first install sets it, and
+`remove-sample-data --apply` changes it to `real`. A deploy refuses, before it stops
+anything, `sample_data` `true` on a kept database that holds real data.
 
 ### Keeping the database
 
