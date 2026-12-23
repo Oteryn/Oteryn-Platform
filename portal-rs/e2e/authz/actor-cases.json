@@ -261,7 +261,7 @@
     "path": "/admin/audit-evidence",
     "status": 200,
     "expectation": "route-expectations.json#/471",
-    "source": "crates/admin/src/web.rs:708"
+    "source": "crates/admin/src/web.rs:719"
   },
   {
     "actor": "platform_admin",
@@ -269,7 +269,7 @@
     "path": "/admin/audit-evidence",
     "status": 200,
     "expectation": "route-expectations.json#/471",
-    "source": "crates/admin/src/web.rs:708"
+    "source": "crates/admin/src/web.rs:719"
   },
   {
     "actor": "platform_admin",
@@ -517,7 +517,7 @@
     "path": "/admin/incidents",
     "status": 200,
     "expectation": "route-expectations.json#/472",
-    "source": "crates/admin/src/web.rs:712"
+    "source": "crates/admin/src/web.rs:723"
   },
   {
     "actor": "platform_admin",
@@ -525,7 +525,7 @@
     "path": "/admin/incidents",
     "status": 200,
     "expectation": "route-expectations.json#/472",
-    "source": "crates/admin/src/web.rs:712"
+    "source": "crates/admin/src/web.rs:723"
   },
   {
     "actor": "platform_admin",
@@ -533,7 +533,7 @@
     "path": "/admin/mail-outbox",
     "status": 200,
     "expectation": "route-expectations.json#/464",
-    "source": "crates/admin/src/web.rs:670"
+    "source": "crates/admin/src/web.rs:681"
   },
   {
     "actor": "platform_admin",
@@ -541,7 +541,7 @@
     "path": "/admin/mail-outbox",
     "status": 200,
     "expectation": "route-expectations.json#/464",
-    "source": "crates/admin/src/web.rs:670"
+    "source": "crates/admin/src/web.rs:681"
   },
   {
     "actor": "security_admin",
@@ -757,7 +757,7 @@
     "path": "/admin/native-login",
     "status": 200,
     "expectation": "route-expectations.json#/465",
-    "source": "crates/admin/src/web.rs:671"
+    "source": "crates/admin/src/web.rs:682"
   },
   {
     "actor": "platform_admin",
@@ -765,7 +765,7 @@
     "path": "/admin/native-login",
     "status": 200,
     "expectation": "route-expectations.json#/465",
-    "source": "crates/admin/src/web.rs:671"
+    "source": "crates/admin/src/web.rs:682"
   },
   {
     "actor": "platform_admin",
@@ -1125,7 +1125,7 @@
     "path": "/admin/public-projections",
     "status": 200,
     "expectation": "route-expectations.json#/470",
-    "source": "crates/admin/src/web.rs:707"
+    "source": "crates/admin/src/web.rs:718"
   },
   {
     "actor": "platform_admin",
@@ -1133,7 +1133,7 @@
     "path": "/admin/public-projections",
     "status": 200,
     "expectation": "route-expectations.json#/470",
-    "source": "crates/admin/src/web.rs:707"
+    "source": "crates/admin/src/web.rs:718"
   },
   {
     "actor": "platform_admin",

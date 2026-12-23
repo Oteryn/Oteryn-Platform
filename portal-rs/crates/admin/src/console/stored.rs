@@ -1018,17 +1018,25 @@ impl StoredChannel {
                         request.status,
                         control::Status::Accepted | control::Status::InProgress
                     ) {
-                        return Err(Error::Waiting);
+                        // Accepted work never expires locally. Past its window an
+                        // answer is no longer expected, so stop promising one.
+                        return if request.expires_at > OffsetDateTime::now_utc() {
+                            Err(Error::Waiting)
+                        } else {
+                            Ok(None)
+                        };
                     }
                 }
             }
         }
         let refused = admission.retry.is_none()
             && request.as_ref().is_some_and(|request| {
-                matches!(
-                    request.status,
-                    control::Status::Rejected | control::Status::Failed
-                )
+                match request.status {
+                    control::Status::Rejected | control::Status::Failed => true,
+                    // A stored answer that did not verify is a fault, not a wait.
+                    control::Status::Succeeded => request.expires_at > OffsetDateTime::now_utc(),
+                    _ => false,
+                }
             });
         let pending = request.as_ref().is_some_and(|request| {
             request.expires_at > OffsetDateTime::now_utc()

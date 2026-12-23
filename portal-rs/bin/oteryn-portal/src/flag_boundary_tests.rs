@@ -1155,7 +1155,11 @@ mod flag_boundary {
                     | "game_operator"
                     | "game_support"
             );
+            let denials = "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='admin.access.denied' AND target='/admin/console/access'";
+            let before: i64 = sqlx::query_scalar(denials).bind(staff).fetch_one(pool).await?;
             let response = exchange(address, None, "GET", "/admin/console/access").await?;
+            let after: i64 = sqlx::query_scalar(denials).bind(staff).fetch_one(pool).await?;
+            assert_eq!(after - before, i64::from(!reads_policy), "{role} audited refusal");
             assert_eq!(
                 response.split_whitespace().nth(1),
                 Some(if reads_policy { "200" } else { "403" }),

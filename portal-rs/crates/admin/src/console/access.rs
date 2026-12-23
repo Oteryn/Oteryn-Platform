@@ -613,6 +613,24 @@ where
             _ => Router::new().route(path, get(page::<B>)),
         }
         .with_state(state.clone());
+        if area == "access" {
+            // Role managers and Game staff share this page. The guard decides, so
+            // a refusal is audited like every other panel refusal.
+            routes = routes.merge(crate::web::guarded_any_with(
+                page,
+                pool.clone(),
+                panel.clone(),
+                identity.clone(),
+                crate::rbac::Authorizer::new(pool.clone(), accounts.clone()).with_game_flags(
+                    crate::rbac::GamePermissionFlags {
+                        enabled: flags.console,
+                        deploy: false,
+                    },
+                ),
+                &[Permission::ManageRoles, Permission::GameOpsRead],
+            ));
+            continue;
+        }
         routes = routes.merge(crate::web::guarded(
             page,
             pool.clone(),
@@ -982,7 +1000,7 @@ pub(crate) async fn page<B: Backend>(
         actor,
         uuid::Uuid::now_v7(),
         "access",
-        serde_json::json!({"policy": policy.is_some()}),
+        serde_json::json!({"policy": policy.is_some(), "platform": manages_roles}),
     )
     .await
     .map_err(|_| Error::Unavailable)?;

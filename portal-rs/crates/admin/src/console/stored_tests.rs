@@ -2198,12 +2198,29 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
         answer_with_status(&internal, &agent_key, old.clone(), Value::Null, status).await?;
         let html = browser_get(&reads, &cookie, path).await?;
         assert!(!html.contains("/admin/console/players/retry"));
+        assert!(html.contains(&access::tr("en", "waiting")));
         assert_eq!(
             reads.clone().oneshot(post_retry("")?).await?.status(),
             StatusCode::CONFLICT
         );
         assert!(poll(&internal).await?.is_empty());
     }
+    // Work accepted but never finished stops promising an answer after its window.
+    let window = "UPDATE admin_control_requests SET issued_at=issued_at+$2*interval '1 hour',expires_at=expires_at+$2*interval '1 hour' WHERE request_id=$1";
+    sqlx::query(window)
+        .bind(old.request_id)
+        .bind(-1)
+        .execute(&pool)
+        .await?;
+    let html = browser_get(&reads, &cookie, path).await?;
+    assert!(!html.contains(&access::tr("en", "waiting")));
+    assert!(html.contains("Unavailable"));
+    assert!(poll(&internal).await?.is_empty());
+    sqlx::query(window)
+        .bind(old.request_id)
+        .bind(1)
+        .execute(&pool)
+        .await?;
 
     let response = internal.clone().oneshot(agent_request("hello", json!({
         "agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),

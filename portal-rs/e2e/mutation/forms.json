@@ -6045,7 +6045,7 @@
       "route": "/admin/audit-evidence",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:708",
+          "source": "crates/admin/src/web.rs:719",
           "handler": "crate::audit_evidence::export::"
         }
       ]
@@ -6382,7 +6382,7 @@
       "route": "/admin/incidents",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:712",
+          "source": "crates/admin/src/web.rs:723",
           "handler": "incidents::create::"
         }
       ]
@@ -6392,7 +6392,7 @@
       "route": "/admin/incidents/assign",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:717",
+          "source": "crates/admin/src/web.rs:728",
           "handler": "incidents::assign::"
         }
       ]
@@ -6402,7 +6402,7 @@
       "route": "/admin/mail-outbox/cancel",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:680",
+          "source": "crates/admin/src/web.rs:691",
           "handler": "crate::mail_ops::cancel::"
         }
       ]
@@ -6412,7 +6412,7 @@
       "route": "/admin/mail-outbox/retry",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:672",
+          "source": "crates/admin/src/web.rs:683",
           "handler": "crate::mail_ops::retry::"
         }
       ]
@@ -6422,7 +6422,7 @@
       "route": "/admin/mail-outbox/retry-kind",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:676",
+          "source": "crates/admin/src/web.rs:687",
           "handler": "crate::mail_ops::retry_kind::"
         }
       ]
@@ -6642,7 +6642,7 @@
       "route": "/admin/registration-policy",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:692",
+          "source": "crates/admin/src/web.rs:703",
           "handler": "registration_policy::save::"
         }
       ]
@@ -6652,7 +6652,7 @@
       "route": "/admin/registration-policy/confirm",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:696",
+          "source": "crates/admin/src/web.rs:707",
           "handler": "registration_policy::confirm::"
         }
       ]
@@ -6662,7 +6662,7 @@
       "route": "/admin/roles",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:667",
+          "source": "crates/admin/src/web.rs:678",
           "handler": "change::"
         }
       ]
@@ -6672,7 +6672,7 @@
       "route": "/admin/roles/invitations",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:684",
+          "source": "crates/admin/src/web.rs:695",
           "handler": "invitations::create::"
         }
       ]
@@ -6682,7 +6682,7 @@
       "route": "/admin/roles/invitations/{id}/revoke",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:688",
+          "source": "crates/admin/src/web.rs:699",
           "handler": "invitations::revoke::"
         }
       ]
