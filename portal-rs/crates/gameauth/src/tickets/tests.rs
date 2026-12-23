@@ -112,15 +112,24 @@ async fn only_the_bearer_check_without_a_write_skips_the_durable_commit()
     let Some(db) = crate::runtime::tests::Database::new().await? else {
         return Ok(());
     };
-    let normal: String = sqlx::query_scalar("SHOW synchronous_commit")
-        .fetch_one(&db.pool)
+    // One connection whose normal commits are durable, as in production.
+    let pool = db
+        .pool
+        .options()
+        .clone()
+        .max_connections(1)
+        .connect_with(
+            (*db.pool.connect_options())
+                .clone()
+                .options([("synchronous_commit", "on")]),
+        )
         .await?;
     let authority = Arc::new(CommitSettings::default());
     let settings = Settings {
         enabled: true,
         nonproduction: true,
     };
-    let tickets = Tickets::new(db.pool.clone(), settings, authority.clone());
+    let tickets = Tickets::new(pool.clone(), settings, authority.clone());
     assert_eq!(tickets.account("bearer").await, Err(Error::Unauthorized));
     assert!(matches!(
         tickets.issue("bearer").await,
@@ -128,7 +137,8 @@ async fn only_the_bearer_check_without_a_write_skips_the_durable_commit()
     ));
     assert_eq!(
         *authority.0.lock().map_err(|error| error.to_string())?,
-        [(false, "off".to_owned()), (true, normal)]
+        [(false, "off".to_owned()), (true, "on".to_owned())]
     );
+    pool.close().await;
     db.close().await
 }
