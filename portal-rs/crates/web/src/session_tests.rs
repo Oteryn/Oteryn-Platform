@@ -2314,7 +2314,7 @@ async fn first_native_login_starts_its_guest_session_in_one_write() -> TestResul
         let token = session_token(&session).await?;
         let row: (serde_json::Value, serde_json::Value, bool, bool) = sqlx::query_as(
             "SELECT data-'native_login_attempts',
-                    data->'native_login_attempts'->0 - 'proof' - 'proof_expires',
+                    (data->'native_login_attempts'->0) - 'proof' - 'proof_expires',
                     jsonb_array_length(data->'native_login_attempts')=1,
                     data->'native_login_attempts'->0->>'proof' IS NOT NULL
              FROM web_sessions WHERE id_hash=$1",
