@@ -937,3 +937,60 @@ async fn invitation_account_budgets_span_source_addresses() -> TestResult {
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn paired_login_budgets_stay_exact_and_share_one_window() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let limiter = RateLimiter::new(db.pool.clone());
+    let counts = || {
+        sqlx::query_as::<_, (String, i64, i64, bool)>(
+            "SELECT limiter_name, count(*), sum(count)::bigint, bool_or(denied)
+             FROM web_rate_limits
+             WHERE window_start = date_trunc('minute', statement_timestamp())
+             GROUP BY limiter_name ORDER BY limiter_name",
+        )
+        .fetch_all(&db.pool)
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..30 {
+        let limiter = limiter.clone();
+        let mut attempt = keys("192.0.2.40")?;
+        attempt.email = Some("parallel@example.invalid".into());
+        tasks.spawn(async move { limiter.reserve_login(&attempt).await.map(|_| ()) });
+    }
+    let mut allowed = 0;
+    while let Some(task) = tasks.join_next().await {
+        match task? {
+            Ok(()) => allowed += 1,
+            Err(Denial::Limited { retry_after: 1.. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // Five of thirty enter; the refused ones do not charge the email budget.
+    assert_eq!(allowed, 5);
+    assert_eq!(
+        counts().await?,
+        [
+            ("identity-login".into(), 1, 6, true),
+            ("identity-login-identity".into(), 1, 5, false)
+        ]
+    );
+
+    // A full email budget rolls the source charge back and marks only itself.
+    sqlx::query("DELETE FROM web_rate_limits")
+        .execute(&db.pool)
+        .await?;
+    for source in 1..=11 {
+        let mut attempt = keys(&format!("192.0.2.{source}"))?;
+        attempt.email = Some("parallel@example.invalid".into());
+        assert_eq!(limiter.reserve_login(&attempt).await.is_ok(), source <= 10);
+    }
+    assert_eq!(
+        counts().await?,
+        [
+            ("identity-login".into(), 10, 10, false),
+            ("identity-login-identity".into(), 1, 10, true)
+        ]
+    );
+    db.close().await
+}

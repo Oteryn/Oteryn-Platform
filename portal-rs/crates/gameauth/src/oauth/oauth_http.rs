@@ -256,15 +256,16 @@ async fn show(
     let login_browser = browser.clone();
     let result = async {
         let mut tx = state.pool.begin().await?;
-        if step_up(&mut tx, account, mfa).await?.is_none() {
-            if !proof.live_in(&mut tx, account).await? {
+        let current = credentials(&mut tx, account).await?;
+        if !step_up(&mut tx, account, &current, mfa).await? {
+            if !proof.live_in_locked(&mut tx, account).await? {
                 return Err(Error::InvalidGrant);
             }
             tx.commit().await?;
             return Ok(None);
         }
         event(&mut tx, Some(account), "consent_presented").await?;
-        if !proof.live_in(&mut tx, account).await? {
+        if !proof.live_in_locked(&mut tx, account).await? {
             return Err(Error::InvalidGrant);
         }
         tx.commit().await?;
@@ -767,6 +768,15 @@ impl BrowserProof {
             .bind(account)
             .execute(&mut *tx)
             .await?;
+        self.live_in_locked(tx, account).await
+    }
+    /// [`Self::live_in`] for a transaction in which `credentials` already locked
+    /// the account. The session is still locked and checked after every wait.
+    pub(super) async fn live_in_locked(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        account: Uuid,
+    ) -> Result<bool, Error> {
         Ok(oteryn_db::live_browser_session(tx, account, &self.session_hash).await?)
     }
 }

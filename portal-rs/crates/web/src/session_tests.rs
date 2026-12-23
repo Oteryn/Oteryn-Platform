@@ -1983,3 +1983,298 @@ async fn sign_in_and_sudo_rotations_never_transfer_to_previous_cookie() -> TestR
     assert_eq!(session_account(&db.pool, &elevated).await?, None);
     db.close().await
 }
+
+async fn sign_in_account(pool: &PgPool, email: &str) -> Result<(Uuid, i64), sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES ($1,'test','active',clock_timestamp(),'en')
+         RETURNING id,native_security_generation",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await
+}
+
+async fn guest_session(pool: &PgPool) -> Result<BrowserSession, sqlx::Error> {
+    let session = BrowserSession::new(pool.clone(), SessionConfig::default(), None, "login");
+    session.csrf_token().await?;
+    Ok(session)
+}
+
+/// The session a later request gets for this cookie.
+async fn resolved(
+    pool: &PgPool,
+    token: &str,
+) -> Result<BrowserSession, Box<dyn std::error::Error>> {
+    let mut request = HttpRequest::get("/")
+        .header(header::COOKIE, format!("{COOKIE_NAME}={token}"))
+        .body(Body::empty())?;
+    Ok(run(&SessionLayer::new(pool.clone()), &mut request, true).await?)
+}
+
+/// Waits until `blocked` other connections wait, directly or in a queue, for `holder`.
+async fn wait_for_queue(pool: &PgPool, holder: i32, blocked: i64) -> TestResult {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "WITH RECURSIVE queue(pid) AS (
+                     SELECT $1::int
+                     UNION
+                     SELECT a.pid FROM pg_stat_activity a
+                     JOIN queue ON queue.pid=ANY(pg_blocking_pids(a.pid)))
+                 SELECT count(*)-1 FROM queue",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waiting >= blocked {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_anonymous_sign_in_shares_the_ingress_fence() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    for statement in [
+        "CREATE TABLE held_fences(modes text[] NOT NULL)",
+        "CREATE FUNCTION record_held_fences() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO held_fences
+             SELECT COALESCE(array_agg(mode ORDER BY mode),'{}') FROM pg_locks
+             WHERE locktype='advisory' AND granted AND pid=pg_backend_pid();
+             RETURN NEW;
+         END $$",
+        "CREATE TRIGGER a_record_held_fences BEFORE UPDATE OF account_id ON web_sessions
+         FOR EACH ROW EXECUTE FUNCTION record_held_fences()",
+    ] {
+        sqlx::query(statement).execute(&db.pool).await?;
+    }
+    let (account, generation) = sign_in_account(&db.pool, "shared-fence@example.test").await?;
+    let (other, _) = sign_in_account(&db.pool, "replaced-owner@example.test").await?;
+    for (case, expected) in [
+        ("anonymous", ["ShareLock", "ShareLock"]),
+        ("signed in", ["ExclusiveLock", "ShareLock"]),
+        ("gained an account", ["ExclusiveLock", "ShareLock"]),
+        ("referral", ["ExclusiveLock", "ShareLock"]),
+    ] {
+        let session = guest_session(&db.pool).await?;
+        match case {
+            "signed in" => rotate(&session, PrivilegeChange::Login(other)).await?,
+            // Only the row changes; this request still remembers a guest.
+            "gained an account" => {
+                sqlx::query("UPDATE web_sessions SET account_id=$2 WHERE id_hash=$1")
+                    .bind(session.identity_hash().await.ok_or("missing session")?)
+                    .bind(other)
+                    .execute(&db.pool)
+                    .await?;
+            }
+            "referral" => {
+                session
+                    .set(
+                        SessionKey::<String>::new("referral.code"),
+                        &Uuid::now_v7().to_string(),
+                    )
+                    .await?;
+            }
+            _ => {}
+        }
+        sqlx::query("TRUNCATE held_fences")
+            .execute(&db.pool)
+            .await?;
+        rotate(
+            &session,
+            PrivilegeChange::AuthorizedLogin(account, generation),
+        )
+        .await?;
+        let held: Vec<Vec<String>> = sqlx::query_scalar("SELECT modes FROM held_fences")
+            .fetch_all(&db.pool)
+            .await?;
+        assert_eq!(held, [expected], "{case}");
+        let current = resolved(&db.pool, &session_token(&session).await?).await?;
+        assert_eq!(current.account_id().await, Some(account), "{case}");
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn one_browser_session_signing_in_twice_at_once_has_one_winner() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let accounts = [
+        sign_in_account(&db.pool, "first-tab@example.test").await?,
+        sign_in_account(&db.pool, "second-tab@example.test").await?,
+    ];
+    let guest = guest_session(&db.pool).await?;
+    let token = session_token(&guest).await?;
+    let tabs = [
+        resolved(&db.pool, &token).await?,
+        resolved(&db.pool, &token).await?,
+    ];
+    let mut holder = db.pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM web_sessions WHERE id_hash=$1 FOR UPDATE")
+            .bind(hash(&token))
+            .fetch_one(&mut *holder)
+            .await?;
+    let mut requests = Vec::new();
+    for (tab, (account, generation)) in tabs.iter().cloned().zip(accounts) {
+        requests.push(tokio::spawn(async move {
+            rotate(&tab, PrivilegeChange::AuthorizedLogin(account, generation)).await
+        }));
+    }
+    wait_for_queue(&db.pool, pid, 2).await?;
+    holder.commit().await?;
+    let mut winner = None;
+    for (index, request) in requests.into_iter().enumerate() {
+        match request.await? {
+            Ok(()) => assert!(winner.replace(index).is_none(), "both sign-ins succeeded"),
+            Err(error) => assert!(matches!(error, sqlx::Error::RowNotFound), "{error:?}"),
+        }
+    }
+    let winner = winner.ok_or("no sign-in succeeded")?;
+    let rows: Vec<(Vec<u8>, Option<Uuid>)> =
+        sqlx::query_as("SELECT id_hash,account_id FROM web_sessions")
+            .fetch_all(&db.pool)
+            .await?;
+    let issued = session_token(&tabs[winner]).await?;
+    assert_eq!(rows, [(hash(&issued), Some(accounts[winner].0))]);
+    assert_eq!(tabs[1 - winner].account_id().await, None);
+    db.close().await
+}
+
+/// A sanction, a password change and a role change meet a sign-in in both
+/// orders. Only the role change leaves the sign-in valid, without the role.
+#[tokio::test]
+async fn account_changes_and_a_shared_sign_in_agree_in_both_orders() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    for (case, change, survives) in [
+        (
+            "sanction",
+            "UPDATE accounts SET status='suspended' WHERE id=$1",
+            false,
+        ),
+        (
+            "password",
+            "UPDATE accounts SET password_hash='changed' WHERE id=$1",
+            false,
+        ),
+        (
+            "role",
+            "DELETE FROM account_roles WHERE account_id=$1",
+            true,
+        ),
+    ] {
+        for change_first in [true, false] {
+            let label = format!("{case}, change first: {change_first}");
+            let email = format!("{case}-{change_first}@example.test");
+            let (account, generation) = sign_in_account(&db.pool, &email).await?;
+            sqlx::query(
+                "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key='support'",
+            )
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
+            let session = guest_session(&db.pool).await?;
+            let guest = session.identity_hash().await.ok_or("missing guest")?;
+            let signing_in = session.clone();
+            let sign_in = async move {
+                rotate(
+                    &signing_in,
+                    PrivilegeChange::AuthorizedLogin(account, generation),
+                )
+                .await
+            };
+            let mut writer = db.pool.begin().await?;
+            let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *writer)
+                .await?;
+            let mutate = async move {
+                oteryn_db::admin_delivery::lock_authority_writer(&mut writer).await?;
+                sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                    .bind(account)
+                    .execute(&mut *writer)
+                    .await?;
+                sqlx::query(change)
+                    .bind(account)
+                    .execute(&mut *writer)
+                    .await?;
+                Ok::<_, sqlx::Error>(writer)
+            };
+            if change_first {
+                let writer = mutate.await?;
+                let sign_in = tokio::spawn(sign_in);
+                wait_for_queue(&db.pool, writer_pid, 1).await?;
+                writer.commit().await?;
+                let result = sign_in.await?;
+                if survives {
+                    result?;
+                } else {
+                    // The changed generation refuses the proof under the lock.
+                    let error = result.err().ok_or("a stale proof signed in")?;
+                    assert_eq!(
+                        error.as_database_error().and_then(|e| e.code()).as_deref(),
+                        Some("42501"),
+                        "{label}"
+                    );
+                }
+            } else {
+                let mut holder = db.pool.begin().await?;
+                let pid: i32 = sqlx::query_scalar(
+                    "SELECT pg_backend_pid() FROM web_sessions WHERE id_hash=$1 FOR UPDATE",
+                )
+                .bind(&guest)
+                .fetch_one(&mut *holder)
+                .await?;
+                let sign_in = tokio::spawn(sign_in);
+                wait_for_queue(&db.pool, pid, 1).await?;
+                let mutation = tokio::spawn(async move { mutate.await?.commit().await });
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while !sqlx::query_scalar::<_, bool>(
+                        "SELECT cardinality(pg_blocking_pids($1))>0",
+                    )
+                    .bind(writer_pid)
+                    .fetch_one(&db.pool)
+                    .await?
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    Ok::<_, sqlx::Error>(())
+                })
+                .await??;
+                holder.commit().await?;
+                sign_in.await??;
+                mutation.await??;
+            }
+            // In either order, no request accepts a session from before the change.
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                format!("{COOKIE_NAME}={}", session_token(&session).await?).parse()?,
+            );
+            let mut connection = db.pool.acquire().await?;
+            let accepted = signed_in_session(
+                &SessionLayer::new(db.pool.clone()),
+                &mut connection,
+                &headers,
+            )
+            .await?;
+            drop(connection);
+            assert_eq!(accepted.is_some(), survives, "{label}");
+            let role: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT FROM account_roles WHERE account_id=$1)")
+                    .bind(account)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(role, case != "role", "{label}");
+        }
+    }
+    db.close().await
+}

@@ -2660,3 +2660,144 @@ async fn postgres_report_continuation_preserves_exports_and_enforces_actor_and_f
     );
     db.close().await
 }
+
+async fn login_attempts(pool: &PgPool) -> Result<(i64, i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (SELECT coalesce(sum(count),0)::bigint FROM web_rate_limits WHERE limiter_name='identity-login'),
+                (SELECT coalesce(sum(failures),0)::bigint FROM dashboard_login_failures),
+                (SELECT count(*) FROM web_sessions WHERE account_id IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+async fn active_account(pool: &PgPool, email: &str) -> TestResult {
+    sqlx::query("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now())")
+        .bind(email)
+        .bind(oteryn_identity::password::hash("test password")?)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The server closes the connection while it confirms a correct password, once
+/// more than the attempt limit allows. The next sign-in must still succeed.
+pub(crate) async fn closed_connection_is_no_attempt(pool: &PgPool, app: Router) -> TestResult {
+    let email = "closed-connection@example.test";
+    active_account(pool, email).await?;
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let form = format!(
+        "_csrf={}&email={email}&password=test+password",
+        csrf(&body(response).await?)?
+    );
+    sqlx::raw_sql("CREATE FUNCTION close_connection() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$; CREATE TRIGGER close_connection BEFORE UPDATE ON accounts FOR EACH ROW EXECUTE FUNCTION close_connection()")
+        .execute(pool)
+        .await?;
+    for _ in 0..5 {
+        let response = app
+            .clone()
+            .oneshot(request("POST", "/en/login", &guest, &form)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    sqlx::query("DROP TRIGGER close_connection ON accounts")
+        .execute(pool)
+        .await?;
+    assert_eq!(login_attempts(pool).await?, (0, 0, 0));
+    let response = app
+        .oneshot(request("POST", "/en/login", &guest, &form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(login_attempts(pool).await?, (0, 0, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_closed_connection_is_not_a_login_attempt() -> TestResult {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let app = router(db.pool.clone(), true, SessionLayer::new(db.pool.clone()));
+    closed_connection_is_no_attempt(&db.pool, app).await?;
+    db.close().await
+}
+
+/// A database restart closes every pooled connection of the deployed pool.
+#[tokio::test]
+async fn postgres_login_after_database_restart_is_retryable() -> TestResult {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&db.pool)
+        .await?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let pool = oteryn_db::lazy_pool_sized(
+        &format!(
+            "{url}{separator}application_name={schema}&options[search_path]={schema},pg_catalog"
+        ),
+        4,
+    )?;
+    let email = "database-restart@example.test";
+    active_account(&db.pool, email).await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let form = format!(
+        "_csrf={}&email={email}&password=test+password",
+        csrf(&body(response).await?)?
+    );
+    let warm = futures_util::future::try_join_all((0..4).map(|_| pool.acquire())).await?;
+    drop(warm);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while pool.num_idle() != 4 {
+            tokio::task::yield_now().await;
+        }
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=$1",
+        )
+        .bind(&schema)
+        .execute(&db.pool)
+        .await?;
+        while sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1)",
+        )
+        .bind(&schema)
+        .fetch_one(&db.pool)
+        .await?
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+    let mut refused = 0;
+    loop {
+        let response = app
+            .clone()
+            .oneshot(request("POST", "/en/login", &guest, &form)?)
+            .await?;
+        if response.status() == StatusCode::FOUND {
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(login_attempts(&db.pool).await?, (0, 0, 0));
+        refused += 1;
+        assert!(refused <= 4, "every closed connection fails at most once");
+    }
+    assert!(refused > 0, "the closed connections must have been used");
+    assert_eq!(login_attempts(&db.pool).await?, (0, 0, 1));
+    pool.close().await;
+    db.close().await
+}

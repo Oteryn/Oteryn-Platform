@@ -3914,3 +3914,42 @@ fn browser_cookie<'a>(
         .find(|value| value.split_once('=').is_some_and(|(key, _)| key == name))
         .ok_or_else(|| format!("missing {name} cookie").into())
 }
+
+#[tokio::test]
+async fn postgres_closed_connection_is_not_a_login_attempt()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "OTERYN_TEST_CLOSED_CONNECTION_LOGIN_CHILD";
+    if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+        return Ok(());
+    }
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "mfa_http::tests::postgres_closed_connection_is_not_a_login_attempt",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = configured(
+        crate::login_http::configured_router(db.pool.clone()),
+        db.pool.clone(),
+        None,
+    )
+    .await?;
+    crate::login_http::tests::closed_connection_is_no_attempt(&db.pool, app).await?;
+    db.close().await
+}
