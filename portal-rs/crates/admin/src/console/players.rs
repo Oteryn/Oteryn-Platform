@@ -236,7 +236,7 @@ async fn read_snapshot<B: Backend>(
     actor: CheckContext,
     input: &Input,
     operation: &'static str,
-    section: &str,
+    section: &'static str,
 ) -> Result<Option<Snapshot>, Error> {
     match state.backend.players(actor, input, operation).await {
         Err(Error::Retryable(request, status, world)) => {
@@ -272,6 +272,10 @@ async fn read_snapshot<B: Backend>(
             Ok(None)
         }
         Err(Error::SanctionsUnavailable) if operation == "sanction.list" => Ok(None),
+        Err(Error::Waiting) => {
+            page.waiting.push(section);
+            Ok(None)
+        }
         other => other,
     }
 }
@@ -523,6 +527,17 @@ pub(crate) async fn view<B: Backend>(
                 .map(|(timestamp, partial)| (timestamp.as_str(), *partial)),
         );
     } else {
+        // These reads start once the character is known, so they wait with it.
+        if dossier && page.waiting.contains(&"characters") {
+            if state.backend.advertised("player.inventory.get").await {
+                page.waiting.push("inventory");
+            }
+            if state.backend.permitted(actor, "game.sanction.read").await
+                && state.backend.advertised("sanction.list").await
+            {
+                page.waiting.push("sanctions");
+            }
+        }
         for title in ["characters", "inventory", "sanctions"] {
             page.section(title, None);
         }
@@ -653,7 +668,10 @@ pub(super) async fn search<B: Backend>(
     state.check(actor, "game.player.read").await?;
     let backend = state.backend.for_session(session);
     if backend.advertised("player.search").await {
-        backend.players(actor, &input, "player.search").await?;
+        match backend.players(actor, &input, "player.search").await {
+            Ok(_) | Err(Error::Waiting) => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(axum::response::Redirect::to(&format!(
         "/admin/console/players?{query}"

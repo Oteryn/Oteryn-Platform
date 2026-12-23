@@ -243,7 +243,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
     const canOpenReadConsole = {
       players: has('game.player.read') || has('support.tickets.manage'),
       audit: has('audit.view') || has('game.audit.read'),
-      access: managesRoles,
+      access: managesRoles || has('game.ops.read'),
       approvals: managesRoles,
     };
     // A step-up page names the control request it confirms; the bare path is 422 for everyone.

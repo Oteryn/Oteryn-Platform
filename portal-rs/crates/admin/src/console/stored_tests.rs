@@ -881,7 +881,7 @@ async fn exercise_reads(
             ("/admin/console/audit?lang=en", "legacy-ledger"),
         ] {
             let html = browser_get(&reads, cookie, path).await?;
-            assert!(html.contains("Unavailable"));
+            assert!(html.contains("Waiting for data from the game"));
             assert!(!html.contains(marker));
         }
         let replacement = poll(internal).await?;
@@ -1220,7 +1220,10 @@ async fn multi_world_player_search(
     .await?;
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     assert!(poll(internal).await?.is_empty());
-    browser_get(reads, cookie, path).await?;
+    // The dossier and the reads that follow it all wait for Game.
+    let waiting = browser_get(reads, cookie, path).await?;
+    assert_eq!(waiting.matches("Waiting for data from the game").count(), 3);
+    assert!(!waiting.contains("<p>Unavailable</p>"));
     let dossier = poll(internal).await?;
     let [request] = dossier.as_slice() else {
         return Err(missing().into());
@@ -2195,12 +2198,29 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
         answer_with_status(&internal, &agent_key, old.clone(), Value::Null, status).await?;
         let html = browser_get(&reads, &cookie, path).await?;
         assert!(!html.contains("/admin/console/players/retry"));
+        assert!(html.contains(&access::tr("en", "waiting")));
         assert_eq!(
             reads.clone().oneshot(post_retry("")?).await?.status(),
             StatusCode::CONFLICT
         );
         assert!(poll(&internal).await?.is_empty());
     }
+    // Work accepted but never finished stops promising an answer after its window.
+    let window = "UPDATE admin_control_requests SET issued_at=issued_at+$2*interval '1 hour',expires_at=expires_at+$2*interval '1 hour' WHERE request_id=$1";
+    sqlx::query(window)
+        .bind(old.request_id)
+        .bind(-1)
+        .execute(&pool)
+        .await?;
+    let html = browser_get(&reads, &cookie, path).await?;
+    assert!(!html.contains(&access::tr("en", "waiting")));
+    assert!(html.contains("Unavailable"));
+    assert!(poll(&internal).await?.is_empty());
+    sqlx::query(window)
+        .bind(old.request_id)
+        .bind(1)
+        .execute(&pool)
+        .await?;
 
     let response = internal.clone().oneshot(agent_request("hello", json!({
         "agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
@@ -2672,7 +2692,7 @@ async fn game_staff_access_respects_console_and_platform_permissions()
             ("/admin/console/players", expected_console),
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
-            ("/admin/console/access", expected_platform),
+            ("/admin/console/access", expected_console),
             ("/admin/console/approvals", expected_platform),
         ] {
             let response = app
@@ -2684,6 +2704,27 @@ async fn game_staff_access_respects_console_and_platform_permissions()
                 )
                 .await?;
             assert_eq!(response.status(), expected, "{role} GET {path}");
+        }
+
+        // Game staff read the Game policy only, never Platform roles or agents.
+        for lang in ["en", "pl"] {
+            let path = format!("/admin/console/access?lang={lang}");
+            let html = browser_get(&app, "", &path).await?;
+            let platform = expected_platform == StatusCode::OK;
+            assert!(html.contains(&access::tr(lang, "policy")), "{role}");
+            for title in [
+                "roles",
+                "signers",
+                "result-authority",
+                "agents",
+                "agent-contact",
+            ] {
+                let heading = format!("<h2>{}</h2>", access::tr(lang, title));
+                assert_eq!(html.contains(&heading), platform, "{role} {title}");
+            }
+            for private in ["security_admin: ", "/admin/staff-invites", "approval-agent"] {
+                assert!(platform || !html.contains(private), "{role} {private}");
+            }
         }
 
         let approvals = || {
@@ -2985,7 +3026,7 @@ async fn game_staff_navigation_and_approval_evidence_respect_permissions()
             ("/admin/console/players", expected_console),
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
-            ("/admin/console/access", expected_platform),
+            ("/admin/console/access", expected_console),
             ("/admin/console/approvals", expected_platform),
         ] {
             let response = app

@@ -117,7 +117,11 @@ test('ops views preserve unavailable state and CMS lifecycle records staff decis
   await page.goto(edit);
   await query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=(SELECT id FROM roles WHERE key='platform_admin')", [staff]);
   expect((await transition('published', 'Unauthorized publication')).status()).toBe(403);
-  expect((await page.request.get(`/admin/console/access?lang=${lang}`)).status()).toBe(403);
+  // The Game role still opens the policy, without any Platform section.
+  expect((await page.request.get(`/admin/roles?lang=${lang}`)).status()).toBe(403);
+  const access = await page.request.get(`/admin/console/access?lang=${lang}`);
+  expect(access.status()).toBe(200);
+  expect(await access.text()).not.toContain('security_admin: ');
   expect((await page.request.get(link)).status()).toBe(404);
 });
 

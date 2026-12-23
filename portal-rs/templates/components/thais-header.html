@@ -150,6 +150,9 @@
             <summary>{{ chrome.text("stage-my-account") }}</summary>
             {% include "components/thais-account-links.html" %}
           </details>
+          {% if chrome.staff_dashboard.is_some() %}
+          <form class="om-logout" action="/{{ chrome.lang }}/logout" method="post"><input type="hidden" name="_csrf" value="{{ chrome.csrf() }}"><button class="om-login" type="submit">{{ chrome.text("shell-logout") }}</button></form>
+          {% endif %}
           {% endif %}
           {% else %}
           <form action="/{{ chrome.lang }}/logout" method="post"><input type="hidden" name="_csrf" value="{{ chrome.csrf() }}"><button class="om-login" type="submit">{{ chrome.text("shell-logout") }}</button></form>

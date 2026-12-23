@@ -1436,6 +1436,28 @@ mod tests {
     }
 
     #[test]
+    fn interior_pages_show_staff_a_direct_logout_button() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for staff in [true, false] {
+            let account = Account::SignedIn {
+                csrf: "logout-csrf".into(),
+                passkeys_eligible: false,
+            };
+            let mut registry = registry();
+            registry.account = true;
+            let mut chrome = registry.chrome("pl", "/admin", account);
+            chrome.staff_dashboard = staff.then(|| "https://staff.example.test/admin".into());
+            let (header, _) = shell_parts(&chrome).ok_or("shell did not render")?;
+            let form = "<form class=\"om-logout\" action=\"/pl/logout\" method=\"post\">\
+                        <input type=\"hidden\" name=\"_csrf\" value=\"logout-csrf\">";
+            assert_eq!(header.contains(form), staff);
+            let home = Home::new(&chrome, &HomeData::default()).render()?;
+            assert!(!home.contains("om-logout"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn player_panel_only_offers_passkeys_to_eligible_accounts() {
         let mut registry = Registry::default();
         registry.section(

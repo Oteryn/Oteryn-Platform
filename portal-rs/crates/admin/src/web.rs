@@ -549,6 +549,17 @@ pub(crate) fn guarded_any<I: StaffSession, A: AccountStateReader + 'static>(
     permissions: &[Permission],
 ) -> Router {
     let auth = Authorizer::new(pool.clone(), accounts);
+    guarded_any_with(routes, pool, config, identity, auth, permissions)
+}
+
+pub(crate) fn guarded_any_with<I: StaffSession, A: AccountStateReader + 'static>(
+    routes: Router,
+    pool: PgPool,
+    config: PanelConfig,
+    identity: I,
+    auth: Authorizer<A>,
+    permissions: &[Permission],
+) -> Router {
     guarded_with_permission_mode(routes, pool, config, identity, auth, (permissions, true))
 }
 

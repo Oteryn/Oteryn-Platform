@@ -881,6 +881,8 @@ impl StoredChannel {
         })
     }
 
+    /// `None` means no usable result. A query that Game has not answered yet is
+    /// reported as [`Error::Waiting`], so a page can tell the two apart.
     pub(super) async fn snapshot(
         &self,
         actor: CheckContext,
@@ -1016,11 +1018,34 @@ impl StoredChannel {
                         request.status,
                         control::Status::Accepted | control::Status::InProgress
                     ) {
-                        return Ok(None);
+                        // Accepted work never expires locally. Past its window an
+                        // answer is no longer expected, so stop promising one.
+                        return if request.expires_at > OffsetDateTime::now_utc() {
+                            Err(Error::Waiting)
+                        } else {
+                            Ok(None)
+                        };
                     }
                 }
             }
         }
+        let refused = admission.retry.is_none()
+            && request.as_ref().is_some_and(|request| {
+                matches!(
+                    request.status,
+                    control::Status::Rejected | control::Status::Failed
+                )
+            });
+        let pending = request.as_ref().is_some_and(|request| {
+            request.expires_at > OffsetDateTime::now_utc()
+                && matches!(
+                    request.status,
+                    control::Status::Queued
+                        | control::Status::Delivered
+                        | control::Status::Accepted
+                        | control::Status::InProgress
+                )
+        });
         if let Some(session) = admission.session {
             self.submit_query(
                 actor,
@@ -1039,6 +1064,12 @@ impl StoredChannel {
                 },
             )
             .await?;
+            if !refused {
+                return Err(Error::Waiting);
+            }
+        }
+        if pending {
+            return Err(Error::Waiting);
         }
         Ok(None)
     }
