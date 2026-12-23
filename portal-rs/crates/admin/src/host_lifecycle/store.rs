@@ -530,15 +530,18 @@ pub async fn receive(pool: &PgPool, settings: &Settings, bytes: &[u8]) -> Result
         .bind(seq)
         .execute(&mut *tx)
         .await?;
-        // A command still open at a consumed number can only be refused. The
-        // receipt's own command is already final.
+        // When the host executed this command, another one still open at its number
+        // can only be refused. A `replay` does not say which command took the
+        // number, so the open one stays and is still offered. The receipt's own
+        // command is already final.
         let stranded: Vec<String> = sqlx::query_scalar(
             "UPDATE admin_host_lifecycle_commands SET state='withdrawn'
-              WHERE host_id=$1 AND state='pending' AND seq<=$2
+              WHERE host_id=$1 AND state='pending' AND seq<=$2 AND $3
              RETURNING command_id",
         )
         .bind(&receipt.host_id)
         .bind(seq)
+        .bind(receipt.status != ReceiptStatus::Rejected)
         .fetch_all(&mut *tx)
         .await?;
         for command_id in stranded {

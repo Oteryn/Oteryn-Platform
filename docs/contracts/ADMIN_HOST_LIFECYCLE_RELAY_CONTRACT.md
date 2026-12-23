@@ -79,9 +79,11 @@ Only final statuses are accepted: `succeeded`, `failed`, `rejected`,
 | Not final, or no signed command with this id, node, sequence and request digest | 422 |
 
 A receipt that arrives after `expires_at`, or after the command was withdrawn,
-is still recorded. If it marks consumed the number of another command that is
-still open, that command can only be refused: the Platform withdraws it in the
-same transaction and audits it. Its own receipt is still accepted later.
+is still recorded. If it shows that the host executed the command, another one
+still open with the same number can only be refused: the Platform withdraws it in
+the same transaction and audits it. Its own receipt is still accepted later. A
+`replay` rejection does not say which command took the number, so it leaves the
+other command open.
 
 The page reports the host state only from a receipt whose `recorded_at` is recent
 and at most 30 seconds ahead of both the current time and the time it arrived.

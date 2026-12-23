@@ -1045,6 +1045,36 @@ async fn a_withdrawn_envelope_is_offered_again_and_its_receipt_closes_the_next()
 }
 
 #[tokio::test]
+async fn a_replay_of_the_withdrawn_command_leaves_the_next_one_open() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    let (first, second) = db.withdraw_and_reuse(settings, admin).await?;
+    let withdrawn: Envelope = serde_json::from_str(&first)?;
+    let open: Envelope = serde_json::from_str(&second)?;
+    db.lapse().await?;
+
+    let refused = receipt(
+        &withdrawn,
+        ReceiptStatus::Rejected,
+        Some(HostError::Replay),
+        SUPERVISOR_SEED,
+    )?;
+    store::receive(&db.pool, settings, refused.as_bytes()).await?;
+    assert_eq!(db.consumed().await?, i64::try_from(withdrawn.seq)?);
+    // The host may have executed the open command, so its receipt is still asked for.
+    assert_eq!(db.state_of(&open).await?, "pending");
+    assert_eq!(db.poll(settings).await?, second);
+    let done = receipt(&open, ReceiptStatus::Succeeded, None, SUPERVISOR_SEED)?;
+    store::receive(&db.pool, settings, done.as_bytes()).await?;
+    assert_eq!(db.state_of(&open).await?, "final");
+    db.close().await
+}
+
+#[tokio::test]
 async fn the_next_commands_receipt_may_arrive_before_the_withdrawn_one() -> TestResult {
     let Some(db) = Db::open().await? else {
         return Ok(());
