@@ -30,6 +30,7 @@ pub struct Principal {
 /// Check expiry, revocation, game:ticket scope, current generation and explicit
 /// active account state. Suspended, disabled, terminated or unknown state denies.
 /// With consume=true, revoke access and all associated refresh tokens atomically.
+/// With consume=false, write no row: the caller's commit is then not durable.
 pub trait OAuthAuthority: std::fmt::Debug + Send + Sync {
     fn verify<'a>(
         &'a self,
@@ -104,11 +105,14 @@ impl Tickets {
         tx.commit().await.map_err(|_| Error::Unavailable)?;
         Ok(issued)
     }
+    /// Checks the bearer without using it up, so it writes no row.
     pub async fn account(&self, bearer: &str) -> Result<Principal, Error> {
         if !self.available() {
             return Err(Error::Unavailable);
         }
-        let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
+        let mut tx = oteryn_db::transaction::begin_lock_only(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         let principal = self.oauth.verify(&mut tx, bearer, false).await?;
         validate(principal)?;
         tx.commit().await.map_err(|_| Error::Unavailable)?;

@@ -67,6 +67,19 @@ pub async fn begin_mutation(pool: &PgPool) -> Result<Transaction<'static, Postgr
     Ok(tx)
 }
 
+/// Open a transaction that only locks and reads rows, so its commit does not wait
+/// for the disk: a crash can lose nothing but locks, which end with it anyway.
+///
+/// Rule: use this only for a transaction that writes no row. A transaction that
+/// inserts, updates or deletes anything, also through a trigger, uses
+/// `pool.begin()` or [`begin_mutation`].
+///
+/// The setting ends with the transaction; the pooled connection keeps its own.
+pub async fn begin_lock_only(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    pool.begin_with("BEGIN; SET LOCAL synchronous_commit = off")
+        .await
+}
+
 /// Start the shared mutation budget in a caller-owned transaction, including
 /// the server-side whole-transaction timeout where available. Call once before
 /// acquiring locks. Re-arm subsequent waits with `mutation_budget`.

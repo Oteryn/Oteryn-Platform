@@ -81,3 +81,54 @@ async fn budget_retention_prunes_expired_windows_in_bounded_batches()
     assert_eq!(kept, vec![4, 2]);
     db.close().await
 }
+
+/// Records the commit setting of the transaction that checks a bearer.
+#[derive(Debug, Default)]
+struct CommitSettings(std::sync::Mutex<Vec<(bool, String)>>);
+impl OAuthAuthority for CommitSettings {
+    fn verify<'a>(
+        &'a self,
+        connection: &'a mut PgConnection,
+        _: &'a str,
+        consume: bool,
+    ) -> ResultFuture<'a, Principal> {
+        Box::pin(async move {
+            let setting = sqlx::query_scalar("SHOW synchronous_commit")
+                .fetch_one(connection)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            self.0
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .push((consume, setting));
+            Err(Error::Unauthorized)
+        })
+    }
+}
+
+#[tokio::test]
+async fn only_the_bearer_check_without_a_write_skips_the_durable_commit()
+-> crate::runtime::tests::TestResult {
+    let Some(db) = crate::runtime::tests::Database::new().await? else {
+        return Ok(());
+    };
+    let normal: String = sqlx::query_scalar("SHOW synchronous_commit")
+        .fetch_one(&db.pool)
+        .await?;
+    let authority = Arc::new(CommitSettings::default());
+    let settings = Settings {
+        enabled: true,
+        nonproduction: true,
+    };
+    let tickets = Tickets::new(db.pool.clone(), settings, authority.clone());
+    assert_eq!(tickets.account("bearer").await, Err(Error::Unauthorized));
+    assert!(matches!(
+        tickets.issue("bearer").await,
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        *authority.0.lock().map_err(|error| error.to_string())?,
+        [(false, "off".to_owned()), (true, normal)]
+    );
+    db.close().await
+}
