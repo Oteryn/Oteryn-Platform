@@ -1142,6 +1142,29 @@ async fn signing_custody_runs_only_in_testing_or_preprod() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn native_client_registration_runs_only_in_testing_or_preprod() {
+    for environment in [
+        None,
+        Some("production"),
+        Some("preproduction"),
+        Some("Testing"),
+    ] {
+        assert_eq!(
+            check_seed_environment(environment, Some("oauth-native-client"), None),
+            Err(SeedError::Unavailable(
+                "oauth-native-client runs only with OTERYN_ENV=testing or preprod"
+            ))
+        );
+    }
+    for environment in ["testing", "preprod"] {
+        assert_eq!(
+            check_seed_environment(Some(environment), Some("oauth-native-client"), None),
+            Ok(())
+        );
+    }
+}
+
 #[tokio::test]
 async fn custody_deadline_bounds_locked_publication_and_releases_custody() -> TestResult {
     let started = std::time::Instant::now();

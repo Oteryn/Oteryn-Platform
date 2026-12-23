@@ -186,6 +186,12 @@ impl tickets::OAuthAuthority for PlatformAuthority {
                 .await
                 .map_err(|e| match e {
                     oauth::Error::Unavailable => tickets::Error::Unavailable,
+                    oauth::Error::InvalidClient => {
+                        // Only a live token reaches this: the configured client is not
+                        // a UUID or has no enabled `oauth_native_clients` row.
+                        tracing::warn!("native login refused: OAuth client is not registered");
+                        tickets::Error::Unauthorized
+                    }
                     _ => tickets::Error::Unauthorized,
                 })?;
             if consume {
