@@ -447,11 +447,12 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
 /// Completed coin and gold sales of this account, one per listing.
 pub(crate) async fn completed_sales(db: &mut PgConnection, seller: Uuid) -> Result<i64, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM bazaar_listings l WHERE l.state='completed' AND (
-             EXISTS(SELECT 1 FROM bazaar_settlements s
-                    WHERE s.listing_id=l.id AND s.seller=$1 AND s.completed_at IS NOT NULL)
-             OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales g
-                       WHERE g.listing_id=l.id AND g.seller=$1 AND g.completed_at IS NOT NULL))",
+        "SELECT count(*) FROM (
+             SELECT listing_id FROM bazaar_settlements WHERE seller=$1 AND completed_at IS NOT NULL
+             UNION
+             SELECT listing_id FROM bazaar_authority_gold_sales
+             WHERE seller=$1 AND completed_at IS NOT NULL) sold
+         JOIN bazaar_listings l ON l.id=sold.listing_id WHERE l.state='completed'",
     )
     .bind(seller)
     .fetch_one(db)

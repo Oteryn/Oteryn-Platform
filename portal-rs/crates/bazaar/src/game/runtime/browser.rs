@@ -3548,6 +3548,10 @@ mod catalogue_tests {
         let get = |path: String, cookie: &str| {
             Request::get(path)
                 .header(header::COOKIE, cookie)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    443,
+                ))))
                 .body(Body::empty())
         };
         let path = format!("/en/account/bazaar/{listing}/promote");
@@ -3581,6 +3585,10 @@ mod catalogue_tests {
         );
         let missing_csrf = Request::post(&path)
             .header(header::COOKIE, &owner)
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                443,
+            ))))
             .header(header::HOST, "portal.test")
             .header(header::ORIGIN, "https://portal.test")
             .body(Body::empty())?;
@@ -3590,6 +3598,10 @@ mod catalogue_tests {
         );
         let post = Request::post(path)
             .header(header::COOKIE, &owner)
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                443,
+            ))))
             .header(header::HOST, "portal.test")
             .header(header::ORIGIN, "https://portal.test")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
