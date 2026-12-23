@@ -24,7 +24,9 @@ The account page reports whether native enrollment is disabled, unavailable,
 or configured for qualification. It checks the deployment selectors, TLS
 configuration and whether an allowlisted native OAuth client is registered.
 Game qualification appears as unavailable. The existing
-`OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED` switch defaults to off. The enrollment
+`OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED` switch defaults to off. Before turning it on, set
+`OTERYN_NATIVE_TLS_MAX_CONNECTIONS` to 512: the default of 64 closes connections
+when many players log in at once (see `portal-rs/README.md`). The enrollment
 routes retain the testing/preproduction restriction, direct TLS listener,
 OAuth allowlist and explicit native client registration requirements in the
 accepted service contract. The status is a configuration readout. Prove client

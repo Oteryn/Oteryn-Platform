@@ -53,7 +53,7 @@ row locks; account sets and wallet sets are ordered by UUID.
 | hash `0` email/identity/abuse bindings; hash `0` of `native-recovery-locator:` | Identity registration/abuse and native locator serialization before corresponding identity/locator rows. |
 | Arbitrary signed 64-bit admission key | First eight digest bytes in `gameauth/admission/store.rs`; request serialization before admission authority rows. |
 | `715110005` | Native signing trust publication before trust/rotation rows. |
-| hash `0` of `admin-control-ownership`, `admin-control-http`; hash `17` | Control ownership → HTTP ownership → scope/request serialization; no RBAC acquired by workers. Staff console revalidates after ownership waits. |
+| hash `0` of `admin-control-ownership`, `admin-control-http`; hash `17` | Control ownership → HTTP ownership → scope/request serialization; no RBAC acquired by workers. Staff console revalidates after ownership waits. A sign-in on an anonymous session holds both keys shared and rechecks the locked session row; if that row has an account or a referral code it rolls back and starts again with the exclusive HTTP key. |
 | `71140001`, `71140002` | Analytics ingest/retention and migration schema serialization before analytics fence/watermark rows; SQL up/down migrations included. |
 | hash `15120016` reminder JSON array | Reminder idempotency trigger in `20261115120016_fix_a2-15-migrations_reminders_and_expiry.sql`, before reminder uniqueness checks. |
 | `(20261124, day)` | Audit evidence day: sealing (`admin/audit_evidence/store.rs`) takes it exclusively; the evidence triggers in `20261124130006_gap66_audit_evidence.sql` try it shared. |

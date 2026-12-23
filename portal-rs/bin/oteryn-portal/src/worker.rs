@@ -1055,6 +1055,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
 }
 
 pub async fn run(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    // A closed connection must not end the worker, which polls every second.
+    let pool = oteryn_db::tested_pool(&pool);
     let registry = configured(pool.clone()).await?;
     let shutdown = crate::shutdown_signal()?;
     tracing::info!("outbox worker started");

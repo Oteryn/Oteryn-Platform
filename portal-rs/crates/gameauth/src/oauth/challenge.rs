@@ -409,14 +409,10 @@ pub(crate) async fn exchange(
         // the client does not loop, so neither gets a second chance.
         (Some(_), None) | (None, Some(_)) => Err(Error::InvalidGrant),
         (None, None) => {
-            let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
-                .bind(code.account)
-                .fetch_one(&mut *tx)
-                .await?;
             let failures = count(
                 &mut tx,
                 IDENTITY,
-                &identity_key(&email),
+                &identity_key(&code.email),
                 config.identity_window_seconds,
             )
             .await?;
@@ -674,7 +670,7 @@ async fn live(
         Error::Unavailable => Error::Unavailable,
         _ => Error::InvalidRequest,
     };
-    let (current, _, _, native_generation) = credentials(tx, account).await.map_err(refuse)?;
+    let current = credentials(tx, account).await.map_err(refuse)?;
     sqlx::query(SESSION)
         .bind(&proof.session_hash)
         .bind(account)
@@ -683,8 +679,8 @@ async fn live(
         .ok_or(Error::InvalidRequest)?;
     let code: Option<Option<bool>> = sqlx::query_scalar(CODE)
         .bind(id)
-        .bind(&current)
-        .bind(native_generation)
+        .bind(&current.stamp)
+        .bind(current.native_generation)
         .fetch_optional(&mut **tx)
         .await?;
     if code != Some(Some(true)) {
@@ -772,7 +768,7 @@ pub(crate) async fn complete(
             .execute(&mut *tx)
             .await?;
         event(&mut tx, Some(account), "native_challenge_answer_refused").await?;
-        if !proof.live_in(&mut tx, account).await? {
+        if !proof.live_in_locked(&mut tx, account).await? {
             return Err(Error::InvalidRequest);
         }
         tx.commit().await?;
@@ -803,7 +799,7 @@ pub(crate) async fn complete(
         return Err(Error::InvalidRequest);
     }
     event(&mut tx, Some(account), "native_challenge_completed").await?;
-    if !proof.live_in(&mut tx, account).await? {
+    if !proof.live_in_locked(&mut tx, account).await? {
         return Err(Error::InvalidRequest);
     }
     tx.commit().await?;

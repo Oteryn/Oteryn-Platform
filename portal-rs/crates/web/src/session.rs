@@ -1314,24 +1314,54 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     // Release request memory before waiting for the account: a caller-owned
     // authentication transaction can already hold that account before rotation.
     drop(inner);
-    let mut tx = session.pool.begin().await?;
-    oteryn_db::mutation_budget(&mut tx).await?;
-    let accounts: Vec<Uuid> = previous_account.into_iter().chain(account).collect();
-    if !accounts.is_empty() {
-        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
-    }
-    sqlx::query("SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE")
-        .bind(&accounts)
-        .execute(&mut *tx)
+    // Signing in on an anonymous session revokes no authority, so those
+    // sign-ins share the ingress fence. Every other change stays exclusive.
+    let mut shared =
+        matches!(change, PrivilegeChange::AuthorizedLogin(..)) && previous_account.is_none();
+    let mut replaced = previous_account;
+    let (mut tx, mut inner) = loop {
+        let mut tx = session.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let accounts: Vec<Uuid> = replaced.into_iter().chain(account).collect();
+        if shared {
+            oteryn_db::admin_delivery::lock_anonymous_sign_in(&mut tx).await?;
+        } else if !accounts.is_empty() {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
+        sqlx::query("SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&accounts)
+            .execute(&mut *tx)
+            .await?;
+        let inner = session.inner.lock().await;
+        if !inner.record.as_ref().is_some_and(|current| {
+            current.id == previous_id && current.account_id == previous_account
+        }) {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        if !shared {
+            break (tx, inner);
+        }
+        // Request memory was read before the locks. The locked row decides
+        // whether this sign-in replaces an account, or binds a referral, which
+        // locks a second account.
+        let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+            "SELECT account_id, data ? 'referral.code' FROM web_sessions
+             WHERE id_hash=$1 FOR UPDATE",
+        )
+        .bind(hash(&previous_id))
+        .fetch_optional(&mut *tx)
         .await?;
-    let mut inner = session.inner.lock().await;
-    if !inner
-        .record
-        .as_ref()
-        .is_some_and(|current| current.id == previous_id && current.account_id == previous_account)
-    {
-        return Err(sqlx::Error::RowNotFound);
-    }
+        match row {
+            Some((owner, referral)) if owner.is_some() || referral => {
+                // Never ask for the exclusive fence while holding the shared one.
+                drop(inner);
+                tx.rollback().await?;
+                replaced = owner;
+                shared = false;
+            }
+            _ => break (tx, inner),
+        }
+    };
     if matches!(change, PrivilegeChange::Reissue) {
         allow_rotation_recovery(&mut tx).await?;
     }
@@ -1794,9 +1824,9 @@ async fn with_session(
                             let native =
                                 match session.superseded_native_restart(request.uri()).await {
                                     Ok(native) => native,
-                                    Err(_) => {
+                                    Err(error) => {
                                         return (
-                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            failure_status(&error),
                                             [(header::CACHE_CONTROL, "private, no-store")],
                                         )
                                             .into_response();
@@ -1812,7 +1842,7 @@ async fn with_session(
                         Ok(true) if oauth_restart => None,
                         Ok(true) => Some(StatusCode::CONFLICT),
                         Ok(false) => None,
-                        Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
+                        Err(error) => Some(failure_status(&error)),
                     }
                 } else {
                     None
@@ -1902,7 +1932,15 @@ async fn with_session(
         {
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(error) => failure_status(&error).into_response(),
+    }
+}
+/// A request that met a closed database connection may be sent again.
+fn failure_status(error: &sqlx::Error) -> StatusCode {
+    if oteryn_db::connection_lost(error) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 fn refresh_timed_out(error: &sqlx::Error) -> bool {
@@ -2281,7 +2319,7 @@ pub async fn read_only_middleware(
         Err(sqlx::Error::Protocol(message)) if message == "invalid session cookie" => {
             StatusCode::BAD_REQUEST.into_response()
         }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(error) => failure_status(&error).into_response(),
     }
 }
 

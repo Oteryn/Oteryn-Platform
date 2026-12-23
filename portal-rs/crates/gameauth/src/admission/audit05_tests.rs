@@ -1835,7 +1835,7 @@ async fn recovery_http_refuses_handle_or_device_expiring_during_signing_and_repl
 
 /// The text of every statement sqlx logged. `BEGIN` is not logged.
 #[derive(Clone, Default)]
-struct StatementLog(Arc<std::sync::Mutex<Vec<String>>>);
+pub(crate) struct StatementLog(pub(crate) Arc<std::sync::Mutex<Vec<String>>>);
 #[derive(Default)]
 struct StatementText {
     summary: String,

@@ -228,6 +228,7 @@ async fn password_hashing_load_is_exported() -> TestResult {
         Ok(value.parse()?)
     };
     assert!(sample("portal_password_hash_limit")? >= 1.0);
+    assert!(sample("portal_native_tls_connections_refused_total")? >= 0.0);
     for gauge in [
         "portal_password_hash_in_use",
         "portal_password_hash_waiting",

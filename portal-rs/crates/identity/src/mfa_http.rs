@@ -1252,13 +1252,7 @@ async fn login(
     };
     let email = oteryn_identity::accounts::normalize_email(&input.email);
     keys.email = Some(email.clone());
-    let charge = match limiter.reserve_login(&keys).await {
-        Ok(charge) => charge,
-        Err(error) => {
-            record_password_submission(&pool, source, None).await?;
-            return Ok(error.response(language, false));
-        }
-    };
+    // Read session state before the attempt is counted.
     let actor = if let Some(account) = current.filter(|_| staff_current) {
         Some(MutationActor::browser(
             account,
@@ -1277,22 +1271,36 @@ async fn login(
         _ => (None, None),
     };
     let referral = session.get(REFERRAL).await.map_err(unavailable)?;
-    let challenge = context.mfa.begin_login_for(&input, actor.as_ref()).await;
-    match &challenge {
-        Ok(None) if step_up.is_some() => {
-            crate::login_http::record_failure(&pool).await;
-            record_password_submission(&pool, source, Some(&email)).await?;
+    let charge = match limiter.reserve_login(&keys).await {
+        Ok(charge) => charge,
+        Err(error) => {
+            record_password_submission(&pool, source, None).await?;
+            return Ok(error.response(language, false));
         }
-        Ok(None) => {}
-        _ => record_password_submission(&pool, source, None).await?,
-    }
-    if let Some(challenge) = challenge
-        .map_err(unavailable)?
-        .filter(|challenge| step_up.is_none_or(|account| challenge.account == account))
+    };
+    let challenge = match context.mfa.begin_login_for(&input, actor.as_ref()).await {
+        Ok(challenge) => challenge,
+        Err(error) => {
+            limiter.release_unanswered_login(charge, &error).await;
+            record_password_submission(&pool, source, None).await?;
+            return Err(unavailable(error));
+        }
+    };
+    let recorded = match &challenge {
+        None if step_up.is_some() => {
+            crate::login_http::record_failure(&pool).await;
+            record_password_submission(&pool, source, Some(&email)).await
+        }
+        None => Ok(()),
+        Some(_) => record_password_submission(&pool, source, None).await,
+    };
+    if let Some(challenge) =
+        challenge.filter(|challenge| step_up.is_none_or(|account| challenge.account == account))
     {
         if let Err(error) = limiter.accept_login_password(charge).await {
             return Ok(error.response(language, false));
         }
+        recorded?;
         let mut data = serde_json::Map::new();
         if let Some(staff) = &staff {
             let target = staff.destination().unwrap_or("/admin");
@@ -1355,19 +1363,29 @@ async fn login(
         }
         return Ok(redirect(language, &challenge_path(attempt, &report_query)));
     }
+    recorded?;
     if step_up.is_some() {
         return refusal(language, &session, &retry).await;
     }
-    let authorization = context.mfa.password_session(input).await;
-    let refused = matches!(authorization, Ok(None));
+    let authorization = match context.mfa.password_session(input).await {
+        Ok(authorization) => authorization,
+        Err(error) => {
+            limiter.release_unanswered_login(charge, &error).await;
+            record_password_submission(&pool, source, None).await?;
+            return Err(unavailable(error));
+        }
+    };
+    let refused = authorization.is_none();
     if refused {
         crate::login_http::record_failure(&pool).await;
     }
-    record_password_submission(&pool, source, refused.then_some(email.as_str())).await?;
-    if let Some(authorization) = authorization.map_err(unavailable)? {
+    let recorded =
+        record_password_submission(&pool, source, refused.then_some(email.as_str())).await;
+    if let Some(authorization) = authorization {
         if let Err(error) = limiter.accept_login_password(charge).await {
             return Ok(error.response(language, false));
         }
+        recorded?;
         let account = authorization.account;
         crate::login_http::rotate_password_session(
             &session,

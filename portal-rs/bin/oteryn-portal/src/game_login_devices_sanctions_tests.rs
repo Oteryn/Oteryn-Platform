@@ -32,7 +32,7 @@ impl Https {
             .with_no_client_auth();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let task = tokio::spawn(devices::tls::serve(listener, server, app));
+        let task = tokio::spawn(devices::tls::serve(listener, server, 64, app));
         Ok(Self {
             address,
             client: tokio_rustls::TlsConnector::from(Arc::new(client)),
