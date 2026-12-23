@@ -1319,7 +1319,8 @@ Keep the generated environment files and captured mail private.
 Unless [`host.json`](#test-host) keeps the database, each replacement recreates
 PostgreSQL, migrates it, installs the testing legal
 pages, seeds test accounts through the portal CLI and loads the sample data
-from the deployed SHA. This uses the updated host deploy script, Compose file
+from the deployed SHA, unless the host file asks for
+[real data](#real-data-instead-of-sample-data). This uses the updated host deploy script, Compose file
 and staging Dockerfile together. Candidate branches need the staging seed CLI,
 the sample SQL and the atlas files. The staging portal is reachable on
 `127.0.0.1:18080` on the host, including `/readyz`. Port 18080 is served by
@@ -1438,6 +1439,7 @@ compare form, paste the character IDs
 `019a0000-0000-7002-8000-000000000001,019a0000-0000-7002-8000-000000000002`.
 The sample feed refreshes short-lived read-model watermarks while staging is up.
 World registry status remains unknown without a Game server.
+None of this is loaded with `"sample_data": false`.
 
 Deploy-only runs build the serving image and finish once staging is ready.
 For qualification, the installed launcher builds the browser image and checks
@@ -1884,8 +1886,15 @@ the file, or without a key, the staging stack behaves as described above. To tur
 setting off on a test host, remove its key and keep the file: its presence also makes
 the deploy check the new image without touching the serving stack.
 
+`test_host` (default `false`) switches on the
+[features of a test host](CHARACTER_SERVICES.md#features-on-a-test-host-only),
+including staff write access to the data browser, privileged grants and security
+edits. A test host that had them must set it. It never applies on a host with
+production state.
+
 ```json
 {
+  "test_host": true,
   "keep_database": true,
   "edge": true,
   "tunnel": "host",
@@ -1939,6 +1948,49 @@ docker pull ghcr.io/oteryn/oteryn-full-stack-portal:<full-sha>
 ```
 
 The browser and PostgreSQL test images of a qualification are still built on the host.
+
+### Real data instead of sample data
+
+`"sample_data": false` in `host.json` (default `true`) makes a deploy load no sample
+data, start no sample feed, ship no synthetic atlas and name no `staging-sample`
+authority. Each authority then comes from
+[`character-services.env`](CHARACTER_SERVICES.md#real-data-from-game) alone; a value
+of `staging-sample` there is refused. A page without its feed shows its unavailable
+state. The staff analytics stay off, and the calculators have no staging policy.
+A real world enters the world list (`world_status`) through
+[`game-route publish`](CHARACTER_SERVICES.md#character-creation).
+
+A database that is not kept is simply empty after the next deploy. For a kept
+database that holds sample data, in this order:
+
+1. Set `"sample_data": false` in `host.json`, and the authorities, SANs and flags of
+   the real feeds in `character-services.env`.
+2. Deploy. The stack now runs without the sample feed; the old sample rows remain.
+   Register the real world with
+   [`game-route publish`](CHARACTER_SERVICES.md#character-creation), if it is not
+   there yet (a database that is not kept needs it after every deploy). The removal
+   leaves that world untouched.
+3. As root, in the directory of `staging-deploy.py`, run
+   `python3 staging-deploy.py remove-sample-data`. It changes nothing and prints, per
+   table, what it would remove (`remove <table> <rows>`).
+4. Run `python3 staging-deploy.py remove-sample-data --apply`. It stops the worker
+   (and the sample feed, if the stack still has one), writes a `pg_dump` to `dumps/`
+   as a deploy does, removes the rows in one transaction and starts the worker again.
+5. Check: a further dry run shows 0 for every `remove` line, `/readyz` answers, and the
+   world, ranking and character pages show only what Game published, or unavailable.
+
+The removal takes only the rows that `staging-sample-data.sql` writes, found by their
+fixed IDs or the `staging-sample` authority, and the statistics the worker derived
+from them. Accounts, staff, wallets, orders and what people created stay. The sample
+premium history is immutable and stays (`kept`). If something people made refers to a
+sample world or another row that would go, nothing is removed and the command names
+it (`blocked <table or column>`); remove that reference in the portal and run it
+again. A sample catalogue version that is still referred to stays, inactive
+(`hidden`). The command is refused on the production host, without `keep_database`,
+while a migration is unfinished and, with `--apply`, while `sample_data` is `true`.
+To go back, restore the dump as in
+[Going back to the previous build](#going-back-to-the-previous-build) with the current
+SHA, and remove `sample_data` from `host.json`.
 
 ### Keeping the database
 

@@ -32,14 +32,16 @@ The CLI owns these switches and refuses them in the host file. Still off:
 
 ### Features on a test host only
 
-On a host without production state the CLI also turns on account consents,
+With `"test_host": true` in [`host.json`](README.md#test-host), on a host without
+production state, the CLI also turns on account consents,
 signup email correction, the native-device and store-order pages, public profile
 details, the journal export and the entitlement ledger. With a staff host it adds
 account security edits, privileged grants, analytics (shown as unavailable
 without ingest), the data browser in `write` mode, staff commerce with the dummy
 provider, payment review and the store catalogue panel. Each deploy makes a new
-dummy-provider key in the run directory. A host with production state keeps all
-of these off.
+dummy-provider key in the run directory. The serving `portal-public` gets that key only
+with a staff host. Without the opt-in, which defaults to `false`, and on a host
+with production state all of these stay off.
 
 ### Store purchase and delivery
 
@@ -175,6 +177,10 @@ The owner supplies the OAuth client registration. The shape of the one-line
 {"enabled":true,"clients":[{"client_id":"<client UUID>","redirect_uris":["http://127.0.0.1/callback"]}]}
 ```
 
+The portal finishes a login only for a lowercase RFC 4122 UUID, version 1 to 8. An
+older file with another `client_id` is now refused before anything is stopped: give
+the client such a UUID first.
+
 The client ID must be a lowercase UUID, for example
 `019a0000-0000-7000-8000-0000000c11e7`, and the database must hold an enabled row for
 it. Any other ID signs the player in, but the portal then refuses the character list
@@ -233,6 +239,67 @@ devices, also supply its native HTTPS listener address and trust roots.
 staging uses the default of 600 game login requests a minute. The
 [order for raising it](README.md#game-login-budget) applies to every portal
 that sets it.
+
+### Real data from Game
+
+These keys need `"sample_data": false` in [`host.json`](README.md#real-data-instead-of-sample-data)
+and are refused while the sample data is on. Each is optional, and a flag stays
+off unless this file or the test-host switches turn it on. An ingest flag needs
+the authority, the SAN and the Game mTLS listener; every other flag set to
+`true` needs the authority. The character watches also need the deaths ingest
+and `OTERYN_LCFA_SOURCE_AUTHORITY`. With `"sample_data": false`,
+`OTERYN_CHARACTER_SERVICES_ENABLED=true` or `OTERYN_LCFA_ENABLED=true` in this file
+also needs `OTERYN_LCFA_SOURCE_AUTHORITY`.
+
+| Key | Holds | Format | Source |
+|---|---|---|---|
+| `PORTAL_PUBLIC_PROJECTIONS_ENABLED` | Public projection ingest and serving | `true` or `false` | Owner |
+| `PORTAL_PUBLIC_PROJECTIONS_AUTHORITY` | The one Game authority whose publications are accepted and shown | Authority identifier | Game coordinator |
+| `PORTAL_PUBLIC_PROJECTIONS_SAN` | Game publisher identity | Single DNS SAN, used by no other identity | Game peer certificate SAN |
+| `PORTAL_PUBLIC_PROJECTIONS_REQUESTS_PER_MINUTE` | Publisher request budget; optional | Whole number from 1 to 6000 | Staging operator |
+| `PORTAL_WORLD_DAILY_WORLDS` | Worlds of the daily world reports | Up to 256 distinct UUIDv7 ids, comma separated | Game world registry |
+| `PORTAL_DEATHS_V2_INGEST_ENABLED` | Character deaths ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_GUILDS_INGEST_ENABLED` | Guild ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_HOUSES_INGEST_ENABLED` | House ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_G4_SKILLS_INGEST_ENABLED` | Character skills ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_G4_ACHIEVEMENTS_INGEST_ENABLED` | Character achievements ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_G4_EQUIPMENT_INGEST_ENABLED` | Character equipment ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_G4_OUTFIT_INGEST_ENABLED` | Character outfit ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_WORLD_DAILY_INGEST_ENABLED` | Daily world report ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_STATS_WORLD_TOTALS_ENABLED` | World totals ingest and serving | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_STATS_ONLINE_INTERVALS_ENABLED` | Online interval ingest | `true` or `false` | Owner and Game coordinator |
+| `PORTAL_GUILDS_ENABLED` | Guild pages | `true` or `false` | Owner |
+| `PORTAL_HOUSES_SERVING_ENABLED` | House pages | `true` or `false` | Owner |
+| `PORTAL_G4_SKILLS_SERVING_ENABLED` | Character skills on pages | `true` or `false` | Owner |
+| `PORTAL_G4_ACHIEVEMENTS_SERVING_ENABLED` | Character achievements on pages | `true` or `false` | Owner |
+| `PORTAL_G4_EQUIPMENT_SERVING_ENABLED` | Character equipment on pages | `true` or `false` | Owner |
+| `PORTAL_G4_OUTFIT_SERVING_ENABLED` | Character outfit on pages | `true` or `false` | Owner |
+| `PORTAL_G4_PUBLIC_SERVING_QUALIFIED` | Public serving of the character families | `true` or `false` | Owner |
+| `PORTAL_WORLD_DAILY_PUBLIC_ENABLED` | Public daily world reports | `true` or `false` | Owner |
+| `PORTAL_STATS_WATCHES_ENABLED` | Character watches | `true` or `false` | Owner |
+| `PORTAL_STATS_WATCHES_G4_QUALIFIED` | Qualification of the watches | `true` or `false` | Owner |
+
+### World catalogue push
+
+These keys reach only `portal-public`, which serves
+`POST /internal/v1/world-catalog/publications` to Game through the
+`character-services` relay. The relay passes TCP bytes, so no proxy limits the
+body or the path. They work in both data modes. Each publisher SAN must differ
+from the other peer identities. An enabled push also sets
+`OTERYN_WORLD_CATALOG_PUBLICATION_ENABLED=true` for `portal-public`, without which
+the wiki would not move. The deploy checks what the portal checks at start:
+publisher IDs and SANs (lowercase DNS names) and worlds are unique, IDs and epochs
+use lowercase letters, digits, `.`, `_` and `-`, `ruleset_id` and
+`content_profile_id` are `name:name`, and UUIDs are lowercase. The push replaces a
+pinned catalogue source, so this file accepts none of its settings.
+
+| Key | Holds | Format | Source |
+|---|---|---|---|
+| `OTERYN_WORLD_CATALOG_PUSH_ENABLED` | World catalogue push ingress, test host only | `true` or `false` | Owner and Game coordinator |
+| `OTERYN_WORLD_CATALOG_PUBLISHERS` | Catalogue publishers and what each may publish | One-line JSON array of `{"publisher_id","san","worlds","authority_epoch","ruleset_id","content_profile_id"}` | Game coordinator and peer certificate SANs |
+| `OTERYN_WORLD_CATALOG_PRIMARY_WORLD` | The world shown first | UUID listed by one publisher | Game world registry |
+| `OTERYN_WORLD_CATALOG_PUSH_ALLOW_UNALLOCATED_EPOCH` | Test only: accepts a publisher whose epoch is `preproduction-unallocated`; optional | `true` or `false` | Owner and Game coordinator |
+| `OTERYN_WORLD_CATALOG_PUSH_MAX_BYTES` | Largest accepted publication; optional | Whole number from 1 to 268435456 | Staging operator |
 
 ### Files and networking
 

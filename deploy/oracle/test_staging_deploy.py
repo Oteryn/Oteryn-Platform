@@ -1484,7 +1484,8 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         with patch.object(staging, 'test_accounts', return_value={}), \
                 patch.object(staging.secrets, 'token_urlsafe', return_value='fixed'):
-            staging.configure(self.root, SHA)
+            with self.opted_in():
+                staging.configure(self.root, SHA)
         portal = (self.root / 'portal.env').read_bytes()
         self.assertIn(f'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN={staging.ORIGIN}', portal.decode().splitlines())
         digest = hashlib.sha256(portal).hexdigest()
@@ -1502,7 +1503,8 @@ class StagingDeploy(unittest.TestCase):
         }
         with self.root_character_file('# staging only\n\n' + ''.join(f'{k}={v}\n' for k, v in config.items())):
             *_, sensitive = staging.configure(self.root, SHA)
-        self.assertTrue(set(config.values()).issubset(sensitive))
+        self.assertTrue({value for value in config.values() if value != 'true'}.issubset(sensitive))
+        self.assertNotIn('true', sensitive)
         rendered = dict(line.split('=', 1) for line in (self.root / 'portal.env').read_text().splitlines())
         self.assertEqual({key: rendered[key] for key in config}, config)
         for key in set(staging.OFF) - config.keys():
@@ -1653,7 +1655,7 @@ class StagingDeploy(unittest.TestCase):
         production.mkdir()
         for test_host in (True, False):
             (self.root / 'admin-origin').write_text('https://staging-admin.example.com\n')
-            with self.subTest(test_host=test_host), \
+            with self.subTest(test_host=test_host), self.opted_in(), \
                     patch.object(staging, 'PRODUCTION_STATE',
                                  self.root / 'none' if test_host else production):
                 *_, sensitive = staging.configure(self.root, SHA)
@@ -1697,6 +1699,42 @@ class StagingDeploy(unittest.TestCase):
                 self.assertNotIn('secrets', resolved['services']['worker'])
                 self.assertNotIn('OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE',
                                  resolved['services']['worker']['environment'])
+
+    def opted_in(self, value=True):
+        return patch.object(self.staging, 'host_test_host', return_value=value)
+
+    def test_write_access_needs_the_host_file_opt_in(self):
+        staging = self.staging
+        (self.root / 'admin-origin').write_text('https://staging-admin.example.com\n')
+        staging.configure(self.root, SHA)
+        for name in ('portal.env', 'public.env'):
+            env = self.rendered(name)
+            for flag in staging.TEST_HOST_ADMIN_FLAGS:
+                self.assertEqual(env[flag], 'false', flag)
+            self.assertEqual(env['OTERYN_ADMIN_DATA_BROWSER'], 'off')
+        self.assertFalse((self.root / staging.COMMERCE_KEY).exists())
+        for value, accepted in ((True, True), (False, True), ('true', False), (1, False)):
+            with self.host_file({'test_host': value}):
+                if accepted:
+                    staging.host_settings()
+                else:
+                    with self.assertRaisesRegex(staging.Refusal, 'test_host must be'):
+                        staging.host_settings()
+
+    def test_the_test_host_opt_in_is_read_from_the_host_file(self):
+        with self.host_file({'test_host': True}):
+            self.staging.configure(self.root, SHA)
+        self.assertEqual(self.rendered()['OTERYN_ADMIN_DATA_BROWSER'], 'write')
+
+    def test_the_commerce_key_reaches_portal_public_only_with_a_staff_host(self):
+        staging = self.staging
+        with self.opted_in():
+            for staff, services in ((False, {'portal'}), (True, {'portal', 'portal-public'})):
+                if staff:
+                    (self.root / 'admin-origin').write_text('https://staging-admin.example.com\n')
+                staging.configure(self.root, SHA)
+                content = json.loads((self.root / staging.COMMERCE_COMPOSE).read_text())
+                self.assertEqual(set(content['services']), services)
 
     def test_staff_features_stay_off_without_a_staff_host(self):
         staging = self.staging
@@ -2080,7 +2118,7 @@ class StagingDeploy(unittest.TestCase):
         path.unlink(missing_ok=True)
         path.write_text(content if isinstance(content, str) else json.dumps(content))
         path.chmod(mode)
-        read = staging.host_settings
+        read = staging.read_host_file
         real = os.fstat
 
         def fstat(fd):
@@ -2091,7 +2129,7 @@ class StagingDeploy(unittest.TestCase):
             with patch.object(staging.os, 'fstat', side_effect=fstat):
                 return read()
 
-        return patch.object(staging, 'host_settings', side_effect=as_host_file)
+        return patch.object(staging, 'read_host_file', side_effect=as_host_file)
 
     def test_host_file_is_optional_and_refuses_anything_unexpected(self):
         staging = self.staging
@@ -2558,7 +2596,7 @@ class StagingDeploy(unittest.TestCase):
         with self.root_character_file(''.join(f'{k}={v}\n' for k, v in values.items())), \
                 patch.object(staging, 'staging_character_metadata', side_effect=metadata):
             *_, sensitive = staging.configure(self.root, SHA)
-        self.assertTrue(set(values.values()).issubset(sensitive))
+        self.assertTrue({value for value in values.values() if len(value) >= 16}.issubset(sensitive))
         overlay = self.root / staging.CHARACTER_COMPOSE
         self.assertEqual(overlay.stat().st_mode & 0o777, 0o600)
 
@@ -2624,7 +2662,8 @@ class StagingDeploy(unittest.TestCase):
         agent = {
             'cn': f'oteryn-admin-agent/{name}', 'identity': {'san': f'{name}.agent.fixture.invalid'},
             'allowed_worlds': ['019a0000-0000-7001-8000-000000000001'], 'allowed_nodes': ['node-a$b'],
-            'result_key': {'public_key': 'A' * 43, 'not_before': 1, 'not_after': 4102444800},
+            'result_key': {'public_key': '11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo',
+                           'not_before': 1, 'not_after': 4102444800},
         }
         agent.update(changes)
         return {key: value for key, value in agent.items() if value is not None}
@@ -2679,6 +2718,53 @@ class StagingDeploy(unittest.TestCase):
         return {name: (self.root / name).read_bytes() if (self.root / name).exists() else None
                 for name in names}
 
+    def test_ed25519_public_keys_are_checked_as_points(self):
+        check = self.staging.ed25519_public_key
+        # RFC 8032 test 1 and the base point.
+        for good in ('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
+                     '5866666666666666666666666666666666666666666666666666666666666666'):
+            self.assertTrue(check(bytes.fromhex(good)), good)
+        p = 2**255 - 19
+        small = [y.to_bytes(32, 'little') for y in (0, 1, p - 1)]
+        # y=2 has no x on the curve; p+1 is a non-canonical y.
+        for bad in (*small, (2).to_bytes(32, 'little'), (p + 1).to_bytes(32, 'little'),
+                    bytes.fromhex('26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05')):
+            self.assertFalse(check(bad), bad.hex())
+        with self.assertRaisesRegex(self.staging.Refusal, 'PORTAL_ADMIN_CONTROL_AGENTS_JSON.*curve point'):
+            self.staging.require_admin_agent(self.control_agent(
+                result_key={'public_key': 'A' * 43, 'not_before': 1, 'not_after': 4102444800}))
+
+    def test_operation_names_are_checked_against_the_catalogue_before_teardown(self):
+        staging = self.staging
+        source = (HERE.parents[1] / staging.ADMIN_CATALOG).read_text()
+        known = staging.admin_operation_names(source)
+        for name in ('world.broadcast', 'staff.ban', 'character.transfer.placement',
+                     'character.deletion.status.get'):
+            self.assertIn(name, known)
+        # Phase 1 rows exist in the catalogue but the portal refuses them here.
+        self.assertNotIn('world.list', known)
+        overlay = self.root / staging.CHARACTER_COMPOSE
+        for names, refused in ((['world.broadcast'], None), (['world.invented'], 'world.invented')):
+            overlay.write_text(json.dumps({'services': {'portal-public': {'environment': {
+                staging.ADMIN_OPERATIONS: json.dumps(names)}}}}))
+            with patch.object(staging, 'git', return_value=source) as git:
+                if refused:
+                    with self.assertRaisesRegex(staging.Refusal, f'{staging.ADMIN_OPERATIONS}.*{refused}'):
+                        staging.require_known_operations(self.root, self.root, SHA)
+                else:
+                    staging.require_known_operations(self.root, self.root, SHA)
+            git.assert_called_once_with(self.root, 'show', f'{SHA}:{staging.ADMIN_CATALOG}')
+        deploy = (HERE / 'staging-deploy.py').read_text()
+        self.assertLess(deploy.index('require_known_operations(prepared, checkout, sha)'),
+                        deploy.rindex('replace_stack(directory, sha, smtp_password'))
+
+    def test_admin_control_on_a_production_host_names_the_character_file(self):
+        self.staging.PRODUCTION_STATE.mkdir(parents=True)
+        with self.assertRaises(self.staging.Refusal) as error:
+            self.staging.admin_control(self.control_values(), {}, {})
+        self.assertTrue(str(error.exception).startswith('character-services.env: PORTAL_ADMIN_CONTROL_ENABLED'))
+        self.assertNotIn('host.json', str(error.exception))
+
     def test_admin_control_reaches_only_the_staff_portal_and_the_worker_flag(self):
         staging = self.staging
         values = self.control_values() | {
@@ -2688,7 +2774,9 @@ class StagingDeploy(unittest.TestCase):
         }
         sensitive = self.configure_control(values)
         control = {key: values[key] for key in staging.ADMIN_CONTROL_KEYS}
-        self.assertTrue(set(control.values()).issubset(sensitive))
+        self.assertIn(control[staging.ADMIN_AGENTS], sensitive)
+        self.assertTrue({value for value in control.values() if len(value) >= 16}.issubset(sensitive))
+        self.assertFalse({'true', '1', '45'} & set(sensitive))
         for name in ('portal.env', 'public.env', 'worker.env'):
             self.assertNotIn('PORTAL_ADMIN_CONTROL', (self.root / name).read_text(), name)
         services = json.loads((self.root / staging.CHARACTER_COMPOSE).read_text())['services']
@@ -3851,6 +3939,402 @@ class StagingDeploy(unittest.TestCase):
 
 
 # CI runs this file by name, so it also runs the tests of prepare-test-host.py.
+
+    REAL_WORLD = '01981111-1111-7111-8111-111111111111'
+
+    def real_data(self):
+        return patch.object(self.staging, 'host_sample_data', return_value=False)
+
+    def mtls_values(self):
+        staging = self.staging
+        return {
+            'OTERYN_CHARACTER_SERVICES_ENABLED': 'true', staging.CHARACTER_TLS_BIND: '0.0.0.0:18444',
+            'OTERYN_LCFA_SOURCE_AUTHORITY': 'fixture-portfolio',
+            **{key: f'{staging.CHARACTER_TLS_DIRECTORY}/{key}.pem' for key in staging.CHARACTER_TLS_FILES},
+        }
+
+    def projection_values(self):
+        return {
+            **self.mtls_values(),
+            'PORTAL_PUBLIC_PROJECTIONS_ENABLED': 'true',
+            'PORTAL_PUBLIC_PROJECTIONS_AUTHORITY': 'fixture-game',
+            'PORTAL_PUBLIC_PROJECTIONS_SAN': 'projections.fixture.invalid',
+            'PORTAL_DEATHS_V2_INGEST_ENABLED': 'true',
+        }
+
+    def catalog_values(self, **changes):
+        publisher = {
+            'publisher_id': 'fixture-publisher', 'san': 'catalog.fixture.invalid',
+            'worlds': [self.REAL_WORLD], 'authority_epoch': '1',
+            'ruleset_id': 'oteryn:ruleset', 'content_profile_id': 'oteryn:profile', **changes,
+        }
+        return {
+            **self.mtls_values(),
+            'OTERYN_WORLD_CATALOG_PUSH_ENABLED': 'true',
+            'OTERYN_WORLD_CATALOG_PUBLISHERS': json.dumps([publisher], separators=(',', ':')),
+            'OTERYN_WORLD_CATALOG_PRIMARY_WORLD': self.REAL_WORLD,
+            'OTERYN_WORLD_CATALOG_PUSH_MAX_BYTES': '268435456',
+        }
+
+    def test_the_oauth_client_uuid_rule_is_documented(self):
+        text = ' '.join((HERE / 'CHARACTER_SERVICES.md').read_text().split())
+        self.assertIn('RFC 4122 UUID, version 1 to 8', text)
+        self.assertIn('refused before anything is stopped', text)
+
+    def test_the_real_data_guide_names_the_world_step(self):
+        guide = (HERE / 'README.md').read_text().split('### Real data instead of sample data', 1)[1]
+        guide = guide.split('### Keeping the database', 1)[0]
+        self.assertIn('game-route publish', guide)
+        removal = self.staging.sample_removal_sql(True).decode()
+        self.assertIn('DELETE FROM world_status WHERE id = ANY(v_worlds);', removal)
+        self.assertEqual(removal.count('DELETE FROM world_status'), 1)
+
+    def test_host_sample_data_defaults_on_and_only_takes_a_boolean(self):
+        staging = self.staging
+        self.assertTrue(staging.host_sample_data())
+        for value, accepted in ((False, True), (True, True), ('false', False), (0, False), (None, False)):
+            with self.host_file({'sample_data': value}):
+                if accepted:
+                    staging.host_settings()
+                else:
+                    with self.assertRaisesRegex(staging.Refusal, 'sample_data'):
+                        staging.host_settings()
+
+    def test_real_data_renders_nothing_invented_and_no_sample_authority(self):
+        staging = self.staging
+        with self.real_data():
+            staging.configure(self.root, SHA)
+        self.assertTrue((self.root / staging.REAL_DATA).exists())
+        for name in ('portal.env', 'public.env', 'worker.env'):
+            self.assertNotIn('staging-sample', (self.root / name).read_text(), name)
+        portal = self.rendered()
+        for key in ('PORTAL_STAGING_SAMPLE_DATA', 'OTERYN_ATLAS_DIRECTORY', 'PORTAL_WORLD_DAILY_WORLDS',
+                    'PORTAL_PUBLIC_PROJECTIONS_AUTHORITY', 'OTERYN_LCFA_SOURCE_AUTHORITY',
+                    'OTERYN_ACCOUNT_CHARACTERS_AUTHORITY', 'PORTAL_CALCULATORS_EXPERIENCE_SOURCE',
+                    'OTERYN_ADMIN_ANALYTICS_AUTHORITY', 'OTERYN_ADMIN_ANALYTICS_PRIVACY'):
+            self.assertNotIn(key, portal)
+        for name in ('portal.env', 'public.env'):
+            self.assertEqual(self.rendered(name)['OTERYN_ADMIN_ANALYTICS_PRESENT'], 'false', name)
+
+    def test_real_data_refuses_a_feature_that_would_need_the_sample_roster(self):
+        for key in ('OTERYN_CHARACTER_SERVICES_ENABLED', 'OTERYN_LCFA_ENABLED'):
+            with self.real_data(), self.assertRaisesRegex(self.staging.Refusal,
+                                                          f'{key} needs OTERYN_LCFA_SOURCE_AUTHORITY'):
+                self.configure_store({key: 'true'})
+
+    def test_real_data_names_no_sample_authority_in_any_rendered_file(self):
+        with self.real_data():
+            self.configure_store({**self.projection_values(), **self.catalog_values()})
+        rendered = [path for path in self.root.iterdir()
+                    if path.suffix in ('.env', '.json') and path.name != 'character-services.env']
+        self.assertIn(self.root / self.staging.CHARACTER_COMPOSE, rendered)
+        for path in rendered:
+            self.assertNotIn('staging-sample', path.read_text(), path.name)
+
+    def test_the_sample_data_flag_is_read_from_the_host_file(self):
+        staging = self.staging
+        (self.root / staging.HOST_FILE).write_text('{"sample_data": false}')
+        (self.root / staging.HOST_FILE).chmod(0o644)
+        real = os.fstat
+
+        def as_root(fd):
+            info = real(fd)
+            return Mock(st_mode=info.st_mode, st_uid=0, st_gid=0, st_size=info.st_size)
+
+        with patch.object(staging.os, 'fstat', side_effect=as_root):
+            self.assertFalse(staging.host_sample_data())
+
+    def test_main_runs_the_removal_dry_unless_told_to_apply(self):
+        staging = self.staging
+        for argv, apply in ((['remove-sample-data'], False), (['remove-sample-data', '--apply'], True)):
+            with patch.object(staging.os, 'geteuid', return_value=0), patch.object(staging.os, 'umask'), \
+                    patch.object(staging, 'remove_sample_data', return_value=0) as remove:
+                self.assertEqual(staging.main(argv), 0)
+            remove.assert_called_once_with(apply)
+
+    def test_the_removal_names_only_tables_and_columns_of_the_migrations(self):
+        staging = self.staging
+        columns = {}
+        for path in sorted((HERE.parents[1] / 'portal-rs/migrations').glob('*.sql')):
+            sql = re.sub(r'--[^\n]*', '', path.read_text())
+            for table, body in re.findall(r'CREATE TABLE (?:IF NOT EXISTS )?(\w+)\s*\((.*?)\n\)', sql, re.S):
+                columns.setdefault(table, set()).update(re.findall(r'(?:^|,)\s*([a-z_]+)\s+[a-z]',
+                                                                   body, re.M))
+            for table, body in re.findall(r'ALTER TABLE (?:ONLY )?(\w+)([^;]*)', sql):
+                columns.setdefault(table, set()).update(re.findall(r'ADD COLUMN (?:IF NOT EXISTS )?(\w+)', body))
+        words = {'delete', 'from', 'where', 'or', 'and', 'not', 'exists', 'select', 'count', 'update', 'set', 'any',
+                 'is', 'null', 'now', 'split_part', 'nullif', 'in'}
+        for _, statement in (*staging.SAMPLE_REMOVAL, *staging.SAMPLE_FINAL, *staging.SAMPLE_BLOCKERS):
+            text = re.sub(r"'[^']*'|::\w+(\[\])?|\bv_\w+|\b[ev]\.", ' ', statement)
+            tables = re.findall(r'\b(?:FROM|UPDATE)\s+(\w+)', text)
+            known = set().union(*(columns[table] for table in tables))
+            used = {word.lower() for word in re.findall(r'\b[A-Za-z_]+\b', text)
+                    if word not in tables and word not in ('e', 'v')}
+            self.assertEqual(used - words - known, set(), statement)
+
+    def test_real_data_takes_authorities_from_the_character_file_only(self):
+        values = {**self.projection_values(), 'OTERYN_LCFA_SOURCE_AUTHORITY': 'fixture-portfolio',
+                  'PORTAL_LCFA_INTERNAL_IDENTITY': 'lcfa.fixture.invalid',
+                  'PORTAL_WORLD_DAILY_WORLDS': self.REAL_WORLD, 'PORTAL_WORLD_DAILY_INGEST_ENABLED': 'true'}
+        with self.real_data():
+            self.configure_store(values)
+        portal = self.rendered()
+        self.assertEqual(portal['PORTAL_PUBLIC_PROJECTIONS_AUTHORITY'], 'fixture-game')
+        self.assertEqual(portal['OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'], 'fixture-portfolio')
+        self.assertEqual(portal['PORTAL_WORLD_DAILY_WORLDS'], self.REAL_WORLD)
+        self.assertEqual(portal['PORTAL_DEATHS_V2_INGEST_ENABLED'], 'true')
+        with self.real_data(), self.assertRaisesRegex(self.staging.Refusal, 'staging sample authority'):
+            self.configure_store({**values, 'PORTAL_PUBLIC_PROJECTIONS_AUTHORITY': 'staging-sample'})
+
+    def test_projection_keys_need_real_data(self):
+        with self.assertRaisesRegex(self.staging.Refusal, 'sample_data false'):
+            self.configure_store(self.projection_values())
+
+    def test_projection_keys_are_strict(self):
+        staging = self.staging
+        watches = {'PORTAL_STATS_WATCHES_ENABLED': 'true', 'OTERYN_LCFA_SOURCE_AUTHORITY': None}
+        cases = (
+            ({'PORTAL_PUBLIC_PROJECTIONS_AUTHORITY': None}, 'AUTHORITY'),
+            ({'PORTAL_PUBLIC_PROJECTIONS_AUTHORITY': 'two words'}, 'AUTHORITY'),
+            ({'PORTAL_PUBLIC_PROJECTIONS_SAN': None}, 'PROJECTIONS_SAN'),
+            ({'PORTAL_PUBLIC_PROJECTIONS_SAN': '*.fixture.invalid'}, 'DNS name'),
+            ({'PORTAL_PUBLIC_PROJECTIONS_ENABLED': 'false'}, 'PROJECTIONS_ENABLED'),
+            ({'PORTAL_GUILDS_ENABLED': 'yes'}, 'true or false'),
+            ({staging.CHARACTER_TLS_BIND: None}, 'missing'),
+            ({'PORTAL_PUBLIC_PROJECTIONS_REQUESTS_PER_MINUTE': '6001'}, 'REQUESTS_PER_MINUTE'),
+            ({'PORTAL_WORLD_DAILY_INGEST_ENABLED': 'true'}, 'WORLD_DAILY_WORLDS'),
+            ({'PORTAL_WORLD_DAILY_WORLDS': '019a0000-0000-7001-8000-000000000001'}, 'real world'),
+            ({'PORTAL_WORLD_DAILY_WORLDS': f'{self.REAL_WORLD},{self.REAL_WORLD}'}, 'real world'),
+            (watches, 'OTERYN_LCFA_SOURCE_AUTHORITY'),
+        )
+        for changes, message in cases:
+            values = {**self.projection_values(), **changes}
+            values = {key: value for key, value in values.items() if value is not None}
+            with self.real_data(), self.assertRaisesRegex(staging.Refusal, message, msg=changes):
+                self.configure_store(values)
+
+    def test_projection_keys_are_names_the_portal_reads(self):
+        source = ''.join(path.read_text() for path in (HERE.parents[1] / 'portal-rs/crates').rglob('*.rs'))
+        for key in self.staging.PROJECTION_KEYS:
+            self.assertIn(key, source)
+
+    def test_catalog_push_reaches_portal_public_only(self):
+        staging = self.staging
+        for sample in (True, False):
+            with patch.object(staging, 'host_sample_data', return_value=sample):
+                *_, sensitive = self.configure_store(self.catalog_values())
+            services = json.loads((self.root / staging.CHARACTER_COMPOSE).read_text())['services']
+            self.assertEqual({name for name, service in services.items()
+                              if set(staging.CATALOG_KEYS) & set(service.get('environment', {}))},
+                             {'portal-public'})
+            environment = services['portal-public']['environment']
+            given = set(self.catalog_values()) & set(staging.CATALOG_KEYS)
+            self.assertLessEqual(given, set(environment))
+            self.assertNotIn(staging.CATALOG_UNALLOCATED, environment)
+            self.assertEqual(environment[staging.CATALOG_PUBLICATION], 'true')
+            for name in ('portal.env', 'public.env', 'worker.env'):
+                self.assertNotIn('OTERYN_WORLD_CATALOG', (self.root / name).read_text())
+            self.assertIn(self.catalog_values()['OTERYN_WORLD_CATALOG_PUBLISHERS'], sensitive)
+        # Off: nothing is added.
+        self.configure_store({**self.catalog_values(), 'OTERYN_WORLD_CATALOG_PUSH_ENABLED': 'false'})
+        self.assertNotIn('OTERYN_WORLD_CATALOG', (self.root / staging.CHARACTER_COMPOSE).read_text())
+
+    def test_catalog_push_keys_are_strict(self):
+        staging = self.staging
+        other = '01982222-2222-7222-8222-222222222222'
+        cases = [
+            {'OTERYN_WORLD_CATALOG_PUSH_ENABLED': '1'},
+            {'OTERYN_WORLD_CATALOG_PUBLISHERS': None},
+            {'OTERYN_WORLD_CATALOG_PRIMARY_WORLD': None},
+            {'OTERYN_WORLD_CATALOG_PRIMARY_WORLD': other},
+            {'OTERYN_WORLD_CATALOG_PUSH_MAX_BYTES': '268435457'},
+            {'OTERYN_WORLD_CATALOG_PUSH_MAX_BYTES': '0'},
+            {'OTERYN_WORLD_CATALOG_PUBLISHERS': '[]'},
+            {'OTERYN_WORLD_CATALOG_PUBLISHERS': '{}'},
+            {staging.CHARACTER_TLS_BIND: None},
+        ]
+        cases += [{'OTERYN_WORLD_CATALOG_PUBLISHERS': self.catalog_values(**change)[
+            'OTERYN_WORLD_CATALOG_PUBLISHERS']} for change in (
+                {'extra': 1}, {'san': '*.fixture.invalid'}, {'worlds': []}, {'worlds': ['x']},
+                {'worlds': [self.REAL_WORLD, self.REAL_WORLD]}, {'authority_epoch': '-1'},
+                {'ruleset_id': 'plain'}, {'content_profile_id': 7}, {'publisher_id': ''},
+                {'publisher_id': 'Upper'}, {'publisher_id': 'a:b'}, {'san': 'Catalog.fixture.invalid'},
+                {'worlds': ['00000000-0000-0000-0000-000000000000']}, {'ruleset_id': '1a:b'},
+                {'authority_epoch': 'preproduction-unallocated'})]
+        cases.append({'OTERYN_WORLD_CATALOG_PUSH_ALLOW_UNALLOCATED_EPOCH': 'yes'})
+        # Two publishers may share no id and no SAN.
+        first = json.loads(self.catalog_values()['OTERYN_WORLD_CATALOG_PUBLISHERS'])[0]
+        for change in ({'publisher_id': 'second'}, {'san': 'second.fixture.invalid'}):
+            cases.append({'OTERYN_WORLD_CATALOG_PUBLISHERS': json.dumps(
+                [first, {**first, 'worlds': [other], **change}])})
+        for changes in cases:
+            values = {**self.catalog_values(), **changes}
+            values = {key: value for key, value in values.items() if value is not None}
+            with self.assertRaises(staging.Refusal, msg=changes):
+                self.configure_store(values)
+        # One certificate name is one identity.
+        with self.real_data(), self.assertRaisesRegex(staging.Refusal, 'repeats an identity'):
+            self.configure_store({**self.projection_values(),
+                                  **self.catalog_values(san='projections.fixture.invalid')})
+
+    def test_an_unallocated_epoch_needs_the_allow_key(self):
+        staging = self.staging
+        values = {**self.catalog_values(authority_epoch='preproduction-unallocated'),
+                  staging.CATALOG_UNALLOCATED: 'true'}
+        self.configure_store(values)
+        services = json.loads((self.root / staging.CHARACTER_COMPOSE).read_text())['services']
+        self.assertEqual(services['portal-public']['environment'][staging.CATALOG_UNALLOCATED], 'true')
+
+    def test_a_pinned_catalogue_source_cannot_reach_a_push(self):
+        staging = self.staging
+        # The portal's pinned-source settings; the push does not start beside one,
+        # even an empty one, so no rendered file may name them.
+        names = [f'OTERYN_WORLD_CATALOG_{name}' for name in (
+            'FILE', 'SOURCE_REVISION', 'AUTHORITY_EPOCH', 'RULESET_ID', 'PROFILE_ID', 'SNAPSHOT_ID',
+            'SHA256', 'URL')]
+        self.configure_store(self.catalog_values())
+        for filename in ('portal.env', 'public.env', 'worker.env', staging.CHARACTER_COMPOSE):
+            text = (self.root / filename).read_text()
+            for name in names:
+                self.assertNotRegex(text, rf'{name}\b', filename)
+        for name in names:
+            with self.assertRaisesRegex(staging.Refusal, name, msg=name):
+                self.configure_store({**self.catalog_values(), name: 'x'})
+
+    def test_catalog_push_is_refused_on_a_production_host(self):
+        self.staging.PRODUCTION_STATE.mkdir(parents=True)
+        with self.assertRaisesRegex(self.staging.Refusal,
+                                    'character-services.env: OTERYN_WORLD_CATALOG_PUSH_ENABLED'):
+            self.configure_store(self.catalog_values())
+
+    def test_real_data_stack_loads_no_sample_and_starts_no_sample_feed(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        prepared = directory / '.prepare'
+        for real in (True, False):
+            prepared.mkdir(parents=True, exist_ok=True)
+            if real:
+                (prepared / staging.REAL_DATA).write_text('')
+            calls = self.replace_with(directory, prepared)
+            data = [item.kwargs.get('data') for item in calls]
+            up = next(item.args for item in calls if 'up' in item.args and 'portal' in item.args)
+            self.assertEqual(b'sample SQL' in data, not real)
+            self.assertEqual('sample-feed' in up, not real)
+            # The marker of an earlier deploy never outlives it.
+            (prepared / staging.REAL_DATA).unlink(missing_ok=True)
+
+    def removal(self, apply, report=(), *, sample=False, fail=None, real_stack=False):
+        """Runs remove-sample-data on an installed kept database against a fake Docker."""
+        staging = self.staging
+        self.kept_deploy(volume=False)
+        (self.root / 'run/current').write_text(SHA)
+        if real_stack:
+            (self.root / 'run' / SHA / staging.REAL_DATA).write_text('')
+        commands = self.removal_commands = []
+        mount = self.root / 'volume'
+
+        def run(args, **kwargs):
+            if args[:2] == ['docker', 'compose']:
+                args = args[10:]
+            data = kwargs.get('data')
+            commands.append((args, data))
+            if args[:3] == ['docker', 'volume', 'ls']:
+                return 'oteryn-staging_data\n'
+            if '{{.Mountpoint}}' in args:
+                return f'{mount}\n'
+            if 'pg_dump' in args:
+                kwargs['stdout'].write(b'dump bytes')
+            if data and data.startswith(b'BEGIN;'):
+                if fail and data.rstrip().endswith(fail):
+                    raise subprocess.CalledProcessError(1, ['docker'])
+                return ''.join(f'{line}\n' for line in report)
+            return subprocess.CompletedProcess([], 0)
+
+        output = io.StringIO()
+        with self.host_file({'keep_database': True}), patch('sys.stdout', new=output), \
+                patch.object(staging, 'host_sample_data', return_value=sample), \
+                patch.object(staging, 'run', side_effect=run):
+            self.removal_output = output
+            staging.remove_sample_data(apply)
+        return [data.rstrip().rsplit(b'\n', 1)[-1] if data else
+                next(word for word in ('volume', 'stop', 'start', 'pg_dump', 'pg_restore') if word in args)
+                for args, data in commands]
+
+    def test_remove_sample_data_is_a_dry_run_unless_applied(self):
+        steps = self.removal(False, ['remove world_status 3'], sample=True)
+        self.assertEqual([step for step in steps if step != 'volume'], [b'ROLLBACK;'])
+        self.assertIn('remove world_status 3', self.removal_output.getvalue())
+        self.assertIn('--apply', self.removal_output.getvalue())
+
+    def test_remove_sample_data_dumps_before_it_commits(self):
+        staging = self.staging
+        steps = self.removal(True, ['remove world_status 3'])
+        self.assertEqual([step for step in steps if step != 'volume'],
+                         [b'ROLLBACK;', 'stop', 'pg_dump', 'pg_restore', b'COMMIT;', 'start'])
+        stopped = next(args for args, _ in self.removal_commands if 'stop' in args)
+        self.assertEqual(stopped[-2:], ['sample-feed', 'worker'])
+        started = next(args for args, _ in self.removal_commands if 'start' in args)
+        self.assertEqual(started[-2:], ['start', 'worker'])
+        saved, = (self.root / staging.DUMPS).iterdir()
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+
+    def test_remove_sample_data_restarts_what_it_stopped_when_it_fails(self):
+        with self.assertRaisesRegex(self.staging.Refusal, 'changed nothing'):
+            self.removal(True, fail=b'COMMIT;')
+        started = next(args for args, _ in self.removal_commands if 'start' in args)
+        self.assertEqual(started[-2:], ['sample-feed', 'worker'])
+
+    def test_remove_sample_data_leaves_a_real_stack_without_a_sample_feed(self):
+        self.removal(True, real_stack=True)
+        self.assertFalse([args for args, _ in self.removal_commands if 'sample-feed' in args])
+
+    def test_remove_sample_data_stops_at_a_reference_it_may_not_break(self):
+        with self.assertRaisesRegex(self.staging.Refusal, 'premium_grants.world_id'):
+            self.removal(True, ['blocked premium_grants.world_id 0'])
+        self.assertFalse([args for args, _ in self.removal_commands if 'pg_dump' in args or 'stop' in args])
+
+    def test_remove_sample_data_apply_needs_the_host_flag_off(self):
+        with self.assertRaisesRegex(self.staging.Refusal, '"sample_data": false'):
+            self.removal(True, sample=True)
+        self.assertEqual(self.removal_commands, [])
+
+    def test_remove_sample_data_needs_a_test_host_with_a_kept_database(self):
+        staging = self.staging
+        with self.assertRaisesRegex(staging.Refusal, 'keep_database'):
+            staging.remove_sample_data(False)
+        with self.host_file({'keep_database': True}), \
+                self.assertRaisesRegex(staging.Refusal, 'installed kept database'):
+            staging.remove_sample_data(False)
+        staging.PRODUCTION_STATE.mkdir(parents=True)
+        with self.assertRaisesRegex(staging.Refusal, 'production host'):
+            staging.remove_sample_data(True)
+        self.assertEqual(staging.parse(['remove-sample-data'])[::2], ('remove-sample-data', ''))
+        self.assertEqual(staging.parse(['remove-sample-data', '--apply'])[::2], ('remove-sample-data', '--apply'))
+
+    def test_the_removal_knows_every_table_the_sample_sql_writes(self):
+        staging = self.staging
+        sql = re.sub(r'--[^\n]*', '', (HERE / 'staging-sample-data.sql').read_text())
+        temporary = set(re.findall(r'CREATE TEMP(?:ORARY)? TABLE (\w+)', sql))
+        written = set(re.findall(r'\b(?:INSERT INTO|UPDATE|COPY|DELETE FROM)\s+(?!SET\b)([\w.]+)', sql)) - temporary
+        handled = {table for table, _ in staging.SAMPLE_REMOVAL + staging.SAMPLE_FINAL}
+        known = handled | set(staging.SAMPLE_VERSIONED) | set(staging.SAMPLE_KEPT)
+        self.assertEqual(written - known, set())
+        self.assertEqual(handled & set(staging.SAMPLE_KEPT), set())
+        schema = ''.join(path.read_text() for path in (HERE.parents[1] / 'portal-rs/migrations').glob('*.sql'))
+        for table in known:
+            self.assertRegex(schema, rf'CREATE TABLE (?:IF NOT EXISTS )?(?:public\.)?{table}\b')
+        removal = staging.sample_removal_sql(True).decode()
+        for table in staging.SAMPLE_KEPT:
+            self.assertNotRegex(removal, rf'\b(?:DELETE FROM|UPDATE) {table}\b')
+        for forbidden in ('CASCADE', 'TRUNCATE', 'DISABLE', 'session_replication_role'):
+            self.assertNotIn(forbidden, removal)
+        self.assertIn("SET LOCAL lock_timeout = '5s';", removal)
+        # Every fixed id group is named by the removal. Deaths (7004) and league
+        # seasons and challenges (7008, 7009) go with their tables' authority.
+        groups = set(re.findall(r'019a0000-0000-(\d{4})-', sql))
+        self.assertEqual(groups - set(re.findall(r'019a0000-0000-(\d{4})-', removal)) - {'7004', '7008', '7009'}, set())
+
+
 from test_prepare_test_host import PrepareTestHost  # noqa: E402,F401
 
 
