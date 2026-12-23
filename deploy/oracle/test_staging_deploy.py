@@ -1865,6 +1865,8 @@ class StagingDeploy(unittest.TestCase):
         worker = compose.split('\n  worker:\n', 1)[1].split('\n  sample-feed:', 1)[0]
         self.assertIn('env_file:\n      - path: portal.env\n        format: raw', worker)
         self.assertIn('- path: worker.env\n        required: false', worker)
+        # The worker exits on a lost database connection.
+        self.assertIn('\n    restart: on-failure\n', worker)
 
         for origin in (staging.ORIGIN, 'https://staging.example.com'):
             with self.subTest(origin=origin):
