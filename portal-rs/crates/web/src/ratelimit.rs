@@ -337,6 +337,9 @@ impl RateLimiter {
     /// Return only this verified password's email/IP slot. A saturated window
     /// retains its denial marker. The cross-source password-work cap is charged
     /// even on success and cannot be reset with a known password.
+    ///
+    /// The statement does not wait for the disk: a crash can only leave this
+    /// success counted until its window ends, the stricter side.
     pub async fn accept_login_password(&self, charge: LoginCharge) -> Result<(), Denial> {
         let policy = NamedPolicy::IdentityLogin;
         // A dead pooled connection must not leave a verified password counted.
@@ -356,11 +359,13 @@ impl RateLimiter {
                  WHERE (limits.limiter_name, limits.key_hash, limits.window_start) =
                        (slot.limiter_name, slot.key_hash, slot.window_start)
                    AND slot.count=1
+             ), reduced AS (
+                 UPDATE web_rate_limits AS limits SET count=slot.count-1 FROM slot
+                 WHERE (limits.limiter_name, limits.key_hash, limits.window_start) =
+                       (slot.limiter_name, slot.key_hash, slot.window_start)
+                   AND slot.count>1
              )
-             UPDATE web_rate_limits AS limits SET count=slot.count-1 FROM slot
-             WHERE (limits.limiter_name, limits.key_hash, limits.window_start) =
-                   (slot.limiter_name, slot.key_hash, slot.window_start)
-               AND slot.count>1",
+             SELECT set_config('synchronous_commit','off',true)",
         )
         .bind(policy.name())
         .bind(charge.hash)

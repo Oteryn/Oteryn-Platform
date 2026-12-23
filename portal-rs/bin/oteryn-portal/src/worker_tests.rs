@@ -1470,7 +1470,7 @@ async fn handler_finishes_while_renewal_waits_for_capacity() -> TestResult {
                 &leases,
                 job,
                 Some(handler),
-                Duration::from_secs(15),
+                Duration::from_millis(100),
                 || renewal_started.notify_one(),
             ),
             control
@@ -1487,6 +1487,52 @@ async fn handler_finishes_while_renewal_waits_for_capacity() -> TestResult {
         started_at.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn short_job_finishes_on_its_claimed_lease() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    db.enqueue("gated", "short", 5).await?;
+    let job = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("job missing")?;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handler = Arc::new(GatedHandler {
+        started: started.clone(),
+        release: release.clone(),
+    });
+    let renewals = std::sync::atomic::AtomicUsize::new(0);
+    let control = async {
+        started.notified().await;
+        // The job waits here while the database answers, longer than one poll.
+        let running: i64 = query_scalar("SELECT count(*) FROM outbox WHERE state='running'")
+            .fetch_one(&db.pool)
+            .await?;
+        release.notify_one();
+        Ok::<_, sqlx::Error>(running)
+    };
+    let (result, running) = tokio::join!(
+        execute_observed(
+            &db.pool,
+            &db.pool,
+            job,
+            Some(handler),
+            Duration::from_secs(15),
+            || {
+                renewals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        ),
+        control
+    );
+    result?;
+    assert_eq!(running?, 1);
+    assert_eq!(renewals.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 1);
+    db.close().await
 }
 
 #[tokio::test]

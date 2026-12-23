@@ -1119,6 +1119,24 @@ async fn native_login_attempts_child() -> TestResult {
     ))
     .layer(Extension(oteryn_web::register::SignupAvailable(true)))
     .layer(Extension(CheckoutAvailability(true)));
+    // A refused first visit starts no session.
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/oauth/authorize?response_type=code&client_id=unknown",
+            "",
+            "",
+        )?)
+        .await?;
+    assert!(refused.status().is_client_error());
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
     let first_page = app
         .clone()
         .oneshot(request("GET", "/en/login", "", "")?)
@@ -2685,6 +2703,18 @@ async fn active_account(pool: &PgPool, email: &str) -> TestResult {
 pub(crate) async fn closed_connection_is_no_attempt(pool: &PgPool, app: Router) -> TestResult {
     let email = "closed-connection@example.test";
     active_account(pool, email).await?;
+    // A due hash upgrade makes the confirmation write the account row.
+    let outdated = oteryn_identity::password::PasswordConfig {
+        memory_kib: 8192,
+        iterations: 1,
+        parallelism: 1,
+    }
+    .hash("test password")?;
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE email=$1")
+        .bind(email)
+        .bind(outdated)
+        .execute(pool)
+        .await?;
     let response = app
         .clone()
         .oneshot(request("GET", "/en/login", "", "")?)
@@ -2802,13 +2832,41 @@ async fn postgres_login_after_database_restart_is_retryable() -> TestResult {
     db.close().await
 }
 
-/// The server closes connections after the session rotation committed. The
-/// browser must receive that session, and only with its durable sign-in record.
+/// Signed-in sessions of `email` that the response's cookie opens, with their
+/// sign-in record.
+async fn recorded_sessions(
+    pool: &PgPool,
+    response: &Response,
+    email: &str,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    let rotated = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok()?.split(';').next()?.split_once('='))
+        .find(|(name, _)| *name == session::COOKIE_NAME)
+        .map(|(_, token)| token.as_bytes().to_vec())
+        .ok_or("missing session cookie")?;
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM web_sessions s
+         JOIN accounts a ON a.id=s.account_id
+         JOIN security_events e ON e.session_id=s.session_id AND e.kind='login_succeeded'
+         WHERE s.id_hash=sha256($1::bytea) AND a.email=$2",
+    )
+    .bind(rotated)
+    .bind(email)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The server closes connections while a sign-in writes its session, its record
+/// or its consumed destination, or commits them. The browser must still receive one session, and
+/// only with its durable sign-in record.
 pub(crate) async fn rotated_session_reaches_the_browser(pool: &PgPool, app: Router) -> TestResult {
     use oteryn_db::test_support::{ConnectionLoss, connections_lost, lose_connections};
     let target = "/en/account/journal/reports";
     let losses = [
-        // Every waiting connection, before the new session's proof is read.
+        // Every waiting connection, while the new session is written.
         (
             ConnectionLoss::Waiting,
             "AFTER UPDATE ON web_sessions FOR EACH ROW
@@ -2825,6 +2883,12 @@ pub(crate) async fn rotated_session_reaches_the_browser(pool: &PgPool, app: Rout
             "BEFORE UPDATE ON web_sessions FOR EACH ROW
              WHEN (OLD.account_id IS NOT NULL AND jsonb_exists(OLD.data,'oauth_return')
                    AND NOT jsonb_exists(NEW.data,'oauth_return'))",
+        ),
+        // The connection that commits all three, before the commit takes effect.
+        (
+            ConnectionLoss::Commit,
+            "AFTER INSERT ON security_events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+             WHEN (NEW.kind='login_succeeded')",
         ),
     ];
     for (signed_in, (loss, trigger)) in (1_i64..).zip(losses) {
@@ -2854,25 +2918,11 @@ pub(crate) async fn rotated_session_reaches_the_browser(pool: &PgPool, app: Rout
         assert_eq!(response.status(), StatusCode::FOUND, "{trigger}");
         assert!(connections_lost(pool, 1).await?, "{trigger}");
         assert_eq!(location(&response)?, target);
-        let rotated = response
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok()?.split(';').next()?.split_once('='))
-            .find(|(name, _)| *name == session::COOKIE_NAME)
-            .map(|(_, token)| token.as_bytes().to_vec())
-            .ok_or("missing session cookie")?;
-        let recorded: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM web_sessions s
-             JOIN accounts a ON a.id=s.account_id
-             JOIN security_events e ON e.session_id=s.session_id AND e.kind='login_succeeded'
-             WHERE s.id_hash=sha256($1::bytea) AND a.email=$2",
-        )
-        .bind(rotated)
-        .bind(&email)
-        .fetch_one(pool)
-        .await?;
-        assert_eq!(recorded, 1, "{trigger}");
+        assert_eq!(
+            recorded_sessions(pool, &response, &email).await?,
+            1,
+            "{trigger}"
+        );
         assert_eq!(login_attempts(pool).await?, (0, 0, signed_in));
     }
     Ok(())
@@ -2887,5 +2937,282 @@ async fn postgres_closed_connection_keeps_the_rotated_session() -> TestResult {
     let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
     rotated_session_reaches_the_browser(&pool, app).await?;
     pool.close().await;
+    db.close().await
+}
+
+/// A sign-in whose record cannot be written signs nobody in, and the same
+/// browser can sign in once the record can be written again.
+pub(crate) async fn refused_record_leaves_no_session(pool: &PgPool, app: Router) -> TestResult {
+    let email = "refused-record@example.test";
+    active_account(pool, email).await?;
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let form = format!(
+        "_csrf={}&email={email}&password=test+password",
+        csrf(&body(response).await?)?
+    );
+    let target = "/en/account/journal/reports";
+    sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)")
+        .bind(target)
+        .execute(pool)
+        .await?;
+    let sessions = "SELECT session_id,encode(id_hash,'hex'),account_id,data FROM web_sessions";
+    type Row = (Uuid, String, Option<Uuid>, serde_json::Value);
+    let before: Vec<Row> = sqlx::query_as(sessions).fetch_all(pool).await?;
+    sqlx::query(
+        "ALTER TABLE security_events ADD CONSTRAINT refuse_sign_in_record
+         CHECK (kind <> 'login_succeeded') NOT VALID",
+    )
+    .execute(pool)
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(request("POST", "/en/login", &guest, &form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let after: Vec<Row> = sqlx::query_as(sessions).fetch_all(pool).await?;
+    assert_eq!(after, before, "the guest session must be unchanged");
+    sqlx::query("ALTER TABLE security_events DROP CONSTRAINT refuse_sign_in_record")
+        .execute(pool)
+        .await?;
+    let response = app
+        .oneshot(request("POST", "/en/login", &guest, &form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(location(&response)?, target);
+    assert_eq!(login_attempts(pool).await?, (0, 0, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_refused_sign_in_record_leaves_no_session() -> TestResult {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let app = router(db.pool.clone(), true, SessionLayer::new(db.pool.clone()));
+    refused_record_leaves_no_session(&db.pool, app).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_closed_connection_keeps_a_committed_sign_in_destination() -> TestResult {
+    use oteryn_db::test_support::{ConnectionLoss, connections_lost, lose_connections};
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = oteryn_db::test_support::untested_pool(&db.pool).await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let response = app.oneshot(request("GET", "/en/login", "", "")?).await?;
+    assert!(response.headers().contains_key(header::SET_COOKIE));
+    let target = "/en/account/journal/reports";
+    let session: Vec<u8> = sqlx::query_scalar(
+        "UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)
+         RETURNING id_hash",
+    )
+    .bind(target)
+    .fetch_one(&pool)
+    .await?;
+    lose_connections(
+        &pool,
+        ConnectionLoss::Own,
+        1,
+        "BEFORE UPDATE ON web_sessions FOR EACH ROW",
+    )
+    .await?;
+    let selected = committed_return(&pool, &session, None, CheckoutAvailability(true)).await?;
+    assert!(connections_lost(&pool, 1).await?);
+    assert_eq!(selected.as_deref(), Some(target));
+    // Used up: a second read finds nothing.
+    assert_eq!(
+        committed_return(&pool, &session, None, CheckoutAvailability(true)).await?,
+        None
+    );
+    pool.close().await;
+    db.close().await
+}
+
+/// An answer of the database that contains this text marks a commit to lose.
+const LOST_COMMIT: &[u8] = b"lose the answer of this commit";
+
+/// Forward one database connection. Once the server sends [`LOST_COMMIT`],
+/// forward nothing more: wait until the commit has succeeded, then hang up.
+async fn relay_until_lost_commit(
+    mut client: tokio::net::TcpStream,
+    mut server: tokio::net::TcpStream,
+    lost: Arc<std::sync::atomic::AtomicUsize>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut requests, mut to_client) = client.split();
+    let (mut answers, mut to_server) = server.split();
+    let forward_answers = async {
+        let mut recent: Vec<u8> = Vec::new();
+        let mut marked = false;
+        loop {
+            let mut chunk = Vec::with_capacity(4096);
+            if answers.read_buf(&mut chunk).await? == 0 {
+                return std::io::Result::Ok(());
+            }
+            recent.extend_from_slice(&chunk);
+            if !marked
+                && let Some(at) = recent
+                    .windows(LOST_COMMIT.len())
+                    .position(|bytes| bytes == LOST_COMMIT)
+            {
+                marked = true;
+                recent.drain(..at);
+            }
+            if !marked {
+                to_client.write_all(&chunk).await?;
+                // The mark may be split between two reads.
+                recent.drain(..recent.len().saturating_sub(LOST_COMMIT.len()));
+            } else if recent.windows(7).any(|bytes| bytes == b"COMMIT\0") {
+                lost.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+    };
+    tokio::select! {
+        sent = tokio::io::copy(&mut requests, &mut to_server) => sent.map(drop),
+        answered = forward_answers => answered,
+    }
+}
+
+/// The sign-in commits, but its connection closes before the answer arrives. The
+/// browser must receive that session; a repeated sign-in could not find its guest.
+#[tokio::test]
+async fn postgres_lost_commit_answer_delivers_the_committed_session() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let email = "lost-commit-answer@example.test";
+    active_account(&db.pool, email).await?;
+    let direct = oteryn_db::test_support::untested_pool(&db.pool).await?;
+    let options = (*direct.connect_options()).clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let relay = listener.local_addr()?;
+    let database = (options.get_host().to_owned(), options.get_port());
+    let lost = Arc::new(AtomicUsize::new(0));
+    let counter = lost.clone();
+    let accepting = tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = tokio::net::TcpStream::connect(&database).await else {
+                continue;
+            };
+            tokio::spawn(relay_until_lost_commit(client, server, counter.clone()));
+        }
+    });
+    let pool = direct.options().clone().connect_lazy_with(
+        options
+            .host("127.0.0.1")
+            .port(relay.port())
+            .ssl_mode(sqlx::postgres::PgSslMode::Disable),
+    );
+    // Deferred, so the server sends the mark while it answers the COMMIT.
+    sqlx::raw_sql(
+        "CREATE FUNCTION mark_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE NOTICE 'lose the answer of this commit'; RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER mark_commit AFTER INSERT ON security_events
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind='login_succeeded')
+         EXECUTE FUNCTION mark_commit()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let form = format!(
+        "_csrf={}&email={email}&password=test+password",
+        csrf(&body(response).await?)?
+    );
+    let response = app
+        .oneshot(request("POST", "/en/login", &guest, &form)?)
+        .await?;
+    assert_eq!(lost.load(Ordering::SeqCst), 1);
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(recorded_sessions(&db.pool, &response, email).await?, 1);
+    assert_eq!(login_attempts(&db.pool).await?, (0, 0, 1));
+    pool.close().await;
+    direct.close().await;
+    accepting.abort();
+    db.close().await
+}
+
+/// The account's password changes after it was verified and before the sign-in
+/// transaction starts. Nobody is signed in and nothing is recorded, first with
+/// the database guard, then by the sign-in's own check, which answers `stale`.
+pub(crate) async fn changed_credentials_leave_no_session(
+    pool: &PgPool,
+    app: Router,
+    stale: StatusCode,
+) -> TestResult {
+    // The attempt slot of a verified password is returned between the two steps.
+    sqlx::raw_sql(
+        "CREATE FUNCTION change_password() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE accounts SET password_hash='changed' WHERE password_hash<>'changed';
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER change_password AFTER DELETE ON web_rate_limits FOR EACH ROW
+         WHEN (OLD.limiter_name='identity-login') EXECUTE FUNCTION change_password()",
+    )
+    .execute(pool)
+    .await?;
+    for (email, status) in [
+        (
+            "changed-guarded@example.test",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("changed-checked@example.test", stale),
+    ] {
+        active_account(pool, email).await?;
+        let response = app
+            .clone()
+            .oneshot(request("GET", "/en/login", "", "")?)
+            .await?;
+        let guest = cookie(&response)?;
+        let form = format!(
+            "_csrf={}&email={email}&password=test+password",
+            csrf(&body(response).await?)?
+        );
+        let response = app
+            .clone()
+            .oneshot(request("POST", "/en/login", &guest, &form)?)
+            .await?;
+        assert_eq!(response.status(), status, "{email}");
+        let changed: bool =
+            sqlx::query_scalar("SELECT password_hash='changed' FROM accounts WHERE email=$1")
+                .bind(email)
+                .fetch_one(pool)
+                .await?;
+        assert!(changed, "the password must change during the sign-in");
+        // No counted attempt or failure: the old password had been accepted.
+        assert_eq!(login_attempts(pool).await?, (0, 0, 0), "{email}");
+        let recorded: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM security_events WHERE kind='login_succeeded'")
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(recorded, 0, "{email}");
+        sqlx::query("ALTER TABLE web_sessions DISABLE TRIGGER reset_session_authentication_guard")
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_changed_credentials_leave_no_session() -> TestResult {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let app = router(db.pool.clone(), true, SessionLayer::new(db.pool.clone()));
+    changed_credentials_leave_no_session(&db.pool, app, StatusCode::FOUND).await?;
     db.close().await
 }

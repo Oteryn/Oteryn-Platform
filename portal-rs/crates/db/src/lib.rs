@@ -173,10 +173,19 @@ pub fn connection_lost(error: &sqlx::Error) -> bool {
 
 /// Whether work that failed with `error` may run again: its connection was lost
 /// and the database answers now. The closed connections waiting in the pool are
-/// discarded first. Only for work that is safe to repeat after an unknown result.
+/// discarded first. A database that does not answer within [`RECONNECT_PROBE`]
+/// counts as down, so an outage delays the refusal by seconds, not by the pool's
+/// acquire timeout. Only for work that is safe to repeat after an unknown result.
 pub async fn reconnected(pool: &PgPool, error: &sqlx::Error) -> bool {
-    connection_lost(error) && tested_connection(pool).await.is_ok()
+    connection_lost(error)
+        && matches!(
+            tokio::time::timeout(RECONNECT_PROBE, tested_connection(pool)).await,
+            Ok(Ok(_))
+        )
 }
+
+/// How long [`reconnected`] waits for an answer.
+const RECONNECT_PROBE: Duration = Duration::from_secs(3);
 
 /// Run database work within one acquisition and execution deadline, then
 /// finish returning or closing the connection before releasing the caller's
@@ -705,6 +714,19 @@ mod tests {
         ping(&pool).await?;
         assert!(!reconnected(&pool, &sqlx::Error::RowNotFound).await);
         pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn silent_database_is_not_reconnected() -> Result<(), Box<dyn std::error::Error>> {
+        // The system accepts the connection; nothing ever answers on it.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("postgres://portal@{}/portal", silent.local_addr()?);
+        let pool = pool_options(1, Duration::ZERO).connect_lazy(&url)?;
+        let lost = sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into());
+        assert!(pool.options().get_acquire_timeout() > 2 * RECONNECT_PROBE);
+        let answered = tokio::time::timeout(2 * RECONNECT_PROBE, reconnected(&pool, &lost)).await?;
+        assert!(!answered);
         Ok(())
     }
 

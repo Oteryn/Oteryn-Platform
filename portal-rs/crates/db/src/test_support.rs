@@ -358,6 +358,9 @@ pub async fn seed_signup_editions(
 pub enum ConnectionLoss {
     /// The one that runs the statement.
     Own,
+    /// The one that runs the statement, inside its COMMIT, which then has no
+    /// effect. The trigger must be `AFTER` and `DEFERRABLE INITIALLY DEFERRED`.
+    Commit,
     /// The ones that wait in the pool.
     Waiting,
 }
@@ -384,8 +387,12 @@ pub async fn lose_connections(
     nth: i64,
     trigger: &str,
 ) -> Result<(), sqlx::Error> {
+    let constraint = match loss {
+        ConnectionLoss::Commit => "CONSTRAINT ",
+        ConnectionLoss::Own | ConnectionLoss::Waiting => "",
+    };
     let close = match loss {
-        ConnectionLoss::Own => "pg_terminate_backend(pg_backend_pid())",
+        ConnectionLoss::Own | ConnectionLoss::Commit => "pg_terminate_backend(pg_backend_pid())",
         ConnectionLoss::Waiting => {
             "pg_terminate_backend(pid,5000) FROM pg_stat_activity
              WHERE application_name=current_schema() AND pid<>pg_backend_pid()"
@@ -401,7 +408,7 @@ pub async fn lose_connections(
              IF nextval('connection_losses')={nth} THEN PERFORM {close}; END IF;
              RETURN NEW;
          END $$;
-         CREATE TRIGGER lose_connections {trigger} EXECUTE FUNCTION lose_connections()"
+         CREATE {constraint}TRIGGER lose_connections {trigger} EXECUTE FUNCTION lose_connections()"
     )))
     .execute(&mut *crate::tested_connection(pool).await?)
     .await?;

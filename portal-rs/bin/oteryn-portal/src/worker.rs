@@ -433,7 +433,11 @@ async fn execute_observed(
     };
     let future = handler.deliver(&job);
     tokio::pin!(future);
-    let mut heartbeat = tokio::time::interval(heartbeat_interval);
+    // The claim has just set the lease, so the first renewal waits one interval.
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + heartbeat_interval,
+        heartbeat_interval,
+    );
     let result = loop {
         tokio::select! {
             result = &mut future => break result,

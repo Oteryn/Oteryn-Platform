@@ -313,8 +313,16 @@ async fn audit02_shared_login_completion_deduplicates_history_and_email() -> Tes
                 get(
                     move |State(pool): State<PgPool>,
                           Extension(session): Extension<BrowserSession>| async move {
-                        complete_login(&pool, &session, account).await?;
-                        complete_login(&pool, &session, account).await?;
+                        for _ in 0..2 {
+                            let hash = session
+                                .identity_hash()
+                                .await
+                                .ok_or(StatusCode::UNAUTHORIZED)?;
+                            Sessions { pool: pool.clone() }
+                                .record_login(&Actor { account, hash })
+                                .await
+                                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                        }
                         Ok::<_, StatusCode>(StatusCode::OK)
                     },
                 ),
@@ -477,7 +485,7 @@ async fn postgres_session_routes_return_home_when_login_disabled() -> TestResult
 }
 
 #[tokio::test]
-async fn postgres_failed_password_completion_withholds_cookie_when_cleanup_fails() -> TestResult {
+async fn postgres_refused_password_completion_withholds_cookie_until_a_new_sign_in() -> TestResult {
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
@@ -498,12 +506,8 @@ async fn postgres_failed_password_completion_withholds_cookie_when_cleanup_fails
     let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions")
         .fetch_one(&db.pool)
         .await?;
-    sqlx::raw_sql(
-        "ALTER TABLE security_events ADD CONSTRAINT fail_login CHECK (kind <> 'login_succeeded');
-        CREATE FUNCTION refuse_login_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN RAISE EXCEPTION 'test cleanup failure'; END $$;
-        CREATE TRIGGER refuse_login_cleanup BEFORE DELETE ON web_sessions
-        FOR EACH ROW EXECUTE FUNCTION refuse_login_cleanup()",
+    sqlx::query(
+        "ALTER TABLE security_events ADD CONSTRAINT fail_login CHECK (kind <> 'login_succeeded')",
     )
     .execute(&db.pool)
     .await?;
@@ -528,15 +532,12 @@ async fn postgres_failed_password_completion_withholds_cookie_when_cleanup_fails
         )
         .fetch_one(&db.pool)
         .await?,
-        1,
-        "cleanup failure must leave the rotated row"
+        0,
+        "a refused sign-in record must leave no signed-in session"
     );
-    sqlx::raw_sql(
-        "ALTER TABLE security_events DROP CONSTRAINT fail_login;
-        DROP TRIGGER refuse_login_cleanup ON web_sessions",
-    )
-    .execute(&db.pool)
-    .await?;
+    sqlx::query("ALTER TABLE security_events DROP CONSTRAINT fail_login")
+        .execute(&db.pool)
+        .await?;
     let page = app
         .clone()
         .oneshot(request("GET", "/en/login", "", ""))
@@ -546,8 +547,10 @@ async fn postgres_failed_password_completion_withholds_cookie_when_cleanup_fails
         .split(';')
         .next()
         .ok_or("guest")?;
+    let token = guest.split_once('=').ok_or("guest")?.1;
     let csrf: String =
-        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id IS NULL")
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=sha256($1::bytea)")
+            .bind(token.as_bytes())
             .fetch_one(&db.pool)
             .await?;
     let signed_in = app
