@@ -11,6 +11,8 @@ services:
     restart: 'no'
     user: '1001:1001'
     init: true
+    # Unset means no limit. A value such as 5g applies from the next incarnation.
+    mem_limit: ${OTERYN_GAME_MEMORY:-0}
     labels:
       io.oteryn.launch-cycle: ${OTERYN_GAME_CYCLE:-uninitialized}
       io.oteryn.step-wait-receipts: ${OTERYN_STEP_WAIT_RECEIPTS:-0}

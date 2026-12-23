@@ -4,6 +4,7 @@ import argparse
 import base64
 from contextlib import ExitStack, contextmanager
 import fcntl
+import functools
 import hashlib
 import http.client
 import io
@@ -58,6 +59,62 @@ PORTAL_DB = 'portal_e2e_staging'
 TEST_DB = 'portal_staging_crate_tests'
 STAGING_PSQL = ('exec', '-T', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
                 '-U', 'portal', '-d', PORTAL_DB)
+# Optional settings of one host. See the README section "Test host".
+HOST_FILE = 'host.json'
+LIMITED_SERVICES = (
+    'postgres', 'mail', 'portal', 'portal-public', 'worker', 'ingress', 'sample-feed',
+    'character-services', 'staging-gateway', 'cloudflared',
+)
+LIMITS_COMPOSE = 'limits.compose.json'
+# With `edge` in host.json, only the listener relay joins the edge network, at
+# the address and under the name that the Caddyfile and Game expect there.
+EDGE_NETWORK = 'oteryn-oracle_private'
+EDGE_SUBNET = '172.18.0.0/16'
+EDGE_RELAY_ADDRESS = '172.18.0.12'
+EDGE_UPSTREAM = 'platform'
+EDGE_GATEWAY_BIND = '0.0.0.0:8081'
+# The gateway takes the client from X-Forwarded-For, but only from this address
+# of the relay. So the relay must carry the gateway port for nobody but the edge,
+# which overwrites that header. The filter and the trust are generated together.
+EDGE_ADDRESS = '172.18.0.10'
+EDGE_RELAY_NET_ADDRESS = '172.21.255.251'
+# The relay of staging.compose.yml, plus the source check on the gateway port.
+EDGE_RELAY = f"""\
+const net = require('node:net');
+for (const port of process.env.STAGING_CHARACTER_SERVICES_PORTS.split(',').map(Number)) {{
+  net.createServer(client => {{
+    if (port === {EDGE_GATEWAY_BIND.rpartition(':')[2]} && client.remoteAddress !== '{EDGE_ADDRESS}') {{
+      client.destroy();
+      return;
+    }}
+    const portal = net.connect(port, 'portal-public');
+    client.on('error', () => portal.destroy());
+    portal.on('error', () => client.destroy());
+    client.on('close', () => portal.destroy());
+    portal.on('close', () => client.destroy());
+    client.pipe(portal).pipe(client);
+  }}).listen(port, '0.0.0.0');
+}}
+"""
+# With `tunnel` set to `host`, the cloudflared of the host connects straight to
+# portal-public on the internal tunnel network and is its only trusted peer.
+TUNNEL_SUBNET = '172.31.254.0/29'
+TUNNEL_HOST_ADDRESS = '172.31.254.1'
+TUNNEL_PORTAL_ADDRESS = '172.31.254.3'
+MEMORY_RE = re.compile(r'([1-9][0-9]{0,6})([mg])')
+MINIMUM_MEMORY_MB = 16
+# Written to the prepared configuration when host.json sets keep_database, so
+# the replacement acts on the same decision as the generated configuration.
+KEEP_DATABASE = 'keep-database'
+DATABASE_VOLUME = f'{PROJECT}_data'
+# Secrets that rows or messages already sent depend on. A deploy that keeps the
+# database must keep them too.
+DATABASE_KEYS = 'database-keys.json'
+# Records the installation: pending until every first-install seed has run.
+DATABASE_STATE = 'database-state.json'
+DUMPS = 'dumps'
+DUMPS_KEPT = 7
+DUMP_MARGIN = 2 * 1024**3
 MAIL_TLS_RENEWAL_SECONDS = 5 * 24 * 60 * 60
 MAIL_TLS_RECEIPT = 'mail-tls-renewed'
 # Features this stack cannot finish stay off:
@@ -297,10 +354,11 @@ def environment():
     }
 
 
-def run(args, *, cwd=None, data=None, env=None, timeout=180, output=False, check=True):
+def run(args, *, cwd=None, data=None, env=None, timeout=180, output=False, check=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL):
     result = subprocess.run(
-        args, cwd=cwd or ROOT, input=data, stdin=subprocess.DEVNULL if data is None else None,
-        stdout=subprocess.PIPE if output else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        args, cwd=cwd or ROOT, input=data, stdin=stdin if data is None else None,
+        stdout=subprocess.PIPE if output else stdout, stderr=subprocess.DEVNULL,
         env=environment() | (env or {}), timeout=timeout, check=check, umask=0o022,
     )
     if output and check:
@@ -468,22 +526,35 @@ def build_context(directory, pg=False, browser=True):
         raise Refusal('staging Cargo dependencies must use crates.io or the pinned Askama patch')
 
 
+@functools.cache
+def host_architecture():
+    """The Docker server's own architecture: images are built and run natively."""
+    architecture = run(['docker', 'version', '--format', '{{.Server.Arch}}'], output=True).strip()
+    if architecture not in ('arm64', 'amd64'):
+        raise Refusal('staging requires an arm64 or amd64 Docker host')
+    return architecture
+
+
+def host_capacity():
+    return map(int, run(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}'],
+                        output=True).split())
+
+
 def require_capacity():
     # One test container at a time, alongside the serving stack.
-    cpus, memory = map(int, run(['docker', 'info', '--format', '{{.NCPU}} {{.MemTotal}}'],
-                               output=True).split())
+    cpus, memory = host_capacity()
     if cpus < 4 or memory < 10 * 1024**3:
         raise Refusal('staging requires at least 4 CPUs and 10 GiB of host memory')
 
 
 def image_tag(sha, target='runtime'):
     suffix = '' if target == 'runtime' else f'-{target}'
-    return f'{PROJECT}:{sha[:8]}{suffix}-arm64'
+    return f'{PROJECT}:{sha[:8]}{suffix}-{host_architecture()}'
 
 
 def verify_image(image, sha):
     info, = json.loads(run(['docker', 'image', 'inspect', image], output=True))
-    if info['Architecture'] != 'arm64' or (info['Config']['Labels'] or {}).get(REVISION) != sha:
+    if info['Architecture'] != host_architecture() or (info['Config']['Labels'] or {}).get(REVISION) != sha:
         raise Refusal('staging image provenance differs')
     return info
 
@@ -515,7 +586,7 @@ def build(directory, sha, target):
     portal = directory / 'portal-rs'
     image = image_tag(sha, target)
     recipe = recipe_digest()
-    args = ['docker', 'build', '--platform', 'linux/arm64', '--target', target,
+    args = ['docker', 'build', '--platform', f'linux/{host_architecture()}', '--target', target,
             '--build-arg', 'CARGO_BUILD_JOBS=2', '--build-arg', f'OTERYN_BUILD_COMMIT={sha}',
             '--label', f'{REVISION}={sha}', '--label', f'{RECIPE}={recipe}',
             '-f', str(ROOT / 'staging.Dockerfile'), '-t', image]
@@ -778,6 +849,63 @@ def character_compose(values):
     return {'services': services, 'x-game-lcfa': game_lcfa} if services or game_lcfa else {}
 
 
+def edge_attachment(values, listener):
+    """Adds the listener relay, and nothing else, to the test host's edge network."""
+    if os.path.lexists(PRODUCTION_STATE):
+        raise Refusal(f'{HOST_FILE}: edge is for a test host, this is the production host')
+    require_character_keys(values, (GATEWAY_BIND, *CHARACTER_TLS_FILES))
+    if 'staging-gateway' not in listener['services'] or values[GATEWAY_BIND] != EDGE_GATEWAY_BIND:
+        raise Refusal(f'character-services.env: edge needs the gateway login on {GATEWAY_BIND}={EDGE_GATEWAY_BIND}')
+    # Compose would report a missing network only after the teardown.
+    network = run(['docker', 'network', 'inspect', '--format',
+                   '{{range .IPAM.Config}}{{.Subnet}} {{end}}', EDGE_NETWORK], output=True, check=False)
+    if network.returncode or EDGE_SUBNET not in network.stdout.decode('utf-8', errors='replace').split():
+        raise Refusal(f'{HOST_FILE}: edge needs the Docker network {EDGE_NETWORK} with subnet {EDGE_SUBNET}')
+    # Game verifies this name, so take it from the certificate itself.
+    certificate = character_mount_file(values, CHARACTER_TLS_FILES[0], private=False)['source']
+    names = run(['openssl', 'x509', '-in', certificate, '-noout', '-ext', 'subjectAltName'],
+                output=True, check=False)
+    lines = names.stdout.decode('utf-8', errors='replace').splitlines()[1:]
+    name = lines[0].strip().removeprefix('DNS:') if len(lines) == 1 else ''
+    # A name without a dot could hide a service of the stack from the relay.
+    if names.returncode or '.' not in name or name != name.lower() or not valid_dns_san(name):
+        raise Refusal(f'{CHARACTER_TLS_FILES[0]} must carry exactly one lower-case DNS name with a dot for edge')
+    relay = listener['services']['character-services']
+    relay['networks'] = {
+        'net': {'ipv4_address': EDGE_RELAY_NET_ADDRESS},
+        'edge': {'ipv4_address': EDGE_RELAY_ADDRESS, 'aliases': [EDGE_UPSTREAM, name]},
+    }
+    relay['command'] = [EDGE_RELAY]
+    # The relay refuses host loopback on this port, so do not publish it there.
+    port = EDGE_GATEWAY_BIND.rpartition(':')[2]
+    relay['ports'].remove(f'127.0.0.1:{port}:{port}')
+    listener['services']['staging-gateway']['environment'] = {'GATEWAY_TRUSTED_PROXIES': EDGE_RELAY_NET_ADDRESS}
+    listener.setdefault('networks', {})['edge'] = {'external': True, 'name': EDGE_NETWORK}
+
+
+def host_tunnel(listener):
+    """Opens portal-public to the cloudflared process that already runs on the host."""
+    if os.path.lexists(ROOT / 'tunnel-token'):
+        raise Refusal(f'{HOST_FILE}: tunnel must not be set together with the file tunnel-token')
+    public = public_origin()
+    if public == ORIGIN or not admin_origin(public):
+        raise Refusal(f'{HOST_FILE}: tunnel needs public-origin and admin-origin')
+    portal = listener.setdefault('services', {}).setdefault('portal-public', {})
+    portal['networks'] = {'tunnel': {'ipv4_address': TUNNEL_PORTAL_ADDRESS}}
+    portal['environment'] = {
+        'OTERYN_TRUSTED_PROXY_MODE': 'cloudflare-tunnel',
+        'OTERYN_TRUSTED_TUNNEL_PEER': TUNNEL_HOST_ADDRESS,
+        # The names are public, so every page says that this is a test server.
+        'OTERYN_TEST_SERVER_NOTICE': 'true',
+    }
+    listener.setdefault('networks', {})['tunnel'] = {
+        'ipam': {'config': [{'subnet': TUNNEL_SUBNET, 'gateway': TUNNEL_HOST_ADDRESS}]},
+        # An isolated network has no address on the host, so no host process can
+        # reach it. The network stays internal: nothing is routed in or out.
+        'driver_opts': {'com.docker.network.bridge.gateway_mode_ipv4': 'nat'},
+    }
+
+
 def valid_dns_san(value):
     # The portal's rule for a client certificate identity.
     return len(value) <= 253 and all(
@@ -829,11 +957,10 @@ def store_kinds(values):
     return tuple(kinds)
 
 
-def store_catalogue():
-    """Returns the host's Store catalogue bytes, or None when the file is absent."""
-    refusal = f'{STORE_CATALOG} must be a root-owned regular file of 1 byte to 16 MiB, writable by root only'
+def root_file(name, limit, refusal):
+    """Returns the bytes of a root-owned host file, or None when it is absent."""
     try:
-        fd = os.open(ROOT / STORE_CATALOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(ROOT / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError:
@@ -843,11 +970,20 @@ def store_catalogue():
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
                     or (info.st_uid, info.st_gid) != (0, 0)
-                    or not 0 < info.st_size <= STORE_CATALOG_MAX_BYTES):
+                    or not 0 < info.st_size <= limit):
                 raise Refusal(refusal)
-            content = stream.read(STORE_CATALOG_MAX_BYTES + 1)
+            return stream.read(limit + 1)
     except OSError:
         raise Refusal(refusal) from None
+
+
+def store_catalogue():
+    """Returns the host's Store catalogue bytes, or None when the file is absent."""
+    content = root_file(
+        STORE_CATALOG, STORE_CATALOG_MAX_BYTES,
+        f'{STORE_CATALOG} must be a root-owned regular file of 1 byte to 16 MiB, writable by root only')
+    if content is None:
+        return None
     try:
         catalogue = json.loads(content)
     except (ValueError, RecursionError):
@@ -921,23 +1057,66 @@ def random_hex_key():
     return hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest()
 
 
-def test_accounts():
-    path = ROOT / 'test-accounts.json'
-    emails = (*PLAYERS, *STAFF)
+def host_settings():
+    """Returns (keep_database, limits, edge, tunnel) from the optional host file."""
+    content = root_file(
+        HOST_FILE, 64 * 1024,
+        f'{HOST_FILE} must be a root-owned regular file of 1 byte to 64 KiB, writable by root only')
+    if content is None:
+        return False, {}, False, False
+    try:
+        settings = json.loads(content, object_pairs_hook=distinct_members)
+    except (ValueError, RecursionError):
+        settings = None
+    if not isinstance(settings, dict) or settings.keys() - {'keep_database', 'limits', 'edge', 'tunnel'}:
+        raise Refusal(f'{HOST_FILE} must be a JSON object with only keep_database, limits, edge and tunnel')
+    keep = settings.get('keep_database', False)
+    if not isinstance(keep, bool):
+        raise Refusal(f'{HOST_FILE}: keep_database must be true or false')
+    edge = settings.get('edge', False)
+    if not isinstance(edge, bool):
+        raise Refusal(f'{HOST_FILE}: edge must be true or false')
+    if settings.get('tunnel', 'host') != 'host':
+        raise Refusal(f'{HOST_FILE}: tunnel can only be "host"')
+    limits = settings.get('limits', {})
+    if not isinstance(limits, dict) or limits.keys() - set(LIMITED_SERVICES):
+        raise Refusal(f'{HOST_FILE}: limits must map service names from {", ".join(LIMITED_SERVICES)}')
+    # Docker refuses more CPUs than the host has, but only after the teardown.
+    host_cpus, _ = host_capacity() if limits else (0, 0)
+    for service, limit in limits.items():
+        if not isinstance(limit, dict) or limit.keys() != {'cpus', 'memory'}:
+            raise Refusal(f'{HOST_FILE}: limits for {service} must be an object with cpus and memory')
+        cpus, memory = limit['cpus'], limit['memory']
+        if isinstance(cpus, bool) or not isinstance(cpus, (int, float)) or not 0.01 <= cpus <= host_cpus:
+            raise Refusal(f'{HOST_FILE}: cpus for {service} must be a number from 0.01 to the host CPU count')
+        size = MEMORY_RE.fullmatch(memory) if isinstance(memory, str) else None
+        if not size or int(size[1]) * (1024 if size[2] == 'g' else 1) < MINIMUM_MEMORY_MB:
+            raise Refusal(f'{HOST_FILE}: memory for {service} must be like 512m or 4g, '
+                          f'at least {MINIMUM_MEMORY_MB}m')
+    return keep, limits, edge, 'tunnel' in settings
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def private_json(name, create=None):
+    """Reads an owner-only host file. When it is absent, publishes create() once
+    without replacing an existing file, or returns None when there is no create."""
+    path = ROOT / name
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        accounts = {}
-        for email in emails:
-            entry = {'password': secrets.token_urlsafe(32)}
-            if email in TOTP_ACCOUNTS:
-                entry['totpSecret'] = base64.b32encode(secrets.token_bytes(20)).decode('ascii')
-            accounts[email] = entry
-        # Publish a complete file without replacing an existing one.
+        if create is None:
+            return None
         with tempfile.NamedTemporaryFile(mode='w', dir=ROOT) as stream:
             if os.geteuid() == 0:
                 os.fchown(stream.fileno(), 0, 0)
-            json.dump(accounts, stream, indent=2)
+            json.dump(create(), stream, indent=2)
             stream.write('\n')
             stream.flush()
             os.fsync(stream.fileno())
@@ -945,22 +1124,79 @@ def test_accounts():
                 os.link(stream.name, path)
             except FileExistsError:
                 pass
-        directory_fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        sync_directory(ROOT)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd) as stream:
         info = os.fstat(stream.fileno())
         owner = (0, 0) if os.geteuid() == 0 else (os.geteuid(), os.getegid())
         if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
                 or (info.st_uid, info.st_gid) != owner):
-            raise Refusal('test-accounts.json must be an owner-only (0600) regular file')
+            raise Refusal(f'{name} must be an owner-only (0600) regular file')
         try:
-            accounts = json.load(stream)
+            return json.load(stream)
         except (ValueError, UnicodeError):
-            raise Refusal('test-accounts.json is invalid') from None
+            raise Refusal(f'{name} is invalid') from None
+
+
+def database_state():
+    state = private_json(DATABASE_STATE)
+    if state is not None and (
+            not isinstance(state, dict) or state.keys() != {'state', 'sha', 'catalogue'}
+            or state['state'] not in ('pending', 'complete')
+            or not isinstance(state['sha'], str) or not SHA_RE.fullmatch(state['sha'])
+            or not isinstance(state['catalogue'], (str, type(None)))):
+        raise Refusal(f'{DATABASE_STATE} is invalid')
+    return state
+
+
+def write_database_state(state, sha, catalogue):
+    with tempfile.NamedTemporaryFile(mode='w', dir=ROOT, delete=False) as stream:
+        json.dump({'state': state, 'sha': sha, 'catalogue': catalogue}, stream)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(stream.name, ROOT / DATABASE_STATE)
+    sync_directory(ROOT)
+
+
+def database_volume_exists():
+    return DATABASE_VOLUME in run(['docker', 'volume', 'ls', '--format', '{{.Name}}'],
+                                  output=True).split()
+
+
+def database_keys():
+    """The secrets a kept database depends on: created once, before its volume."""
+    def create():
+        return {'password': secrets.token_urlsafe(32),
+                **{name: random_hex_key() for name in ('mfa', 'reset_delivery', 'unsubscribe')}}
+
+    keys = private_json(DATABASE_KEYS, None if database_volume_exists() else create)
+    if keys is None:
+        raise Refusal(f'the kept database volume exists without {DATABASE_KEYS}; restore that file '
+                      'or remove the volume to start over')
+    if (not isinstance(keys, dict)
+            or keys.keys() != {'password', 'mfa', 'reset_delivery', 'unsubscribe'}
+            or not all(isinstance(value, str) for value in keys.values())
+            or not re.fullmatch(r'[A-Za-z0-9_-]{43}', keys['password'])
+            or not all(re.fullmatch(r'[0-9a-f]{64}', value)
+                       for name, value in keys.items() if name != 'password')):
+        raise Refusal(f'{DATABASE_KEYS} has an invalid value')
+    return keys
+
+
+def test_accounts():
+    emails = (*PLAYERS, *STAFF)
+
+    def create():
+        accounts = {}
+        for email in emails:
+            entry = {'password': secrets.token_urlsafe(32)}
+            if email in TOTP_ACCOUNTS:
+                entry['totpSecret'] = base64.b32encode(secrets.token_bytes(20)).decode('ascii')
+            accounts[email] = entry
+        return accounts
+
+    accounts = private_json('test-accounts.json', create)
     if not isinstance(accounts, dict) or accounts.keys() != set(emails):
         raise Refusal('test-accounts.json has an unexpected account list')
     for email, entry in accounts.items():
@@ -976,8 +1212,17 @@ def test_accounts():
 
 
 def configure(directory, sha):
+    keep, limits, edge, tunnel = host_settings()
+    # The kept rows hold hashes of these passwords. New ones would not match.
+    state = database_state() if keep else None
+    if state and state['state'] == 'complete' and not (ROOT / 'test-accounts.json').exists():
+        raise Refusal('test-accounts.json is missing for the kept database')
     character = character_services_environment()
     listener = character_compose(character)
+    if edge:
+        edge_attachment(character, listener)
+    if tunnel:
+        host_tunnel(listener)
     store, catalogue, store_status = store_profile(character)
     write(directory / STORE_STATUS, store_status + '\n')
     catalogue_path = directory / STORE_CATALOG
@@ -998,7 +1243,16 @@ def configure(directory, sha):
         })
     else:
         (directory / CHARACTER_GATEWAY_ENV).unlink(missing_ok=True)
+    if limits:
+        write(directory / LIMITS_COMPOSE, json.dumps({'services': {
+            service: {'cpus': limit['cpus'], 'mem_limit': limit['memory']}
+            for service, limit in limits.items()}}) + '\n')
     db_password, smtp_password, test_password = (secrets.token_urlsafe(32) for _ in range(3))
+    keys = {}
+    if keep:
+        keys = database_keys()
+        db_password = keys['password']
+        write(directory / KEEP_DATABASE, '')
     browser_password = secrets.token_urlsafe(32)
     test_db = f'postgres://staging_tests:{test_password}@127.0.0.1:5432/{TEST_DB}'
     env_file(directory, 'compose.env', {
@@ -1025,12 +1279,12 @@ def configure(directory, sha):
         'PORTAL_CALCULATORS_TRAINING_SOURCE': 'StagingPolicy|training',
         'OTERYN_ENV': 'testing', 'APP_ENV': 'testing', 'OTERYN_BIND': '0.0.0.0:8080',
         'OTERYN_STATIC_DIR': '/app/static', 'OTERYN_PUBLIC_ORIGIN': ORIGIN,
-        'OTERYN_WEBAUTHN_RP_ID': 'localhost', 'OTERYN_MFA_KEY': random_hex_key(),
-        'OTERYN_RESET_DELIVERY_KEY': random_hex_key(), 'OTERYN_SMTP_HOST': 'mail',
-        'OTERYN_SMTP_PORT': '1025', 'OTERYN_SMTP_TLS_MODE': 'starttls',
+        'OTERYN_WEBAUTHN_RP_ID': 'localhost', 'OTERYN_MFA_KEY': keys.get('mfa') or random_hex_key(),
+        'OTERYN_RESET_DELIVERY_KEY': keys.get('reset_delivery') or random_hex_key(),
+        'OTERYN_SMTP_HOST': 'mail', 'OTERYN_SMTP_PORT': '1025', 'OTERYN_SMTP_TLS_MODE': 'starttls',
         'OTERYN_SMTP_USERNAME': 'portal', 'OTERYN_SMTP_PASSWORD': smtp_password,
         'OTERYN_MAIL_FROM': 'staging@example.invalid', 'OTERYN_SMTP_FROM': 'staging@example.invalid',
-        'OTERYN_NOTIFY_UNSUBSCRIBE_KEY': random_hex_key(),
+        'OTERYN_NOTIFY_UNSUBSCRIBE_KEY': keys.get('unsubscribe') or random_hex_key(),
         'OTERYN_NOTIFY_UNSUBSCRIBE_URL': f'{ORIGIN}/en/unsubscribe', 'SSL_CERT_FILE': '/trust/ca.pem',
         'OTERYN_DATABASE_URL': f'postgres://portal:{db_password}@postgres:5432/{PORTAL_DB}',
     })
@@ -1081,6 +1335,9 @@ def compose(directory, *args, qualification=False, **kwargs):
     overlay = directory / CHARACTER_COMPOSE
     if not qualification and overlay.is_file():
         files.extend(['-f', str(overlay)])
+    limits = directory / LIMITS_COMPOSE
+    if not qualification and limits.is_file():
+        files.extend(['-f', str(limits)])
     return run(['docker', 'compose', '-p', project, '--project-directory', str(directory),
                 '--env-file', str(directory / 'compose.env'), *files, *args], **kwargs)
 
@@ -1111,6 +1368,18 @@ def install_tls(directory, smtp_password=None):
         compose(directory, 'run', '--rm', '--no-deps', '-T', 'tls-install', data=payload.getvalue())
 
 
+def refresh_password_ranges(directory):
+    try:
+        fresh = compose(directory, *STAGING_PSQL, '-Atc', PASSWORD_RANGES_FRESH,
+                        output=True).strip()
+        if fresh == 'f':
+            compose(directory, *STAGING_PSQL, data=PASSWORD_RANGE_FIXTURE, timeout=600)
+        elif fresh != 't':
+            raise Refusal('unexpected staging password range freshness result')
+    except subprocess.SubprocessError as error:
+        raise Refusal(f'Staging password range refresh failed ({type(error).__name__})') from None
+
+
 def refresh_fixtures():
     with deploy_lock():
         sha = pointer('current')
@@ -1118,15 +1387,7 @@ def refresh_fixtures():
             return 0
         production_idle()
         directory = ROOT / 'run' / sha
-        try:
-            fresh = compose(directory, *STAGING_PSQL, '-Atc', PASSWORD_RANGES_FRESH,
-                            output=True).strip()
-            if fresh == 'f':
-                compose(directory, *STAGING_PSQL, data=PASSWORD_RANGE_FIXTURE, timeout=600)
-            elif fresh != 't':
-                raise Refusal('unexpected staging password range freshness result')
-        except subprocess.SubprocessError as error:
-            raise Refusal(f'Staging password range refresh failed ({type(error).__name__})') from None
+        refresh_password_ranges(directory)
 
         receipt = directory / MAIL_TLS_RECEIPT
         try:
@@ -1291,20 +1552,89 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql, *, prepar
         replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared)
 
 
+def installed_database(keep):
+    """Returns the state of a finished kept database, or None for a fresh one.
+    Runs before the teardown and refuses whatever could lose or orphan rows."""
+    state = database_state()
+    if not keep:
+        if state is not None:
+            raise Refusal(f'{HOST_FILE} no longer keeps the database that {DATABASE_STATE} records; '
+                          'remove that file to let the deploy discard it')
+        return None
+    if not database_volume_exists():
+        return None
+    if state is None:
+        raise Refusal(f'the kept database volume exists without {DATABASE_STATE}; restore that file '
+                      'or remove the volume to start over')
+    if state['state'] == 'pending':
+        # That installation never served, so nobody wrote to it.
+        return None
+    source = Path(run(['docker', 'volume', 'inspect', '--format', '{{.Mountpoint}}', DATABASE_VOLUME],
+                      output=True).strip())
+    if not source.is_absolute() or not source.is_dir():
+        raise Refusal('the kept database volume could not be measured')
+    used = 0
+    for parent, _, files in os.walk(source):
+        for name in files:
+            try:
+                used += os.lstat(os.path.join(parent, name)).st_blocks * 512
+            except FileNotFoundError:
+                pass  # The serving database recycles its own files.
+    if shutil.disk_usage(ROOT).free < used + DUMP_MARGIN:
+        raise Refusal('not enough free disk space to dump the kept database')
+    return state
+
+
+def dump_database(directory, sha):
+    """Publishes a checked dump of the database that build sha last migrated."""
+    dumps = ROOT / DUMPS
+    dumps.mkdir(mode=0o700, exist_ok=True)
+    info = dumps.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise Refusal(f'{DUMPS} must be an owner-only (0700) directory')
+    for stale in dumps.glob('.partial-*'):
+        stale.unlink()
+    fd, temporary = tempfile.mkstemp(prefix='.partial-', dir=dumps)
+    try:
+        with os.fdopen(fd, 'w+b') as stream:
+            compose(directory, 'exec', '-T', 'postgres', 'pg_dump', '-Fc', '-U', 'portal',
+                    '-d', PORTAL_DB, stdout=stream, timeout=3600)
+            os.fsync(stream.fileno())
+            stream.seek(0)
+            compose(directory, 'exec', '-T', 'postgres', 'pg_restore', '--list',
+                    stdin=stream, timeout=600)
+        stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        os.replace(temporary, dumps / f'{stamp}-{sha[:8]}.dump')
+        sync_directory(dumps)
+    except (OSError, subprocess.SubprocessError):
+        Path(temporary).unlink(missing_ok=True)
+        raise Refusal('the kept database could not be dumped; no migration was run') from None
+    for old in sorted(dumps.glob('*.dump'))[:-DUMPS_KEPT]:
+        old.unlink()
+
+
 def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared):
+    keep = (prepared / KEEP_DATABASE).exists()
+    installed = installed_database(keep)
     current = ROOT / 'run' / 'current'
     current.unlink(missing_ok=True)
     # Tear down optional services even when their host configuration was removed.
     compose(prepared, 'down', '--remove-orphans', '--timeout', '15',
             env={'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
     # Optional files that the new configuration omits must not survive a replay.
-    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV, STORE_CATALOG):
+    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV, STORE_CATALOG, LIMITS_COMPOSE, KEEP_DATABASE):
         if not (prepared / name).exists():
             (directory / name).unlink(missing_ok=True)
     for path in prepared.iterdir():
         path.replace(directory / path.name)
     write(directory / 'tunnel-profile', 'enabled\n' if tunnel else 'disabled\n')
+    if keep and not installed:
+        # Until this says complete, a later deploy starts over with a new volume.
+        write_database_state('pending', sha, None)
     for suffix in ('data', 'trust', 'mail_tls', 'browser_tls'):
+        if suffix == 'data' and installed:
+            continue
         volume = f'{PROJECT}_{suffix}'
         if run(['docker', 'volume', 'inspect', volume], check=False).returncode == 0:
             run(['docker', 'volume', 'rm', volume])
@@ -1312,19 +1642,33 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     receipt.unlink(missing_ok=True)
     install_tls(directory, smtp_password)
     compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'postgres', 'mail')
+    if installed:
+        dump_database(directory, installed['sha'])
+        write_database_state('complete', sha, installed['catalogue'])
     oneoff = ('run', '--rm', '--no-deps', '-T', 'portal')
     compose(directory, *oneoff, 'migrate')
+    # Installs only documents that nobody has edited or published yet.
     compose(directory, *oneoff, 'install-legal-pages')
-    seed_accounts(directory, accounts)
-    seed_store_catalogue(directory)
-    compose(directory, *STAGING_PSQL, data=REGISTRATION_POLICY, timeout=600)
-    try:
-        compose(directory, *STAGING_PSQL, data=sample_sql)
-    except subprocess.SubprocessError:
-        raise Refusal('staging sample data could not be applied') from None
+    if not installed:
+        seed_accounts(directory, accounts)
+    catalogue = directory / STORE_CATALOG
+    digest = hashlib.sha256(catalogue.read_bytes()).hexdigest() if catalogue.is_file() else None
+    # Importing the same file again would undo a later activation by staff.
+    if not installed or digest != installed['catalogue']:
+        seed_store_catalogue(directory)
+    if installed:
+        refresh_password_ranges(directory)
+    else:
+        compose(directory, *STAGING_PSQL, data=REGISTRATION_POLICY, timeout=600)
+        try:
+            compose(directory, *STAGING_PSQL, data=sample_sql)
+        except subprocess.SubprocessError:
+            raise Refusal('staging sample data could not be applied') from None
     profile = character_profile(directory)
     if profile.get('x-game-lcfa'):
         compose(directory, *STAGING_PSQL, data=GAME_LCFA_HANDOFF)
+    if keep:
+        write_database_state('complete', sha, digest or (installed or {}).get('catalogue'))
     services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
     profiles = tunnel.copy()
     listeners = [name for name in ('character-services', 'staging-gateway')

@@ -1,0 +1,58 @@
+# Overlay for a test host; never used on the production host:
+#   docker compose -f edge.compose.yml -f edge-test.compose.yml up -d
+# The names come from the .env file next to these files (README, "Test host").
+# Without this overlay the Caddyfile serves its default, production names.
+services:
+  edge:
+    mem_limit: 256m
+    volumes:
+      - ./edge-test.Caddyfile:/etc/caddy/edge-test.Caddyfile:ro
+      - ./edge-test-redirect.Caddyfile:/etc/caddy/edge-test-redirect.Caddyfile:ro
+    environment:
+      OTERYN_EDGE_PORTAL_HOST: ${OTERYN_EDGE_PORTAL_HOST:?set the portal host name}
+      OTERYN_EDGE_API_HOST: ${OTERYN_EDGE_API_HOST:?set the API host name}
+      # Served by the tunnel of the host, so without a certificate here.
+      OTERYN_EDGE_PORTAL_SITE: http://${OTERYN_EDGE_PORTAL_HOST:?set the portal host name}
+      OTERYN_EDGE_WWW_SITE: http://www.${OTERYN_EDGE_PORTAL_HOST:?set the portal host name}
+      OTERYN_EDGE_API_SITE: http://${OTERYN_EDGE_API_HOST:?set the API host name}
+      OTERYN_EDGE_LOGIN_HOST: ${OTERYN_EDGE_LOGIN_HOST:?set the login host name}
+      OTERYN_EDGE_GATEWAY_HOST: ${OTERYN_EDGE_GATEWAY_HOST:?set the gateway host name}
+      OTERYN_EDGE_GAME_HOST: ${OTERYN_EDGE_GAME_HOST:?set the Game host name}
+      # Optional, separated by commas: names answered with a redirect to the portal.
+      OTERYN_EDGE_REDIRECT_HOSTS: ${OTERYN_EDGE_REDIRECT_HOSTS:-}
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        refuse() { echo "invalid edge host name" >&2; exit 78; }
+        check() {
+          case "$$1" in
+            *[!a-z0-9.-]*|.*|-*|*.|*-|*..*|*.-*|*-.*) refuse ;;
+            *.*) ;;
+            *) refuse ;;
+          esac
+        }
+        used=" www.$$OTERYN_EDGE_PORTAL_HOST "
+        for name in "$$OTERYN_EDGE_PORTAL_HOST" "$$OTERYN_EDGE_API_HOST" "$$OTERYN_EDGE_LOGIN_HOST" \
+            "$$OTERYN_EDGE_GATEWAY_HOST" "$$OTERYN_EDGE_GAME_HOST"; do
+          case "$$name" in
+            oteryn.com|www.oteryn.com|api.oteryn.com|login.oteryn.com|gateway.oteryn.com|game.oteryn.com) refuse ;;
+          esac
+          check "$$name"
+          used="$$used$$name "
+        done
+        config=edge-test.Caddyfile
+        if [ -n "$$OTERYN_EDGE_REDIRECT_HOSTS" ]; then
+          case ",$$OTERYN_EDGE_REDIRECT_HOSTS," in *,,*) refuse ;; esac
+          sites=
+          set -f
+          IFS=,
+          for name in $$OTERYN_EDGE_REDIRECT_HOSTS; do
+            check "$$name"
+            case "$$used" in *" $$name "*) refuse ;; esac
+            used="$$used$$name "
+            sites="$$sites$${sites:+, }http://$$name"
+          done
+          export OTERYN_EDGE_REDIRECT_SITES="$$sites"
+          config=edge-test-redirect.Caddyfile
+        fi
+        exec caddy run --config "/etc/caddy/$$config" --adapter caddyfile

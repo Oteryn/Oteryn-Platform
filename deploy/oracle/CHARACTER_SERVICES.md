@@ -193,7 +193,9 @@ namespace. The gateway's published loopback port carries HTTP. The operator
 configures the Caddy or Cloudflare path for remote PC access, using HTTPS for
 the gateway and TCP/TLS passthrough for the native HTTPS listener where used.
 The Game mTLS port is for the trusted Game peer on the host. Keep it out of the
-desktop-facing edge routes.
+desktop-facing edge routes. On a test host, `"edge": true` in `host.json` also
+connects the relay to the edge network and gives the gateway port to the edge alone,
+without a loopback port; see [Test host](README.md#test-host).
 
 Remove the host file and redeploy to return to the standard staging profile.
 As with any staging replacement, coordinate the reset of the disposable

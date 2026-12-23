@@ -37,7 +37,8 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 STEP_WAIT_ENV = 'OTERYN_STEP_WAIT_RECEIPTS'
 CERTIFICATE_PENDING = 'gameplay-tls-restart-pending'
 CERTIFICATES = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
-GAME_HOST = 'game.oteryn.com'
+GAME_HOST = os.environ.get('OTERYN_EDGE_GAME_HOST', 'game.oteryn.com')
+HOST_RE = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
 PROBE_TIMEOUT = 5
 RECEIPT_TIMEOUT = 180
 
@@ -233,7 +234,7 @@ def read_certificate_file(path):
 def caddy_pair():
     certificates = list(CERTIFICATES.glob(f'*/{GAME_HOST}/{GAME_HOST}.crt'))
     if len(certificates) != 1:
-        raise RetryableGameError('expected one managed game.oteryn.com certificate')
+        raise RetryableGameError(f'expected one managed {GAME_HOST} certificate')
     cert = certificates[0]
     return read_certificate_file(cert), read_certificate_file(cert.with_suffix('.key'))
 
@@ -676,6 +677,9 @@ def main():
     args = sys.argv[1:]
     if args not in ([], ['--refresh-certificate'], ['--ensure-stopped']):
         raise RuntimeError('invalid Game supervisor arguments')
+    # Stopping must work even when the setting is wrong.
+    if args != ['--ensure-stopped'] and not HOST_RE.fullmatch(GAME_HOST):
+        raise RuntimeError('OTERYN_EDGE_GAME_HOST must be a lower-case DNS name')
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     if args == ['--refresh-certificate']:

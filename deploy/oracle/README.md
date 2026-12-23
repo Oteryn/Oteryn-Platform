@@ -52,6 +52,8 @@ image whose architecture or revision label differs, migrates with it and, only
 when `/opt/oteryn-oracle/game-runtime.compose.yml` is absent, installs that file
 with both image declarations set to it. Later releases go only through
 `actions-deploy.py game deploy-image`, which needs this installed, ready Game.
+The name ends in the Docker host's own architecture: `-arm64` on Oracle, `-amd64`
+on an amd64 [test host](#test-host). The other one is refused.
 The Game image carries its own inputs under `/opt/oteryn-game`: the World
 bundle `world.otbundle`, the NPC data project `npc-data/` with its
 `PROJECT_SHA256`, and the gameplay manifest named by the image's own
@@ -1265,7 +1267,8 @@ current only once its stack and tunnel are ready.
 The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
 Keep the generated environment files and captured mail private.
 
-Each replacement recreates PostgreSQL, migrates it, installs the testing legal
+Unless [`host.json`](#test-host) keeps the database, each replacement recreates
+PostgreSQL, migrates it, installs the testing legal
 pages, seeds test accounts through the portal CLI and loads the sample data
 from the deployed SHA. This uses the updated host deploy script, Compose file
 and staging Dockerfile together. Candidate branches need the staging seed CLI,
@@ -1458,3 +1461,351 @@ each with a fresh database and a role that cannot connect to the portal database
 The stack stays available after testing. The next deployment replaces it and
 removes staging images and checkouts beyond the last three distinct attempted
 SHAs, while preserving the serving checkout if a replacement never starts.
+
+## Test host
+
+A second host can run the same scripts as a long-lived test server: portal,
+gateway, edge and Game, with sandbox payments and `OTERYN_ENV=testing`. It can be
+arm64 or amd64; every image is built or loaded for the Docker host's own
+architecture and an image for the other one is refused. `actions-deploy.py` and
+the GitHub Actions deployments stay on the production host. Nothing in this section
+starts by itself, and nothing is started without the owner's deploy decision.
+
+| Name | Reaches | DNS | Target |
+| --- | --- | --- | --- |
+| `test.oteryn.com` | Portal | Tunnel | `http://172.31.254.3:8080` |
+| `test-staff.oteryn.com` | Staff panel | Tunnel | `http://172.31.254.3:8080` |
+| `test-api.oteryn.com` | Machine API, optional | Tunnel | `http://172.31.254.3:8080` |
+| `test-game.oteryn.com` | Game | DNS only | `<host address>:443`; the edge relays to 172.18.0.11:7172 |
+| `test-login.oteryn.com` | Login gateway | DNS only | `<host address>:443`; the edge passes to 172.18.0.12:8081 |
+| `test-gateway.oteryn.com` | Login gateway | DNS only | `<host address>:443`; the edge passes to 172.18.0.12:8081 |
+
+The owner supplies the tunnel rules and DNS records above, the
+`-amd64` Game image and the values in `character-services.env` that come from the
+Game coordinator. The scripts generate database passwords, portal keys, test
+accounts, the test CA with its certificates, the gateway token and the wrapping
+key. Keep the host's address out of this repository.
+
+### Order of steps
+
+1. Install Docker 28+ with Compose 2.30+, Python 3.11+, Git and OpenSSL. Create
+   the edge network before any other Compose project can take its range. The fixed
+   addresses 172.18.0.x and 172.30.84.0/24 are local to each host:
+
+   ```sh
+   docker network create --subnet 172.18.0.0/16 oteryn-oracle_private
+   ```
+
+2. Install the staging files as in [Staging](#staging), then the host settings
+   below as `/opt/oteryn-staging/host.json` (`root:root`, mode 0644).
+3. Write `https://test.oteryn.com` to `/opt/oteryn-staging/public-origin` and
+   `https://test-staff.oteryn.com` to `/opt/oteryn-staging/admin-origin`. In the tunnel
+   whose `cloudflared` runs on this host, add a rule with the target above for each
+   tunnel name, before any rule without a host name. Keep the public Host header and
+   the visitor IP header, leave Pseudo IPv4's overwrite mode off, and put the staff
+   name behind Cloudflare Access. The path rules of the `api.oteryn.com` site in the
+   `Caddyfile` do not apply to these names. Do not create `tunnel-token`.
+4. Create the character-services files. Each Game purpose has its own identity:
+
+   ```sh
+   python3 deploy/oracle/prepare-test-host.py \
+     --internal-name platform-internal.test.oteryn.internal \
+     game-evidence.test.oteryn.internal node-1.test.oteryn.internal \
+     game-ops.test.oteryn.internal game-characters.test.oteryn.internal \
+     game-character-commands.test.oteryn.internal \
+     game-character-services.test.oteryn.internal \
+     game-store.test.oteryn.internal game-premium.test.oteryn.internal \
+     game-restore.test.oteryn.internal
+   ```
+
+   It creates only what is absent, prints paths only and refuses the production host.
+   Under `/opt/oteryn-staging` it writes:
+
+   - `character-services-tls/`: `ca.crt`, `internal.crt` and `internal.key` for the
+     mTLS listener, `gateway-token` with `gateway-token.sha256`, and
+     `admission-wrapping.key`. Add `--native-name <name>` only if clients of the
+     native HTTPS listener trust the test CA; otherwise supply a public certificate.
+   - `character-services-state/custody` and `witness`, empty.
+   - `character-services-ca/ca.key`, which never leaves this root-only directory.
+   - `game-peers/<identity>.crt` and `.key`, one pair per Game purpose. Copy them to
+     where the Game configuration reads them, together with `ca.crt`.
+
+   Certificates last 825 days. To renew one, move its `.crt` and `.key` away and run
+   the same command again. Then write `character-services.env` as described in
+   [CHARACTER_SERVICES.md](CHARACTER_SERVICES.md), with the
+   [values below](#identities-authorities-and-the-edge).
+5. Install `edge.compose.yml`, `edge-test.compose.yml`, `Caddyfile`,
+   `edge-test.Caddyfile`, `edge-test-redirect.Caddyfile` and
+   `game-supervisor.py` in `/opt/oteryn-oracle`, with this root-owned
+   `/opt/oteryn-oracle/.env`. Leave `game-runtime.compose.yml` out:
+   `prepare-game.sh` installs it there with the right image, and only when absent.
+
+   ```sh
+   OTERYN_EDGE_PORTAL_HOST=test.oteryn.com
+   OTERYN_EDGE_API_HOST=test-api.oteryn.com
+   OTERYN_EDGE_LOGIN_HOST=test-login.oteryn.com
+   OTERYN_EDGE_GATEWAY_HOST=test-gateway.oteryn.com
+   OTERYN_EDGE_GAME_HOST=test-game.oteryn.com
+   OTERYN_EDGE_REDIRECT_HOSTS=oteryn.com,www.oteryn.com
+   OTERYN_GAME_MEMORY=5g
+   ```
+
+   Compose reads it for the files beside it. Without the memory line Game has no limit.
+   The [redirect line](#names-that-the-edge-does-not-serve) is optional.
+   Give the Game supervisor the same file with a drop-in for both
+   `oteryn-game.service` and `oteryn-game-certificate.service`:
+
+   ```ini
+   # /etc/systemd/system/<unit>.d/test-host.conf
+   [Service]
+   EnvironmentFile=/opt/oteryn-oracle/.env
+   ```
+
+   A missing drop-in leaves the supervisor on the production name, so it finds no
+   certificate and does not start Game. An empty or malformed name is refused.
+6. After the owner's deploy decision, run the staging deploy with `--deploy-only`,
+   build the edge image, start it with its test overlay, then prepare Game. Run
+   the last command from the reviewed checkout:
+
+   ```sh
+   python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --deploy-only
+   docker compose -f /opt/oteryn-oracle/edge.compose.yml \
+     -f /opt/oteryn-oracle/edge-test.compose.yml up -d
+   OTERYN_GAME_DB_MEMORY=3g OTERYN_GAME_IMAGE=oteryn-game:<40-hex sha>-amd64 \
+     bash deploy/oracle/prepare-game.sh
+   ```
+
+   Set `OTERYN_GAME_DB_MEMORY` on every later run too; without it the Game database
+   is recreated with no limit.
+
+   The overlay refuses to start with a missing, empty or malformed name. Always pass
+   both files; `edge.compose.yml` alone serves the production names. The first Game
+   start follows [Game runtime and restart ownership](#game-runtime-and-restart-ownership).
+7. Check the certificates of the names that point at the host:
+
+   ```sh
+   python3 edge-certificates.py --origin <host address> \
+     test-game.oteryn.com test-login.oteryn.com test-gateway.oteryn.com
+   ```
+
+### Identities, authorities and the edge
+
+These `character-services.env` values belong to the certificates of step 4. The
+switches, file paths, clock bounds and the other keys follow
+[CHARACTER_SERVICES.md](CHARACTER_SERVICES.md); replace the UUIDs with the test
+World and channel.
+
+| Key | Value |
+| --- | --- |
+| `GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY` | `game-evidence.test.oteryn.internal` |
+| `GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES` | `{"node-1.test.oteryn.internal":["<world UUID>/<channel UUID>"]}` |
+| `GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES` | `{"game-ops.test.oteryn.internal":["<world UUID>/<channel UUID>"]}` |
+| `PORTAL_LCFA_INTERNAL_IDENTITY` | `game-characters.test.oteryn.internal` |
+| `PORTAL_CHARACTER_COMMAND_IDENTITIES` | `{"game-character-commands.test.oteryn.internal":[]}` |
+| `PORTAL_CHARACTER_SERVICES_IDENTITY` | `game-character-services.test.oteryn.internal` |
+| `PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY` | `game-store.test.oteryn.internal` |
+| `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY` | `game-premium.test.oteryn.internal` |
+| `PORTAL_GAME_RESTORE_NOTICE_IDENTITY` | `game-restore.test.oteryn.internal` |
+| `GAME_AUTH_NATIVE_EVIDENCE_SOURCE_AUTHORITY` | `platform` |
+| `PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY` | `platform` |
+| `OTERYN_LCFA_SOURCE_AUTHORITY` | `oteryn-game-test-characters` |
+| `OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY` | `oteryn-game-test-commands` |
+| `PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY` | `oteryn-game-test-commands` |
+| `OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY` | `oteryn-game-test-commands` |
+| `OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY` | `oteryn-game-test-services` |
+| `PORTAL_CHARACTER_SERVICES_PROJECTION_AUTHORITY` | `oteryn-game-test-services` |
+| `PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY` | `oteryn-game-test-restore` |
+| `OTERYN_INTERNAL_TLS_BIND` | `0.0.0.0:8443` |
+| `GATEWAY_LISTEN_ADDR` | `0.0.0.0:8081` |
+
+`"edge": true` in `host.json` connects the staging stack to the edge and Game. Only
+the relay container `character-services` joins `oteryn-oracle_private`, as
+172.18.0.12, under the name `platform` and the DNS name in
+`OTERYN_INTERNAL_TLS_CERT_FILE`. The portal, its database and mail stay off that
+network. Then:
+
+- The edge passes the login and gateway names to `platform:8081`.
+- The Game container reaches the internal mTLS listener at
+  `platform-internal.test.oteryn.internal:8443`. TLS ends in the portal; the relay
+  passes bytes only.
+
+The deploy refuses the setting before anything is stopped when the gateway login is
+off or not on port 8081, the mTLS keys are missing, the certificate does not carry
+exactly one lower-case DNS name with a dot, the network is absent or has another
+range, or the host is the production host.
+
+Login rate limits stay per client. The edge overwrites `X-Forwarded-For` with the
+address it saw. The relay carries port 8081 only for the edge at 172.18.0.10 and closes
+every other connection to it, also from Game. The gateway trusts one address, the
+relay's own 172.21.255.251 on the internal network. The deploy generates the filter and
+that trust together; neither is a key in a host file. With this setting port 8081 is
+not published on host loopback. The three DNS-only names need only an A record;
+the edge listens on IPv4.
+
+This trusts fixed addresses on `oteryn-oracle_private`: 172.18.0.10 is the edge, and
+the edge itself takes client addresses from 172.18.0.20, the connector of
+`tunnel.compose.yml`. Do not start that connector here, and give neither address to
+another container.
+
+`test.oteryn.com`, `www.test.oteryn.com` and `test-api.oteryn.com` are plain HTTP
+sites on this edge, so it requests no certificate for them. The tunnel goes straight
+to the portal and does not use them. Do not point these names at the host in DNS.
+
+### Names that the edge does not serve
+
+This host also receives production names, from the production tunnel and from DNS
+records. `edge-test.Caddyfile` answers 404 over HTTP to every name except the test
+names, to a request without a Host header and to a bare address. On 443 a handshake
+for any other name fails, and only `test-game.oteryn.com` is relayed to Game. No
+certificate is requested for a production name, and the overlay refuses one as a test
+name.
+
+`OTERYN_EDGE_REDIRECT_HOSTS` lists names, separated by commas, that get a temporary
+redirect (302) to the portal test host over plain HTTP, with path and query. Empty or
+absent turns it off. The answer is marked `no-store` and sends no HSTS header. The
+overlay refuses a malformed name, a repeated one and a test name.
+
+In the production tunnel, point the rules for `oteryn.com` and `www.oteryn.com` at
+`http://172.18.0.10:80`. A rule to `https://172.18.0.10:443` cannot get the redirect:
+the edge has no certificate for these names, so the handshake fails and visitors see
+an error from Cloudflare (502).
+
+### The tunnel of the host
+
+`"tunnel": "host"` in `host.json` is for a host whose own `cloudflared` process serves
+the test names. It cannot be combined with the file `tunnel-token`, and it needs
+`public-origin` and `admin-origin`. The stack then starts no connector and waits for
+none. `portal-public` has the fixed address 172.31.254.3 on the internal network
+`tunnel`, with no published port. It trusts `CF-Connecting-IP` only from 172.31.254.1,
+the address that this network has on the host. The setting also gives the public
+portal `OTERYN_TEST_SERVER_NOTICE=true`.
+
+By default Docker gives that network no address on the host, so a host process could
+not connect. The setting changes that, and the network stays internal. Two effects
+remain: every local process on the host can connect and name a client address, and
+`portal-public` with its gateway can reach services that listen on all host addresses.
+
+Only the edge publishes ports outside the host, 443 and 80. Port 80 serves the
+certificate challenge and the redirects. Everything else is on 127.0.0.1 or not
+published.
+
+### Later Game releases and image builds
+
+`actions-deploy.py` does not serve this host, so later Game releases are loaded by
+hand, after the owner's deploy decision. Copy the reviewed `-amd64` image archive to
+the host. Then, from the reviewed checkout:
+
+```sh
+image=oteryn-game:<40-hex sha>-amd64
+docker load --input image.tar
+systemctl start oteryn-game-backup.service
+systemctl stop oteryn-game.service
+OTERYN_GAME_DB_MEMORY=3g OTERYN_GAME_IMAGE="$image" bash deploy/oracle/prepare-game.sh
+sed -i -E "s#^(    image:) oteryn-game:[^ ]+\$#\1 $image#" /opt/oteryn-oracle/game-runtime.compose.yml
+grep -cxF "    image: $image" /opt/oteryn-oracle/game-runtime.compose.yml
+systemctl start oteryn-game.service
+```
+
+Stop at the first command that fails. `prepare-game.sh` checks the image and migrates
+the database; it never changes an installed runtime file. The count must be 2, for
+Game and its operations tool, before the last command. An old image does not undo a
+migration, so the backup must succeed first. Install `game-backup.py` in
+`/opt/oteryn-oracle` and `oteryn-game-backup.service` with its timer once Game
+PostgreSQL runs, with the spool directory and HBA rule from
+[Oracle Actions operations](#oracle-actions-operations). The supervisor starts the
+new image as it stands: it asks for a release record only when `actions-deploy.py`
+left one.
+
+Never build a Game release image on this host while its services run. With two jobs
+the build uses about 15 GB of memory. Build it elsewhere and load it, or stop the
+stack first. `staging-deploy.py` does build the portal image on this host, beside the
+running stack. Its memory use has not been measured on this host.
+
+### Host settings
+
+`host.json` is optional. It must be a regular `root:root` file that only root can
+write. Unknown keys and wrong values are refused before anything is stopped. Without
+the file, or without a key, the staging stack behaves as described above.
+
+```json
+{
+  "keep_database": true,
+  "edge": true,
+  "tunnel": "host",
+  "limits": {
+    "postgres": {"cpus": 2, "memory": "4g"},
+    "portal": {"cpus": 1, "memory": "1g"},
+    "portal-public": {"cpus": 2, "memory": "1g"},
+    "worker": {"cpus": 1, "memory": "768m"},
+    "staging-gateway": {"cpus": 0.5, "memory": "256m"},
+    "mail": {"cpus": 0.1, "memory": "192m"},
+    "cloudflared": {"cpus": 0.25, "memory": "128m"},
+    "ingress": {"cpus": 0.1, "memory": "128m"},
+    "sample-feed": {"cpus": 0.05, "memory": "64m"},
+    "character-services": {"cpus": 0.1, "memory": "64m"}
+  }
+}
+```
+
+This is the example for 8 cores and 22 GB: portal PostgreSQL 4g, the portal
+processes and gateway 3g, the small services 576m, which is what they have without
+`limits`. With Game 5g, Game PostgreSQL 3g and the edge 256m that is just under
+16 GB. The rest is for the system and for image builds,
+which have no memory limit. Browser qualification needs up to 7 GB more, so prefer
+`--deploy-only` while Game runs. The PostgreSQL settings do not depend on the limit:
+the default 128 MB of shared buffers fits, and the rest of the limit serves as page
+cache. `limits` changes only the serving stack.
+
+### Keeping the database
+
+With `keep_database`, a deploy keeps the `data` volume and replaces the others. Turn
+it on before the first deploy. If the volume already exists from an earlier deploy,
+the deploy refuses, because the keys of that database are gone; remove the volume
+by hand to start over.
+
+- `/opt/oteryn-staging/database-keys.json` (0600) is created once. It holds the
+  database password and the keys for TOTP secrets, queued mail and unsubscribe
+  links. Back it up together with the dumps; without it the deploy refuses.
+- `/opt/oteryn-staging/database-state.json` records the installation. It says
+  `pending` until all first-install data is loaded. If a deploy stops before that,
+  the next one drops the volume and starts over: that database never served anyone.
+- Test accounts, the sample data and the registration switch are applied on the first
+  install only. A later deploy migrates, adds legal documents that nobody has edited,
+  renews the offline password ranges when needed and imports `store-catalog.json` only
+  if the file changed. A catalogue that staff activated in the panel therefore stays.
+  Newer sample data in a branch does not reach a kept database.
+- Turning `keep_database` off again is refused while `database-state.json` exists.
+  Remove that file to let the next deploy discard the database.
+
+Before migrations, each later deploy writes a checked `pg_dump -Fc` to
+`/opt/oteryn-staging/dumps/<UTC time>-<build>.dump` (root only). The name carries the
+build that last migrated that database. A failed dump stops the deploy before any
+migration; the old stack is already down then, and the database is untouched. The
+last seven dumps stay. Every retry of a deploy adds one, so copy a dump you may need
+to another place first. The deploy refuses before the teardown when the disk has less
+free space than the size of the volume plus 2 GB.
+
+### Going back to the previous build
+
+An older image does not undo a migration, and it refuses a newer schema. Going back
+means restoring the dump that was taken before the newer build, and loses everything
+written since. The older SHA must again be the head of a `codex/*` or `staging/*`
+branch. The commands below erase the current database:
+
+```sh
+cd /opt/oteryn-staging
+dump=dumps/<UTC time>-<build>.dump
+docker stop oteryn-staging-portal-1 oteryn-staging-portal-public-1 \
+  oteryn-staging-worker-1 oteryn-staging-sample-feed-1
+docker exec oteryn-staging-postgres-1 dropdb -U portal --force portal_e2e_staging
+docker exec oteryn-staging-postgres-1 createdb -U portal portal_e2e_staging
+docker exec -i oteryn-staging-postgres-1 pg_restore -U portal -d portal_e2e_staging \
+  --exit-on-error --single-transaction < "$dump"
+python3 staging-deploy.py deploy <older full-sha> --deploy-only
+```
+
+The same steps with the current SHA restore a dump without changing the build. A dump
+holds only the portal database. The signing custody and evidence witness under
+`character-services-state/` stay as they are and can be ahead of a restored database;
+agree on that with the Game coordinator. An unchanged `store-catalog.json` is not
+imported again after a restore.

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from contextlib import nullcontext
+import re
 import select
 import stat
 import subprocess
@@ -39,6 +40,9 @@ class StagingDeploy(unittest.TestCase):
         staging_root = patch.object(self.staging, 'ROOT', self.root)
         staging_root.start()
         self.addCleanup(staging_root.stop)
+        architecture = patch.object(self.staging, 'host_architecture', return_value='arm64')
+        architecture.start()
+        self.addCleanup(architecture.stop)
 
     def cli(self, argv, capture=False, *, ssh=False):
         with patch.object(self.staging.os, 'geteuid', return_value=0), \
@@ -1686,6 +1690,343 @@ class StagingDeploy(unittest.TestCase):
             self.replace_with(directory, prepared, side_effect=reject)
         self.assertIsNone(staging.pointer('current'))
 
+    def test_images_follow_the_docker_host_architecture(self):
+        for architecture, other in (('arm64', 'amd64'), ('amd64', 'arm64')):
+            with self.subTest(architecture=architecture):
+                staging = load_helper()
+                image = [{'Id': 'sha256:' + 'c' * 64, 'Architecture': architecture,
+                          'Config': {'Labels': {staging.REVISION: SHA}}}]
+                commands = []
+
+                def run(args, **kwargs):
+                    commands.append(args)
+                    if args[:2] == ['docker', 'version']:
+                        return architecture + '\n'
+                    return json.dumps(image) if args[:3] == ['docker', 'image', 'inspect'] else ''
+
+                self.install_recipe()
+                with patch.object(staging, 'run', side_effect=run), patch.object(staging, 'ROOT', self.root):
+                    self.assertEqual(staging.image_tag(SHA), f'oteryn-staging:aaaaaaaa-{architecture}')
+                    self.assertEqual(staging.image_tag(SHA, 'browser'),
+                                     f'oteryn-staging:aaaaaaaa-browser-{architecture}')
+                    staging.build(self.root, SHA, 'builder')
+                    build = next(args for args in commands if args[:2] == ['docker', 'build'])
+                    self.assertEqual(build[build.index('--platform') + 1], f'linux/{architecture}')
+                    self.assertIn(f'oteryn-staging:aaaaaaaa-builder-{architecture}', build)
+                    image[0]['Architecture'] = other
+                    with self.assertRaisesRegex(staging.Refusal, 'provenance'):
+                        staging.verify_image('image', SHA)
+                self.assertEqual(sum(args[:2] == ['docker', 'version'] for args in commands), 1)
+        for architecture in ('', 'x86_64', 'aarch64', 'riscv64', 'arm'):
+            staging = load_helper()
+            with self.subTest(architecture=architecture), \
+                    patch.object(staging, 'run', return_value=architecture + '\n'), \
+                    self.assertRaisesRegex(staging.Refusal, 'arm64 or amd64'):
+                staging.image_tag(SHA)
+
+    def host_file(self, content, mode=0o644, owner=(0, 0)):
+        # Every reader sees the file as owned by `owner`; its real mode is kept.
+        staging = self.staging
+        path = self.root / staging.HOST_FILE
+        path.unlink(missing_ok=True)
+        path.write_text(content if isinstance(content, str) else json.dumps(content))
+        path.chmod(mode)
+        read = staging.host_settings
+        real = os.fstat
+
+        def fstat(fd):
+            info = real(fd)
+            return Mock(st_mode=info.st_mode, st_uid=owner[0], st_gid=owner[1], st_size=info.st_size)
+
+        def as_host_file():
+            with patch.object(staging.os, 'fstat', side_effect=fstat):
+                return read()
+
+        return patch.object(staging, 'host_settings', side_effect=as_host_file)
+
+    def test_host_file_is_optional_and_refuses_anything_unexpected(self):
+        staging = self.staging
+        self.assertEqual(staging.host_settings(), (False, {}, False, False))
+        limit = {'cpus': 2, 'memory': '4g'}
+        with patch.object(staging, 'host_capacity', return_value=(8, 1)):
+            for content, expected in (
+                ({}, (False, {}, False, False)), ({'keep_database': False}, (False, {}, False, False)),
+                ({'keep_database': True}, (True, {}, False, False)),
+                ({'limits': {'postgres': limit}}, (False, {'postgres': limit}, False, False)),
+                ({'edge': False}, (False, {}, False, False)), ({'edge': True}, (False, {}, True, False)),
+                ({'tunnel': 'host'}, (False, {}, False, True)),
+            ):
+                with self.subTest(content=content), self.host_file(content):
+                    self.assertEqual(staging.host_settings(), expected)
+            for content in (
+                '', '[]', '{', 'null', '{"keep_database": true, "keep_database": false}',
+                {'keep_databse': True}, {'keep_database': 1}, {'keep_database': 'false'},
+                *({'tunnel': value} for value in ('', 'Host', 'token', None, True, False, ['host'])),
+                {'edge': 1}, {'edge': 'true'}, {'edge': ''}, {'edge': None}, {'edge': {}}, {'Edge': True},
+                {'keep_database': None}, {'limits': []}, {'limits': None}, {'limits': {'browser': limit}},
+                {'limits': {'postgres': {'cpus': 1}}}, {'limits': {'postgres': {'memory': '1g'}}},
+                {'limits': {'postgres': limit | {'swap': '1g'}}}, {'limits': {'postgres': '4g'}},
+                *({'limits': {'postgres': {'cpus': cpus, 'memory': '1g'}}}
+                  for cpus in (0, -1, 8.5, True, '1', None)),
+                '{"limits": {"postgres": {"cpus": NaN, "memory": "1g"}}}',
+                *({'limits': {'postgres': {'cpus': 1, 'memory': memory}}}
+                  for memory in ('', '0', '0g', '15m', '1024', '1G', '1gb', '-1g', ' 1g', '1g\n', 1024)),
+            ):
+                with self.subTest(content=content), self.host_file(content), \
+                        self.assertRaisesRegex(staging.Refusal, 'host.json'):
+                    staging.host_settings()
+        for options in ({'mode': 0o664}, {'mode': 0o646}, {'owner': (1000, 0)}, {'owner': (0, 1000)}):
+            with self.subTest(options=options), self.host_file({}, **options), \
+                    self.assertRaisesRegex(staging.Refusal, 'root-owned'):
+                staging.host_settings()
+        path = self.root / staging.HOST_FILE
+        target = self.root / 'target.json'
+        path.replace(target)
+        path.symlink_to(target)
+        with self.assertRaisesRegex(staging.Refusal, 'root-owned'):
+            staging.host_settings()
+
+    def test_limits_apply_to_the_serving_stack_only(self):
+        staging = self.staging
+        staging.configure(self.root, SHA)
+        self.assertFalse((self.root / staging.LIMITS_COMPOSE).exists())
+        self.assertFalse((self.root / staging.KEEP_DATABASE).exists())
+        self.assertFalse((self.root / staging.DATABASE_KEYS).exists())
+        limits = {'postgres': {'cpus': 2, 'memory': '4g'}, 'mail': {'cpus': 0.1, 'memory': '192m'}}
+        with self.host_file({'limits': limits}), patch.object(staging, 'host_capacity', return_value=(8, 1)):
+            staging.configure(self.root, SHA)
+        overlay = self.root / staging.LIMITS_COMPOSE
+        self.assertEqual(json.loads(overlay.read_text()), {'services': {
+            'postgres': {'cpus': 2, 'mem_limit': '4g'}, 'mail': {'cpus': 0.1, 'mem_limit': '192m'}}})
+        with patch.object(staging, 'run') as run:
+            staging.compose(self.root, 'ps')
+            staging.compose(self.root, 'ps', qualification=True)
+        serving, qualification = (entry.args[0] for entry in run.call_args_list)
+        self.assertEqual(serving[-3:], ['-f', str(overlay), 'ps'])
+        self.assertNotIn(str(overlay), qualification)
+        # Without the setting, a replay of the same SHA returns to the built-in limits.
+        prepared = self.root / '.prepare'
+        prepared.mkdir()
+        (self.root / 'run').mkdir()
+        self.replace_with(self.root, prepared)
+        self.assertFalse(overlay.exists())
+
+    def test_readme_host_example_is_accepted_and_adds_up(self):
+        staging = self.staging
+        section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
+        example = section.split('```json\n', 1)[1].split('```', 1)[0]
+        with self.host_file(example), patch.object(staging, 'host_capacity', return_value=(8, 22 * 1024**3)):
+            keep, limits, edge, tunnel = staging.host_settings()
+        self.assertTrue(keep and edge and tunnel)
+        self.assertCountEqual(limits, staging.LIMITED_SERVICES)
+        megabytes = {name: int(limit['memory'][:-1]) * (1024 if limit['memory'][-1] == 'g' else 1)
+                     for name, limit in limits.items()}
+        self.assertEqual(megabytes.pop('postgres'), 4096)
+        portal = sum(megabytes.pop(name) for name in ('portal', 'portal-public', 'worker', 'staging-gateway'))
+        self.assertEqual((portal, sum(megabytes.values())), (3072, 576))
+        self.assertLessEqual(sum(limit['cpus'] for limit in limits.values()), 8)
+
+    def test_every_serving_service_can_be_limited(self):
+        services = (HERE / 'staging.compose.yml').read_text().split('\nservices:\n')[1].split('\nnetworks:\n')[0]
+        blocks = re.split(r'^  (\S+):\n', services, flags=re.M)[1:]
+        serving = [name for name, body in zip(blocks[::2], blocks[1::2]) if 'profiles: [operations]' not in body]
+        self.assertCountEqual(serving, self.staging.LIMITED_SERVICES)
+
+    def test_kept_database_keeps_its_secrets_and_only_those(self):
+        staging = self.staging
+        names = ('OTERYN_MFA_KEY', 'OTERYN_RESET_DELIVERY_KEY', 'OTERYN_NOTIFY_UNSUBSCRIBE_KEY',
+                 'OTERYN_DATABASE_URL')
+        path = self.root / staging.DATABASE_KEYS
+
+        def configure():
+            smtp, _, _, sensitive = staging.configure(self.root, SHA)
+            portal = dict(line.split('=', 1) for line in (self.root / 'portal.env').read_text().splitlines())
+            return smtp, portal, sensitive
+
+        output = io.StringIO()
+        with self.host_file({'keep_database': True}), patch('sys.stdout', new=output), \
+                patch('sys.stderr', new=output):
+            with patch.object(staging, 'run', return_value='unrelated\noteryn-staging_data_old\n'):
+                smtp, first, _ = configure()
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            keys = json.loads(path.read_text())
+            before = path.read_bytes(), path.stat().st_ino
+            with patch.object(staging, 'run', return_value='oteryn-staging_data\n'):
+                other_smtp, second, sensitive = configure()
+                self.assertEqual((path.read_bytes(), path.stat().st_ino), before)
+                self.assertEqual({name: first[name] for name in names}, {name: second[name] for name in names})
+                self.assertIn(f"POSTGRES_PASSWORD={keys['password']}\n", (self.root / 'postgres.env').read_text())
+                self.assertNotEqual(smtp, other_smtp)
+                self.assertNotEqual(first['OTERYN_SHOP_TEST_PAYMENT_KEY'], second['OTERYN_SHOP_TEST_PAYMENT_KEY'])
+                self.assertLessEqual(set(keys.values()), set(sensitive))
+                self.assertTrue((self.root / staging.KEEP_DATABASE).exists())
+                for change in ({'mfa': 'x'}, {'password': 'short'}, {'extra': 'x'}, {'unsubscribe': None}):
+                    with self.subTest(change=change):
+                        path.write_text(json.dumps(keys | change))
+                        with self.assertRaisesRegex(staging.Refusal, 'database-keys.json'):
+                            staging.configure(self.root, SHA)
+                path.chmod(0o640)
+                with self.assertRaisesRegex(staging.Refusal, '0600'):
+                    staging.configure(self.root, SHA)
+                path.unlink()
+                with self.assertRaisesRegex(staging.Refusal, 'exists without database-keys.json'):
+                    staging.configure(self.root, SHA)
+                self.assertFalse(path.exists())
+        self.assertFalse(any(value in output.getvalue() for value in keys.values()))
+
+    def test_kept_database_refuses_new_account_credentials(self):
+        staging = self.staging
+        staging.write_database_state('complete', SHA, None)
+        with self.host_file({'keep_database': True}), self.assertRaisesRegex(staging.Refusal, 'test-accounts.json'):
+            staging.configure(self.root, SHA)
+        self.assertFalse((self.root / 'test-accounts.json').exists())
+
+    def kept_deploy(self, *, keep=True, volume=True, fail=None, catalogue=None, sha=SHA):
+        """Runs one replacement against a fake Docker and returns its commands."""
+        staging = self.staging
+        directory = self.root / 'run' / sha
+        prepared = directory / '.prepare'
+        prepared.mkdir(parents=True, exist_ok=True)
+        (prepared / staging.KEEP_DATABASE).unlink(missing_ok=True)
+        if keep:
+            (prepared / staging.KEEP_DATABASE).write_text('')
+        if catalogue:
+            (prepared / staging.STORE_CATALOG).write_text(catalogue)
+        mount = self.root / 'volume'
+        mount.mkdir(exist_ok=True)
+        (mount / 'table').write_bytes(b'x' * 8192)
+        commands = []
+
+        def run(args, **kwargs):
+            if args[:2] == ['docker', 'compose']:
+                args = args[10:]
+            commands.append((args, kwargs.get('data')))
+            if fail and fail in args:
+                raise subprocess.CalledProcessError(1, ['docker'])
+            if args[:3] == ['docker', 'volume', 'ls']:
+                return 'other\n' + ('oteryn-staging_data\n' if volume else '')
+            if '{{.Mountpoint}}' in args:
+                return f'{mount}\n'
+            if 'pg_dump' in args:
+                kwargs['stdout'].write(b'dump bytes')
+            if 'pg_restore' in args:
+                self.assertEqual(kwargs['stdin'].read(), b'dump bytes')
+            if staging.PASSWORD_RANGES_FRESH in args:
+                return 't\n'
+            return subprocess.CompletedProcess([], 0)
+
+        self.commands = commands
+        with patch.object(staging, 'run', side_effect=run), patch.object(staging, 'install_tls'), \
+                patch.object(staging, 'wait_ready'), \
+                patch.object(staging, 'seed_accounts',
+                             side_effect=lambda *_: commands.append((['seed_accounts'], None))):
+            staging.replace_live_stack(directory, sha, 'smtp', {}, b'sample SQL', {}, prepared)
+        return commands
+
+    def ran(self, word):
+        return [index for index, (args, data) in enumerate(self.commands) if word in args or word == data]
+
+    def removed_volumes(self):
+        return [args[-1].removeprefix('oteryn-staging_') for args, _ in self.commands
+                if args[:3] == ['docker', 'volume', 'rm']]
+
+    def test_first_install_of_a_kept_database_is_recorded_only_when_seeded(self):
+        staging = self.staging
+        with self.assertRaises(staging.Refusal):
+            self.kept_deploy(volume=False, fail='store-catalog', catalogue='{}')
+        self.assertTrue(self.ran('seed_accounts'))
+        self.assertEqual(staging.database_state(), {'state': 'pending', 'sha': SHA, 'catalogue': None})
+        # The half-seeded volume is dropped, not migrated, dumped or served.
+        self.kept_deploy(volume=True, catalogue='{}')
+        self.assertEqual(self.removed_volumes(), ['data', 'trust', 'mail_tls', 'browser_tls'])
+        self.assertFalse(self.ran('pg_dump'))
+        for word in ('seed_accounts', 'store-catalog', staging.REGISTRATION_POLICY, b'sample SQL'):
+            self.assertEqual(len(self.ran(word)), 1, word)
+        self.assertEqual(staging.database_state(), {
+            'state': 'complete', 'sha': SHA, 'catalogue': hashlib.sha256(b'{}').hexdigest()})
+        self.assertEqual(stat.S_IMODE((self.root / staging.DATABASE_STATE).stat().st_mode), 0o600)
+
+    def test_later_deploy_dumps_then_migrates_and_never_seeds_over_users(self):
+        staging = self.staging
+        self.kept_deploy(volume=False, catalogue='{}')
+        newer = 'b' * 40
+        self.kept_deploy(sha=newer, catalogue='{}')
+        self.assertEqual(self.removed_volumes(), ['trust', 'mail_tls', 'browser_tls'])
+        dump, check, migrate = (self.ran(word)[0] for word in ('pg_dump', 'pg_restore', 'migrate'))
+        self.assertLess(self.ran('postgres')[0], dump)
+        self.assertLess(dump, check)
+        self.assertLess(check, migrate)
+        self.assertEqual(self.commands[dump][0][3:], ['pg_dump', '-Fc', '-U', 'portal', '-d', staging.PORTAL_DB])
+        self.assertEqual(len(self.ran('install-legal-pages')), 1)
+        for word in ('seed_accounts', 'store-catalog', staging.REGISTRATION_POLICY, b'sample SQL'):
+            self.assertFalse(self.ran(word), word)
+        dumps = self.root / staging.DUMPS
+        saved, = dumps.iterdir()
+        # The name carries the build whose schema the dump holds.
+        self.assertRegex(saved.name, r'\A\d{8}T\d{6}Z-aaaaaaaa\.dump\Z')
+        self.assertEqual(saved.read_bytes(), b'dump bytes')
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (dumps, saved)], [0o700, 0o600])
+        self.assertEqual(staging.database_state()['sha'], newer)
+        # A changed catalogue file is imported once.
+        self.kept_deploy(sha=newer, catalogue='{"new": 1}')
+        self.assertEqual(len(self.ran('store-catalog')), 1)
+        self.kept_deploy(sha=newer, catalogue='{"new": 1}')
+        self.assertFalse(self.ran('store-catalog'))
+
+    def test_failed_dump_stops_before_migrations_and_removes_nothing(self):
+        staging = self.staging
+        self.kept_deploy(volume=False)
+        dumps = self.root / staging.DUMPS
+        dumps.mkdir(mode=0o700)
+        old = [f'2026010{day}T000000Z-aaaaaaaa.dump' for day in range(1, 9)]
+        for name in old:
+            (dumps / name).write_text('old')
+        (dumps / '.partial-stale').write_text('partial')
+        for fail in ('pg_dump', 'pg_restore'):
+            with self.subTest(fail=fail), self.assertRaisesRegex(staging.Refusal, 'no migration was run'):
+                self.kept_deploy(sha='b' * 40, fail=fail)
+            self.assertFalse(self.ran('migrate'))
+            self.assertNotIn('data', self.removed_volumes())
+            self.assertEqual(sorted(path.name for path in dumps.iterdir()), old)
+            self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': SHA, 'catalogue': None})
+        self.kept_deploy(sha='b' * 40)
+        names = sorted(path.name for path in dumps.iterdir())
+        self.assertEqual(len(names), staging.DUMPS_KEPT)
+        self.assertEqual(names[:-1], old[-6:])
+        dumps.chmod(0o755)
+        with self.assertRaisesRegex(staging.Refusal, '0700'):
+            self.kept_deploy(sha='b' * 40)
+        self.assertFalse(self.ran('migrate'))
+
+    def test_kept_database_refusals_leave_the_serving_stack(self):
+        staging = self.staging
+        current = self.root / 'run' / 'current'
+
+        def refused(error, message, **options):
+            staging.write(current, SHA + '\n')
+            with self.assertRaisesRegex(error, message):
+                self.kept_deploy(**options)
+            self.assertFalse(self.ran('down'))
+            self.assertFalse(self.removed_volumes())
+            self.assertEqual(staging.pointer('current'), SHA)
+
+        (self.root / 'run').mkdir()
+        refused(staging.Refusal, 'without database-state.json')
+        refused(subprocess.CalledProcessError, '', fail='ls')
+        self.kept_deploy(volume=False)
+        with patch.object(staging.shutil, 'disk_usage', return_value=Mock(free=staging.DUMP_MARGIN)):
+            refused(staging.Refusal, 'free disk space')
+        refused(subprocess.CalledProcessError, '', fail='{{.Mountpoint}}')
+        # Losing or clearing host.json must not silently discard the rows.
+        refused(staging.Refusal, 'no longer keeps the database', keep=False)
+        for content in ('{', '{}', '{"state": "done", "sha": "%s", "catalogue": null}' % SHA):
+            (self.root / staging.DATABASE_STATE).write_text(content)
+            refused(staging.Refusal, 'database-state.json is invalid')
+        (self.root / staging.DATABASE_STATE).unlink()
+        self.kept_deploy(keep=False)
+        self.assertIn('data', self.removed_volumes())
+        self.assertFalse((self.root / staging.DATABASE_STATE).exists())
+
     def test_character_file_refuses_duplicates_and_malformed_lines(self):
         staging = self.staging
         key = 'PORTAL_OAUTH_CONFIG'
@@ -2766,6 +3107,10 @@ class StagingDeploy(unittest.TestCase):
         self.assertEqual(verify.call_args_list, [call(image, heads[0]) for image in images])
         self.assertEqual(sorted(p.name for p in (self.root / 'src').iterdir()), heads[1:])
         self.assert_isolated(commands)
+
+
+# CI runs this file by name, so it also runs the tests of prepare-test-host.py.
+from test_prepare_test_host import PrepareTestHost  # noqa: E402,F401
 
 
 if __name__ == '__main__':
