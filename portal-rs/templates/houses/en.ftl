@@ -25,3 +25,5 @@ world = World
 all-worlds = All worlds
 apply = Show houses
 back = Back to houses
+previous = Previous page
+next = Next page

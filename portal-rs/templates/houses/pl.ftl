@@ -25,3 +25,5 @@ world = Świat
 all-worlds = Wszystkie światy
 apply = Pokaż domy
 back = Wróć do listy domów
+previous = Poprzednia strona
+next = Następna strona

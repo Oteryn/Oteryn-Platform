@@ -773,10 +773,17 @@ async fn audit06_house_replay_observation_and_bounded_detail() -> TestResult {
             .get::<oteryn_web::chrome::AlternateUrl>()
             .is_none()
     );
-    assert_eq!(
-        get(a, "/en/houses").await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    // Unregistered Worlds are excluded in SQL: they neither fill nor break the page.
+    sqlx::query("UPDATE public_houses_v2 SET observed=$1 WHERE subject LIKE 'unrelated:%'")
+        .bind(before.0)
+        .execute(&d.db)
+        .await?;
+    let response = get(a, "/en/houses").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert_eq!(html.matches("<article").count(), 1);
+    assert!(html.contains("Example Shop"));
+    assert!(!html.contains(r#"rel="next""#));
     d.close().await
 }
 
@@ -886,4 +893,253 @@ async fn w3_c06_002_house_conflict_during_privacy() -> TestResult {
         started.elapsed()
     );
     Ok(())
+}
+
+const SECOND_WORLD: &str = "01934f10-7c02-7001-805b-3b1122334402";
+const CITY: &str = "oteryn:content.area.city.liberty_bay";
+
+/// Seeds valid vacant houses named `House 00001..` directly in the current epoch.
+async fn seed_houses(db: &PgPool, world: &str, count: usize) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO public_houses_v2(subject,source_authority,epoch,revision,observed,payload) SELECT $1||':'||k,'oteryn:game:primary',1,1,0,jsonb_build_object('world_id',$1,'house_key',k,'house',jsonb_build_array(jsonb_build_object('name','House '||lpad(i::text,5,'0'),'kind','shop','town',$3::text,'size_sqm','24','beds','0','rent_gold','5000','status','VACANT'))) FROM generate_series(1,$2) i CROSS JOIN LATERAL (SELECT 'oteryn:content.house.h'||lpad(i::text,5,'0') AS k) keys")
+        .bind(world)
+        .bind(i32::try_from(count).unwrap_or(i32::MAX))
+        .bind(CITY)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Opens epoch 1 through the guarded route, so rows can be seeded under it.
+async fn open_feed(a: &Router) {
+    assert_eq!(
+        send(a.clone(), "watermark", watermark(1, now()), true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+async fn refresh(db: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query("UPDATE public_houses_v2_watermark SET complete_through=$1")
+        .bind(i64::try_from(now())?)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn listing(a: &Router, path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let response = get(a.clone(), path).await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    Ok(String::from_utf8(
+        to_bytes(response.into_body(), 1_000_000).await?.to_vec(),
+    )?)
+}
+
+/// `(world, key)` of every house on a rendered listing, in page order.
+fn listed(html: &str, lang: &str) -> Vec<(String, String)> {
+    html.split(&format!(r#"href="/{lang}/houses/"#))
+        .skip(1)
+        .filter_map(|part| {
+            let (key, rest) = part.split_once("?world=")?;
+            let (world, _) = rest.split_once('"')?;
+            Some((world.to_owned(), key.to_owned()))
+        })
+        .collect()
+}
+
+fn pager(html: &str, rel: &str) -> Option<String> {
+    let (_, rest) = html.split_once(&format!(r#"rel="{rel}" href=""#))?;
+    let (href, _) = rest.split_once('"')?;
+    Some(href.replace("&#38;", "&").replace("&amp;", "&"))
+}
+
+/// Follows `rel="next"` from `start` and returns every page's houses.
+async fn walk(
+    a: &Router,
+    db: &PgPool,
+    lang: &str,
+    start: &str,
+) -> Result<Vec<Vec<(String, String)>>, Box<dyn std::error::Error>> {
+    let mut pages = vec![];
+    let mut next = Some(start.to_owned());
+    while let Some(path) = next {
+        refresh(db).await?;
+        let html = listing(a, &path).await?;
+        assert_eq!(pager(&html, "prev").is_some(), !pages.is_empty(), "{path}");
+        pages.push(listed(&html, lang));
+        next = pager(&html, "next");
+    }
+    Ok(pages)
+}
+
+fn expected(world: &str, count: usize) -> Vec<(String, String)> {
+    (1..=count)
+        .map(|i| (world.to_owned(), format!("oteryn:content.house.h{i:05}")))
+        .collect()
+}
+
+#[tokio::test]
+async fn postgres_house_listing_pages_a_whole_world_once() -> TestResult {
+    const HOUSES: usize = 995;
+    let d = crate::audit06_test_db::Database::new().await?;
+    register_world(&d.db).await?;
+    let a = app(d.db.clone(), true);
+    open_feed(&a).await;
+    seed_houses(&d.db, WORLD, HOUSES).await?;
+    for lang in ["en", "pl"] {
+        let pages = walk(&a, &d.db, lang, &format!("/{lang}/houses")).await?;
+        assert_eq!(pages.len(), HOUSES.div_ceil(PAGE_SIZE));
+        assert_eq!(pages[0].len(), PAGE_SIZE);
+        assert_eq!(pages.concat(), expected(WORLD, HOUSES));
+    }
+    // The observed bound covers rows outside the requested page too.
+    sqlx::query("UPDATE public_houses_v2 SET observed=$1 WHERE payload->>'house_key'=$2")
+        .bind(i64::try_from(now())? + 3600)
+        .bind(format!("oteryn:content.house.h{HOUSES:05}"))
+        .execute(&d.db)
+        .await?;
+    refresh(&d.db).await?;
+    assert_eq!(
+        get(a, "/en/houses").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    d.close().await
+}
+
+#[tokio::test]
+async fn postgres_house_listing_world_filter_and_pages() -> TestResult {
+    const UNREGISTERED: &str = "01934f10-7c02-7001-805b-3b1122334403";
+    let count = PAGE_SIZE + 10;
+    let d = crate::audit06_test_db::Database::new().await?;
+    register_world(&d.db).await?;
+    sqlx::query("INSERT INTO world_status(id,name) VALUES ($1::uuid,'Second World')")
+        .bind(SECOND_WORLD)
+        .execute(&d.db)
+        .await?;
+    let a = app(d.db.clone(), true);
+    open_feed(&a).await;
+    // Unregistered rows share the names, so they would interleave with every page.
+    for world in [WORLD, SECOND_WORLD, UNREGISTERED] {
+        seed_houses(&d.db, world, count).await?;
+    }
+
+    let all = walk(&a, &d.db, "en", "/en/houses").await?;
+    assert!(all[..all.len() - 1].iter().all(|p| p.len() == PAGE_SIZE));
+    let by_name_then_world: Vec<_> = expected(WORLD, count)
+        .into_iter()
+        .zip(expected(SECOND_WORLD, count))
+        .flat_map(|(first, second)| [first, second])
+        .collect();
+    assert_eq!(all.concat(), by_name_then_world);
+
+    let scoped = format!("/en/houses?world={SECOND_WORLD}");
+    let pages = walk(&a, &d.db, "en", &scoped).await?;
+    assert_eq!(pages[0].len(), PAGE_SIZE);
+    assert_eq!(pages.concat(), expected(SECOND_WORLD, count));
+
+    refresh(&d.db).await?;
+    let first = listing(&a, &scoped).await?;
+    assert_eq!(
+        pager(&first, "next"),
+        Some(format!("/en/houses?page=2&world={SECOND_WORLD}"))
+    );
+    let out_of_range = listing(&a, &format!("{scoped}&page=9")).await?;
+    assert!(out_of_range.contains(&label(true, "empty")));
+    assert!(listed(&out_of_range, "en").is_empty());
+    assert_eq!(pager(&out_of_range, "next"), None);
+    assert_eq!(
+        pager(&out_of_range, "prev"),
+        Some(format!("/en/houses?page=8&world={SECOND_WORLD}"))
+    );
+
+    let chrome = with_chrome(a, d.db.clone(), oteryn_ui::Registry::default());
+    refresh(&d.db).await?;
+    for (path, other) in [
+        (
+            format!("/en/houses?page=2&world={SECOND_WORLD}"),
+            format!("/pl/houses?world={SECOND_WORLD}&page=2"),
+        ),
+        ("/en/houses?page=2".into(), "/pl/houses?page=2".into()),
+    ] {
+        let html = browser_get(&chrome, &path, StatusCode::OK).await?;
+        let switch = language_link(&html, "pl")
+            .replace("&#38;", "&")
+            .replace("&amp;", "&");
+        assert_eq!(switch, other);
+    }
+    d.close().await
+}
+
+#[tokio::test]
+async fn house_listing_refuses_bad_page() -> TestResult {
+    let db = PgPool::connect_lazy("postgres://localhost/unused")?;
+    for page in ["0", "-1", "x", "", "1000001"] {
+        assert_eq!(
+            get(app(db.clone(), true), &format!("/en/houses?page={page}"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{page}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn town_label_reads_city_keys_and_keeps_other_values() {
+    assert_eq!(town_label(CITY), "Liberty Bay");
+    for raw in [
+        "example",
+        "oteryn:content.area.city.",
+        "oteryn:content.area.city.liberty__bay",
+        "oteryn:content.area.city.port.hope",
+        "oteryn:content.area.region.liberty_bay",
+    ] {
+        assert_eq!(town_label(raw), raw);
+    }
+}
+
+#[tokio::test]
+async fn postgres_house_town_names_follow_published_world_content() -> TestResult {
+    const STORED: &str = "oteryn:content.area.city.ab_dendriel";
+    let d = crate::audit06_test_db::Database::new().await?;
+    let version = "01934f10-7c02-7001-805b-3b1122334499";
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1::uuid,repeat('a',40),'ready')")
+        .bind(version)
+        .execute(&d.db)
+        .await?;
+    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES ($1::uuid,'Area',$2,jsonb_build_object('name','Ab''Dendriel'),true)")
+        .bind(version)
+        .bind(STORED)
+        .execute(&d.db)
+        .await?;
+    sqlx::query("UPDATE world_active_version SET version_id=$1::uuid")
+        .bind(version)
+        .execute(&d.db)
+        .await?;
+    let keys = [STORED.to_owned()];
+    // Absence from the allow list means hidden.
+    assert!(town_names(&d.db, &keys).await.is_empty());
+    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES ('Area',$1,true)")
+        .bind(STORED)
+        .execute(&d.db)
+        .await?;
+    assert_eq!(
+        town_names(&d.db, &keys)
+            .await
+            .get(STORED)
+            .map(String::as_str),
+        Some("Ab'Dendriel")
+    );
+
+    // The page shows a readable town rather than the raw key.
+    register_world(&d.db).await?;
+    let a = app(d.db.clone(), true);
+    open_feed(&a).await;
+    seed_houses(&d.db, WORLD, 1).await?;
+    refresh(&d.db).await?;
+    let html = listing(&a, "/en/houses").await?;
+    assert!(html.contains("<dd>Liberty Bay</dd>"));
+    assert!(!html.contains(CITY));
+    d.close().await
 }
