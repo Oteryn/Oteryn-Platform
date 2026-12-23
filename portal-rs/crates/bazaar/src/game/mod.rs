@@ -72,7 +72,7 @@ pub use authority::{
 };
 mod coin_ports;
 pub(crate) mod listing_deposit;
-pub use coin_ports::{CoinReservations, PlatformAccounts};
+pub use coin_ports::{CoinReservations, PlatformAccounts, WalletPromotions};
 mod authority_evidence;
 mod authority_exchange;
 mod delivery_work;

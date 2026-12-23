@@ -37,13 +37,29 @@ pub struct PublicListing {
     pub title: String,
     pub featured: bool,
 }
+/// A public seller identifier and the account it currently names. The account
+/// stays server-side; only the character identifier is ever published.
+#[derive(Debug, Clone, Copy)]
+pub struct PublicSeller {
+    pub account: Uuid,
+    pub character: Uuid,
+}
 /// Recheck current ownership, privacy, epoch, recovery and freshness before returning
 /// public facts. Unproven facts return None, including a hidden selected Character.
 pub trait PublicViews: Send + Sync {
+    /// Resolve the public main-character identifier. Runs before the caller
+    /// opens its transaction, so an adapter may use the pool.
+    fn resolve(
+        &self,
+        public: Uuid,
+    ) -> impl Future<Output = Result<Option<PublicSeller>, Error>> + Send;
+    /// Current facts and visible listings, on the caller's connection only.
+    /// `only` limits the listings to that one.
     fn seller(
         &self,
         db: &mut PgConnection,
-        seller: Uuid,
+        seller: PublicSeller,
+        only: Option<Uuid>,
     ) -> impl Future<Output = Result<Option<SellerProfile>, Error>> + Send;
     fn listing_visible(
         &self,
@@ -68,7 +84,15 @@ pub trait PromotionLedger: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub struct PendingIntegration;
 impl PublicViews for PendingIntegration {
-    async fn seller(&self, _: &mut PgConnection, _: Uuid) -> Result<Option<SellerProfile>, Error> {
+    async fn resolve(&self, _: Uuid) -> Result<Option<PublicSeller>, Error> {
+        Ok(None)
+    }
+    async fn seller(
+        &self,
+        _: &mut PgConnection,
+        _: PublicSeller,
+        _: Option<Uuid>,
+    ) -> Result<Option<SellerProfile>, Error> {
         Ok(None)
     }
     async fn listing_visible(&self, _: &mut PgConnection, _: Uuid) -> Result<bool, Error> {
@@ -137,12 +161,24 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         }
         Ok(())
     }
-    pub async fn seller(&self, seller: Uuid) -> Result<SellerProfile, Error> {
+    /// The public profile named by a seller's main-character identifier.
+    pub async fn seller(&self, public: Uuid) -> Result<SellerProfile, Error> {
+        self.seller_showing(public, None).await
+    }
+
+    pub(crate) async fn seller_showing(
+        &self,
+        public: Uuid,
+        only: Option<Uuid>,
+    ) -> Result<SellerProfile, Error> {
         self.enabled()?;
         if !self.flags.public_profiles {
             return Err(Error::Disabled);
         }
-        valid_id(seller)?;
+        valid_id(public)?;
+        // Resolved first: never hold one pool connection while acquiring another.
+        let key = self.views.resolve(public).await?.ok_or(Error::NotFound)?;
+        let seller = key.account;
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
         if !self
@@ -155,7 +191,7 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         }
         let mut profile = self
             .views
-            .seller(&mut tx, seller)
+            .seller(&mut tx, key, only)
             .await?
             .ok_or(Error::NotFound)?;
         if profile.character_name.is_empty()
@@ -169,13 +205,12 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         for mut listing in profile.listings {
             let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_listings l WHERE l.id=$1 AND l.owner=$2 AND l.state='active' AND l.ends_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM bazaar_moderation_holds h WHERE h.listing_id=l.id) AND NOT (l.kind='item' AND bazaar_item_restricted(l.id,l.price)))")
                 .bind(listing.id).bind(seller).fetch_one(&mut *tx).await?;
-            if allowed && self.views.listing_visible(&mut tx, listing.id).await? {
+            if allowed {
                 listing.featured=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE listing_id=$1 AND owner=$2)").bind(listing.id).bind(seller).fetch_one(&mut *tx).await?;
                 visible.push(listing);
             }
         }
-        profile.completed_transactions = sqlx::query_scalar("SELECT count(*) FROM bazaar_settlements s JOIN bazaar_listings l ON l.id=s.listing_id WHERE s.seller=$1 AND s.completed_at IS NOT NULL AND l.state='completed'")
-            .bind(seller).fetch_one(&mut *tx).await?;
+        profile.completed_transactions = completed_sales(&mut tx, seller).await?;
         profile.listings = visible;
         tx.commit().await?;
         Ok(profile)
@@ -373,6 +408,15 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
                 Err(Error::IdempotencyConflict)
             };
         }
+        // The promotion ID keys the debit; it cannot pay for a second listing.
+        let used: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE id=$1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if used {
+            return Err(Error::IdempotencyConflict);
+        }
         if !self.can_feature(&mut tx, listing, state).await? {
             return Err(Error::Denied);
         }
@@ -399,6 +443,20 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         tx.commit().await?;
         Ok(())
     }
+}
+/// Completed coin and gold sales of this account, one per listing.
+pub(crate) async fn completed_sales(db: &mut PgConnection, seller: Uuid) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM (
+             SELECT listing_id FROM bazaar_settlements WHERE seller=$1 AND completed_at IS NOT NULL
+             UNION
+             SELECT listing_id FROM bazaar_authority_gold_sales
+             WHERE seller=$1 AND completed_at IS NOT NULL) sold
+         JOIN bazaar_listings l ON l.id=sold.listing_id WHERE l.state='completed'",
+    )
+    .bind(seller)
+    .fetch_one(db)
+    .await?)
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

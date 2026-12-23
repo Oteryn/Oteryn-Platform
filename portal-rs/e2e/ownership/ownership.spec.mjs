@@ -868,7 +868,7 @@ ownership('Atlas bestiary and Collection fail closed with only a verified roster
   await check(a.page, collection, {...options, status: 403});
 });
 
-ownership('Bazaar promotion refuses checkout while the configured adapters are pending', async ({players: {a, b, lang}, operator, request}) => {
+ownership('Bazaar promotion refuses a foreign player and an owner quoting a wrong price', async ({players: {a, b, lang}, operator, request}) => {
   await view(operator, `/admin/${lang}/bazaar`);
   await submit(operator, 'form:has(input[value=fees])', {
     promotion_price: '50', reason: 'Disposable ownership promotion quote',
@@ -889,11 +889,17 @@ ownership('Bazaar promotion refuses checkout while the configured adapters are p
            (SELECT jsonb_agg(e ORDER BY e.id) FROM wallet_entries e WHERE operation_id=$2) AS debits
   `, [id, form.id]);
   const options = {status: 403, privateValues: [revision, id, form.id], snapshot};
-  for (const actor of [a, b]) {
-    await check(actor.page, path, options);
-    const token = await csrf(actor.page, `/${lang}/shop/coins`);
-    await check(actor.page, path, {...options, method: 'POST', token, form});
-  }
+  await check(b.page, path, options);
+  await check(b.page, path, {...options, method: 'POST', token: await csrf(b.page, `/${lang}/shop/coins`), form});
+  await check(a.page, path, {
+    status: 200, privateValues: [], snapshot,
+    contains: [`name="fee_revision" value="${revision}"`, 'name="amount" value="50"'],
+  });
+  // A wrong price is refused before any debit, whatever A's balance is.
+  await check(a.page, path, {
+    method: 'POST', status: 409, token: await csrf(a.page, `/${lang}/shop/coins`),
+    form: {...form, amount: '49'}, privateValues: [], snapshot,
+  });
 });
 
 ownership('MFA trusted-device removal requires the device owner', async ({players: {a, b, lang}}) => {

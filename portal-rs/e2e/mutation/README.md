@@ -166,11 +166,9 @@ its own sell form. The legacy catalogue POST returns 405. The legacy
 tests check that no legacy listing is persisted.
 
 The Bazaar report and promotion pages render their real forms for an active
-listing. The configured `PendingIntegration` adapter cannot authorize the
-account, confirm public listing authority or debit the promotion ledger.
-The matrix verifies localized refusal, CSRF, the unrelated actors, and
-malformed inputs. Valid submissions create neither a report nor a promotion
-or debit. The staff review case seeds the historical report prerequisite in
+listing. The matrix verifies CSRF, the unrelated actors and malformed inputs.
+The owner's promotion is refused without coins or with a wrong quote, debits
+the wallet once when funded, and a replay charges nothing. The staff review case seeds the historical report prerequisite in
 the disposable database and uses the real staff decision forms.
 
 Recruitment creation requires an accepted character profile snapshot and a

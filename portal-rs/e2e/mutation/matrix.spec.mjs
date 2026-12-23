@@ -5836,7 +5836,7 @@ test('Bazaar coin bid and seller controls apply one hold, one resume and one Gam
   }
 });
 
-test('Bazaar report admits healthy foreign players while promotion refuses unavailable settlement', async ({ page, browser }, info) => {
+test('Bazaar report admits healthy foreign players while owner promotion charges coins once', async ({ page, browser }, info) => {
   test.setTimeout(600_000);
   const lang = info.project.metadata.locale;
   const contexts = [];
@@ -5868,10 +5868,19 @@ test('Bazaar report admits healthy foreign players while promotion refuses unava
     const effects = async () => ({
       listing: await query('SELECT state FROM bazaar_listings WHERE id=$1', [lot.id]),
       reports: await query('SELECT id FROM bazaar_reports WHERE listing_id=$1 ORDER BY id', [lot.id]),
-      promotions: await query('SELECT id FROM bazaar_promotions WHERE listing_id=$1', [lot.id]),
-      ledger: await query('SELECT operation_id FROM wallet_entries WHERE account_id=$1', [seller.id]),
+      promotions: await query(
+        'SELECT id,owner,fee_revision,amount::text FROM bazaar_promotions WHERE listing_id=$1', [lot.id],
+      ),
+      operations: await query(
+        'SELECT id,kind,amount::text,reason FROM wallet_operations WHERE account_id=$1 ORDER BY wallet_operations.amount',
+        [seller.id],
+      ),
+      ledger: await query(
+        'SELECT operation_id,available_delta::text,reserved_delta::text FROM wallet_entries WHERE account_id=$1 ORDER BY wallet_entries.available_delta',
+        [seller.id],
+      ),
     });
-    const baseline = { listing: [{ state: 'active' }], reports: [], promotions: [], ledger: [] };
+    const baseline = { listing: [{ state: 'active' }], reports: [], promotions: [], operations: [], ledger: [] };
     expect(await effects()).toEqual(baseline);
     const panel = `/admin/${lang}/bazaar`;
     expect((await admin.screen.goto(panel)).status()).toBe(200);
@@ -5941,31 +5950,94 @@ test('Bazaar report admits healthy foreign players while promotion refuses unava
     expect(await effects()).toEqual(reported);
 
     const promotionUrl = new URL(`/${lang}/account/bazaar/${lot.id}/promote`, page.url()).href;
-    // The configured ledger cannot settle a promotion, so the owner must
-    // receive a refusal even when the listing has a current fee revision.
-    expect((await page.goto(promotionUrl)).status()).toBe(403);
-    await expect(page.locator('main form')).toHaveCount(0);
-    await expect(page.locator('main')).toContainText(lang === 'pl'
-      ? 'Nie masz uprawnień do wyświetlenia tej strony.' : 'You do not have permission to view this page.');
-    const promotion = {
-      url: promotionUrl,
-      fields: { _csrf: sellerToken, id: uuid7(), fee_revision: fee.fields.id, amount: '19' },
+    // Stepped up, the content editor can only be refused because the listing is not theirs.
+    await unrelated.screen.goto(`/${lang}/account/sudo`);
+    await submit(unrelated.screen, formSelector, await sudoFields(unrelated.actor));
+    await unrelated.screen.goto(`/${lang}/account/privacy`);
+    unrelated.csrf = (await prepare(unrelated.screen, formSelector)).fields._csrf;
+    for (const { screen } of [buyer, unrelated]) {
+      expect((await screen.goto(promotionUrl)).status()).toBe(403);
+      await expect(screen.locator('main form')).toHaveCount(0);
+    }
+    expect((await page.goto(promotionUrl)).status()).toBe(200);
+    await expect(page.locator('main form')).toHaveCount(1);
+    await expect(page.locator('main')).toContainText(`${lang === 'pl'
+      ? 'Cena wyróżnienia (coiny)' : 'Featuring price (coins)'}: ${proposed.promotion_price}`);
+    const promotion = await prepare(page, formSelector);
+    expect(promotion.url).toBe(promotionUrl);
+    expect(promotion.fields).toEqual({
+      _csrf: expect.any(String), id: expect.any(String),
+      fee_revision: fee.fields.id, amount: proposed.promotion_price,
+    });
+    expect(await effects()).toEqual(reported);
+
+    // The seller owns no coins yet: the charge is refused and the promotion rolls back.
+    const unfunded = await sendForm(page, promotion.url, promotion.fields);
+    expect(unfunded.status()).toBe(409);
+    expect(await unfunded.text()).toContain(lang === 'pl'
+      ? 'Masz za mało coinów, aby wyróżnić tę ofertę. Nic nie pobrano.'
+      : 'You do not have enough coins to feature this listing. Nothing was charged.');
+    expect(await effects()).toEqual(reported);
+
+    const funding = uuid7();
+    await query('INSERT INTO wallet_accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING', [seller.id]);
+    await query(
+      "INSERT INTO wallet_operations(id,kind,account_id,amount,reason) VALUES($1,'adjustment',$2,100,'Local promotion funding')",
+      [funding, seller.id],
+    );
+    await query(
+      'INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta) VALUES(uuidv7(),$1,$2,100,0)',
+      [funding, seller.id],
+    );
+    const funded = {
+      ...reported,
+      operations: [{ id: funding, kind: 'adjustment', amount: '100', reason: 'Local promotion funding' }],
+      ledger: [{ operation_id: funding, available_delta: '100', reserved_delta: '0' }],
     };
-    await rejected({ page, ...promotion, snapshot: effects, baseline: reported });
+    expect(await effects()).toEqual(funded);
+    await rejected({ page, ...promotion, snapshot: effects, baseline: funded });
     for (const { screen, csrf } of [buyer, unrelated]) {
       expect((await sendForm(screen, promotion.url, { ...promotion.fields, _csrf: csrf })).status()).toBe(403);
-      expect(await effects()).toEqual(reported);
+      expect(await effects()).toEqual(funded);
     }
-    await invalid({ page, ...promotion, message: bad, snapshot: effects, baseline: reported, samples: [
+    await invalid({ page, ...promotion, message: bad, snapshot: effects, baseline: funded, samples: [
       { name: 'empty promotion amount', patch: { amount: '' } },
       { name: 'overlong promotion amount', patch: { amount: '9'.repeat(80) } },
       { name: 'wrong fee identifier type', patch: { fee_revision: 'text' } },
       { name: 'promotion identifier below the v7 boundary', patch: { id: '00000000-0000-0000-0000-000000000000' } },
     ] });
-    expect((await sendForm(page, promotion.url, promotion.fields)).status()).toBe(403);
-    expect(await effects()).toEqual(reported);
-    expect((await sendForm(page, promotion.url, promotion.fields)).status(), 'replaying a refused promotion').toBe(403);
-    expect(await effects()).toEqual(reported);
+    for (const patch of [{ amount: '18' }, { fee_revision: uuid7() }]) {
+      expect((await sendForm(page, promotion.url, { ...promotion.fields, ...patch })).status()).toBe(409);
+      expect(await effects()).toEqual(funded);
+    }
+
+    await submit(page, formSelector);
+    await expect(page).toHaveURL(new URL(`/${lang}/bazaar/${lot.id}`, promotion.url).href);
+    await expect(page.locator('main .op-badge')).toHaveText(lang === 'pl' ? 'Wyróżniona' : 'Featured');
+    const charge = `-${proposed.promotion_price}`;
+    const featured = {
+      ...funded,
+      promotions: [{
+        id: promotion.fields.id, owner: seller.id, fee_revision: fee.fields.id, amount: proposed.promotion_price,
+      }],
+      operations: [
+        { id: promotion.fields.id, kind: 'adjustment', amount: charge, reason: 'bazaar-promotion' },
+        ...funded.operations,
+      ],
+      ledger: [
+        { operation_id: promotion.fields.id, available_delta: charge, reserved_delta: '0' },
+        ...funded.ledger,
+      ],
+    };
+    expect(await effects()).toEqual(featured);
+    const replay = await sendForm(page, promotion.url, promotion.fields);
+    expect(replay.status(), 'replaying a settled promotion').toBe(303);
+    expect(replay.headers().location).toBe(`/${lang}/bazaar/${lot.id}`);
+    expect(await effects()).toEqual(featured);
+    expect((await sendForm(page, promotion.url, { ...promotion.fields, id: uuid7() })).status()).toBe(409);
+    expect(await effects()).toEqual(featured);
+    expect((await page.goto(promotionUrl)).status(), 'a featured listing offers no second checkout').toBe(403);
+    await expect(page.locator('main form')).toHaveCount(0);
     expect(await fees()).toEqual(revised);
   } finally {
     await Promise.all(contexts.map(context => context.close()));

@@ -14,6 +14,13 @@ pub struct PlatformAccounts {
     pub session_hash: Option<[u8; 32]>,
 }
 impl Accounts for PlatformAccounts {
+    fn for_session(&self, session_hash: [u8; 32]) -> Option<Self> {
+        Some(Self {
+            enabled: self.enabled,
+            session_hash: Some(session_hash),
+        })
+    }
+
     async fn prepare(&self, db: &mut PgConnection, accounts: &[Uuid]) -> Result<(), Error> {
         if self.enabled {
             crate::locking::accounts(db, accounts).await?;
@@ -92,6 +99,92 @@ pub(super) async fn consume_bid_authorization(
     )
     .await
     .map_err(wallet_error)
+}
+
+/// Paid featuring: a coin debit keyed by the promotion ID, in the caller's
+/// transaction. Never commits and never calls outside the database.
+#[derive(Clone, Debug)]
+pub struct WalletPromotions {
+    /// Whether the Wallet is enabled.
+    pub enabled: bool,
+    pub authority: Authority,
+}
+impl crate::moderation::PromotionLedger for WalletPromotions {
+    fn available(&self) -> bool {
+        self.enabled && self.authority.enabled().is_ok()
+    }
+
+    async fn debit(
+        &self,
+        db: &mut PgConnection,
+        owner: Uuid,
+        amount: i64,
+        key: Uuid,
+    ) -> Result<(), Error> {
+        if !self.available() {
+            return Err(Error::Denied);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidInput);
+        }
+        CoinReservations {
+            authority: self.authority.clone(),
+        }
+        .lock_accounts(db, &[owner])
+        .await?;
+        let posted = amount.checked_neg().ok_or(Error::Overflow)?;
+        let replay: Option<bool> = sqlx::query_scalar(
+            "SELECT COALESCE(kind='adjustment' AND account_id=$2 AND amount=$3 AND reference_id=$1 AND reason='bazaar-promotion',false) FROM wallet_operations WHERE id=$1",
+        )
+        .bind(key)
+        .bind(owner)
+        .bind(posted)
+        .fetch_optional(&mut *db)
+        .await?;
+        if let Some(identical) = replay {
+            return if identical {
+                Ok(())
+            } else {
+                Err(Error::IdempotencyConflict)
+            };
+        }
+        // No coins move without the promotion they pay for.
+        let promoted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE id=$1 AND owner=$2 AND amount=$3)",
+        )
+        .bind(key)
+        .bind(owner)
+        .bind(amount)
+        .fetch_one(&mut *db)
+        .await?;
+        if !promoted || !oteryn_wallet::value_eligible_in(db, owner).await? {
+            return Err(Error::Denied);
+        }
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+             VALUES($1,'adjustment',$2,$3,$1,'bazaar-promotion')",
+        )
+        .bind(key)
+        .bind(owner)
+        .bind(posted)
+        .execute(&mut *db)
+        .await?;
+        // Featuring is an own-use spend: immature coins pay first.
+        oteryn_wallet::debit_own_use_in(db, key, owner, amount)
+            .await
+            .map_err(promotion_error)
+    }
+}
+
+/// Coin debt has its own message on the featuring page.
+fn promotion_error(e: oteryn_wallet::Error) -> Error {
+    use oteryn_wallet::Refusal;
+    match e {
+        oteryn_wallet::Error::Refused(refusal @ Refusal::DebtOutstanding) => {
+            Error::OutgoingGuard(refusal)
+        }
+        other => wallet_error(other),
+    }
 }
 
 #[derive(Clone, Debug)]

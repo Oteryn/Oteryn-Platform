@@ -319,8 +319,8 @@ test('configured promotion stays unavailable and collection fixtures preserve co
   const expected = expectations.get(promotionRoute);
   expect(expected?.actor).toBe('player');
   const witness = `player ${locale} ${promotionRoute}`;
-  // The configured portal has no qualified promotion adapter. The enabled
-  // quote is exercised by postgres_promotion_router_binds_session_actor_and_path_listing.
+  // This portal keeps promotions off. The enabled quote is exercised by
+  // mutation/matrix.spec.mjs and postgres_promotion_router_binds_session_actor_and_path_listing.
   await withFreshCommercePortal(browser, locale, {
     OTERYN_BAZAAR_MODERATION: 'true',
     OTERYN_BAZAAR_PROMOTIONS: 'false',

@@ -104,7 +104,18 @@ struct View {
     hidden: bool,
 }
 impl PublicViews for View {
-    async fn seller(&self, _: &mut PgConnection, _: Uuid) -> Result<Option<SellerProfile>, Error> {
+    async fn resolve(&self, public: Uuid) -> Result<Option<PublicSeller>, Error> {
+        Ok(Some(PublicSeller {
+            account: public,
+            character: public,
+        }))
+    }
+    async fn seller(
+        &self,
+        _: &mut PgConnection,
+        _: PublicSeller,
+        _: Option<Uuid>,
+    ) -> Result<Option<SellerProfile>, Error> {
         Ok((!self.hidden).then(|| SellerProfile {
             character_name: "Selected Hero".into(),
             joined: "2026-11-05".into(),
@@ -575,6 +586,10 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
             Request::post(path)
                 .header(header::COOKIE, cookie)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    4000,
+                ))))
                 .body(Body::from(format!(
                     "_csrf={csrf}&id={id}&fee_revision={}&amount={}",
                     quote.revision, quote.amount

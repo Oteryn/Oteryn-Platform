@@ -35,6 +35,15 @@ impl AccountState {
 }
 
 pub trait Accounts: Send + Sync {
+    /// The same adapter bound to one authenticated browser session, for
+    /// adapters whose evidence depends on it. `None` keeps the adapter as is.
+    fn for_session(&self, _session_hash: [u8; 32]) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Prepare the complete participant set before reading any one account.
     /// Adapters may batch the ordered acquisition on the caller's connection.
     fn prepare(
