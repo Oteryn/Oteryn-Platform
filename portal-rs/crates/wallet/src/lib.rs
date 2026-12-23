@@ -9,7 +9,9 @@ pub use eligibility::{safe_return_in, value_eligible_in, value_eligible_snapshot
 mod ledger;
 mod market_inventory;
 mod outgoing;
-pub use debt::{check_payer_in, credit_in, debit_in, outstanding_debt, unlocked_in};
+pub use debt::{
+    check_payer_in, credit_in, debit_in, debit_own_use_in, outstanding_debt, unlocked_in,
+};
 pub use domain::*;
 pub use ledger::{
     Ledger, TransferSession, read_snapshot_in, reverse_transfer_in, transfer_parties_in,

@@ -169,9 +169,21 @@ impl crate::moderation::PromotionLedger for WalletPromotions {
         .bind(posted)
         .execute(&mut *db)
         .await?;
-        oteryn_wallet::debit_in(db, key, owner, amount)
+        // Featuring is an own-use spend: immature coins pay first.
+        oteryn_wallet::debit_own_use_in(db, key, owner, amount)
             .await
-            .map_err(wallet_error)
+            .map_err(promotion_error)
+    }
+}
+
+/// Coin debt has its own message on the featuring page.
+fn promotion_error(e: oteryn_wallet::Error) -> Error {
+    use oteryn_wallet::Refusal;
+    match e {
+        oteryn_wallet::Error::Refused(refusal @ Refusal::DebtOutstanding) => {
+            Error::OutgoingGuard(refusal)
+        }
+        other => wallet_error(other),
     }
 }
 

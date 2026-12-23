@@ -1397,7 +1397,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/evidence.rs:832",
+          "source": "crates/gameauth/src/evidence.rs:861",
           "guard": {
             "kind": "mtls"
           },
@@ -22133,7 +22133,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:217",
+          "source": "crates/bazaar/src/moderation_web.rs:325",
           "guard": {
             "kind": "logged-in"
           }
@@ -22146,7 +22146,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:217",
+          "source": "crates/bazaar/src/moderation_web.rs:325",
           "guard": {
             "kind": "logged-in"
           },
@@ -22160,7 +22160,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:217",
+          "source": "crates/bazaar/src/moderation_web.rs:325",
           "guard": {
             "kind": "logged-in"
           }
@@ -22173,7 +22173,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:206",
+          "source": "crates/bazaar/src/moderation_web.rs:310",
           "guard": {
             "kind": "logged-in"
           }
@@ -22186,7 +22186,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:206",
+          "source": "crates/bazaar/src/moderation_web.rs:310",
           "guard": {
             "kind": "logged-in"
           },
@@ -22200,7 +22200,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:206",
+          "source": "crates/bazaar/src/moderation_web.rs:310",
           "guard": {
             "kind": "logged-in"
           }
@@ -24098,7 +24098,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:214",
+          "source": "crates/bazaar/src/moderation_web.rs:319",
           "guard": {
             "kind": "anonymous"
           }
@@ -24111,7 +24111,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:214",
+          "source": "crates/bazaar/src/moderation_web.rs:319",
           "guard": {
             "kind": "anonymous"
           },
@@ -26601,7 +26601,7 @@
           }
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:301",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:328",
           "guard": {
             "kind": "logged-in"
           }
@@ -26621,7 +26621,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:301",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:328",
           "guard": {
             "kind": "logged-in"
           },
@@ -26641,7 +26641,7 @@
           }
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:302",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:329",
           "guard": {
             "kind": "logged-in"
           }
@@ -26661,7 +26661,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:302",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:329",
           "guard": {
             "kind": "logged-in"
           },
@@ -26675,7 +26675,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:302",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:329",
           "guard": {
             "kind": "logged-in"
           }
@@ -26688,7 +26688,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:306",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:333",
           "guard": {
             "kind": "logged-in"
           }
@@ -26701,7 +26701,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:307",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:334",
           "guard": {
             "kind": "logged-in"
           }
@@ -26921,7 +26921,7 @@
           }
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:295",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:322",
           "guard": {
             "kind": "anonymous"
           }
@@ -26941,7 +26941,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:295",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:322",
           "guard": {
             "kind": "anonymous"
           },
@@ -26955,7 +26955,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:297",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:324",
           "guard": {
             "kind": "anonymous"
           }
@@ -26968,7 +26968,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:297",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:324",
           "guard": {
             "kind": "anonymous"
           },
@@ -26982,7 +26982,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:297",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:324",
           "guard": {
             "kind": "anonymous"
           }
@@ -26995,7 +26995,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:296",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:323",
           "guard": {
             "kind": "anonymous"
           },
@@ -27023,7 +27023,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:296",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:323",
           "guard": {
             "kind": "anonymous"
           },
@@ -27075,7 +27075,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:303",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:330",
           "guard": {
             "kind": "logged-in"
           },
@@ -27103,7 +27103,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:303",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:330",
           "guard": {
             "kind": "logged-in"
           },
@@ -27199,7 +27199,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:305",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:332",
           "guard": {
             "kind": "anonymous"
           },
@@ -27213,7 +27213,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:305",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:332",
           "guard": {
             "kind": "anonymous"
           },
@@ -27261,7 +27261,7 @@
           }
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:304",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:331",
           "guard": {
             "kind": "anonymous"
           }
@@ -27281,7 +27281,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:304",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:331",
           "guard": {
             "kind": "anonymous"
           },

@@ -3,7 +3,7 @@ use super::*;
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware,
     response::{Html, IntoResponse, Redirect, Response},
@@ -11,8 +11,11 @@ use axum::{
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_characters::profile::authority::Authority as CharacterAuthority;
-use oteryn_web::session::{BrowserSession, SessionLayer};
-use std::sync::Arc;
+use oteryn_web::{
+    ratelimit::{Keys, NamedPolicy, RateLimiter, client_source},
+    session::{BrowserSession, SessionLayer},
+};
+use std::{net::SocketAddr, sync::Arc};
 
 // Each UTF-8 byte can expand to three form bytes. Reserve 256 bytes for
 // field names, the CSRF token, the report ID, and the category.
@@ -75,6 +78,7 @@ pub(crate) struct Reporting {
     profiles: Option<CharacterAuthority>,
     promotions: bool,
     wallet: bool,
+    mfa_enrolment: bool,
 }
 
 impl Reporting {
@@ -87,6 +91,7 @@ impl Reporting {
                 .then(|| CharacterAuthority::configured(pool.clone())),
             promotions: enabled && on("OTERYN_BAZAAR_PROMOTIONS"),
             wallet: on("OTERYN_WALLET_ENABLED"),
+            mfa_enrolment: on("OTERYN_ACCOUNT_MFA"),
         }
     }
 
@@ -132,18 +137,23 @@ impl Reporting {
             .is_ok()
     }
 
-    /// The listing's seller, only while their public profile shows this listing.
+    /// The public identifier of the listing's seller (their main character),
+    /// only while their public profile shows this listing.
     pub(crate) async fn seller_link(
         &self,
         runtime: &crate::game::runtime::Runtime,
         listing: Uuid,
     ) -> Option<Uuid> {
         let characters = self.profiles.clone()?;
-        let owner: Uuid = sqlx::query_scalar("SELECT owner FROM bazaar_listings WHERE id=$1")
-            .bind(listing)
-            .fetch_optional(&runtime.pool)
-            .await
-            .ok()??;
+        let (owner, now): (Uuid, i64) = sqlx::query_as(
+            "SELECT owner,floor(extract(epoch FROM clock_timestamp()))::bigint
+             FROM bazaar_listings WHERE id=$1",
+        )
+        .bind(listing)
+        .fetch_optional(&runtime.pool)
+        .await
+        .ok()??;
+        let character = characters.service.main_character(owner, now).await?;
         Moderation::new(
             runtime.pool.clone(),
             self.accounts(),
@@ -151,13 +161,40 @@ impl Reporting {
             PendingIntegration,
             self.flags(),
         )
-        .seller(owner)
+        .seller_showing(character, Some(listing))
         .await
         .ok()?
         .listings
         .iter()
         .any(|l| l.id == listing)
-        .then_some(owner)
+        .then_some(character)
+    }
+
+    /// Where the owner's featuring link leads: the checkout, or first the
+    /// existing step-up this session still lacks.
+    pub(crate) async fn feature_link(
+        &self,
+        pool: &PgPool,
+        headers: &HeaderMap,
+        actor: Uuid,
+        lang: &str,
+        listing: Uuid,
+    ) -> String {
+        let accounts = crate::game::PlatformAccounts {
+            enabled: true,
+            session_hash: crate::game::runtime::browser_session_hash(headers).ok(),
+        };
+        let state = match pool.begin().await {
+            Ok(mut tx) => accounts.state(&mut tx, actor).await.ok().flatten(),
+            Err(_) => None,
+        };
+        match state {
+            Some(state) if !state.mfa && self.mfa_enrolment => {
+                format!("/{lang}/account/sudo?return_to=mfa")
+            }
+            Some(state) if !state.mfa || !state.sudo => format!("/{lang}/account/sudo"),
+            _ => format!("/{lang}/account/bazaar/{listing}/promote"),
+        }
     }
 
     /// Whether this listing carries the paid badge.
@@ -277,13 +314,18 @@ where
             .get(report_form::<A, V, L>)
             .layer(DefaultBodyLimit::max(REPORT_FORM_BODY_LIMIT)),
     );
+    let limiter = RateLimiter::new(pool.clone());
     if flags.public_profiles {
-        app = app.route("/{lang}/bazaar/sellers/{seller}", get(seller::<A, V, L>));
+        app = app.route(
+            "/{lang}/bazaar/sellers/{seller}",
+            get(seller::<A, V, L>).layer(middleware::from_fn_with_state(limiter.clone(), throttle)),
+        );
     }
     if flags.promotions {
         app = app.route(
             "/{lang}/account/bazaar/{listing}/promote",
             post(promote::<A, V, L>)
+                .layer(middleware::from_fn_with_state(limiter, throttle))
                 .layer(middleware::from_fn(mutation_refusals))
                 .get(promotion_form::<A, V, L>),
         );
@@ -297,6 +339,43 @@ where
     .with_state(Arc::new(Moderation::new(
         pool, accounts, views, ledger, flags,
     )))
+}
+/// Budgets for the public seller page and the paid featuring checkout.
+async fn throttle(
+    State(limiter): State<RateLimiter>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let post = request.method() == axum::http::Method::POST;
+    let actor = match request.extensions().get::<BrowserSession>() {
+        Some(session) if post => session.account_id().await,
+        _ => None,
+    };
+    if post && actor.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(source) = client_source(*peer, request.headers()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let mut keys = Keys::source(source);
+    keys.account = actor.map(|actor| actor.to_string());
+    let policy = if post {
+        NamedPolicy::MarketplaceBid
+    } else {
+        NamedPolicy::PublicGameData
+    };
+    let lang = if request.uri().path().starts_with("/pl/") {
+        oteryn_web::Language::Pl
+    } else {
+        oteryn_web::Language::En
+    };
+    match limiter.check(policy, &[keys]).await {
+        Ok(()) => next.run(request).await,
+        Err(denial) => denial.response(lang, false),
+    }
 }
 async fn mutation_refusals(request: axum::extract::Request, next: middleware::Next) -> Response {
     let locale = Locale::parse(request.uri().path().split('/').nth(1).unwrap_or_default());
@@ -501,6 +580,8 @@ async fn promote<A: Accounts + Clone, V: PublicViews + Clone, L: PromotionLedger
         Ok(()) => None,
         Err(Error::InsufficientFunds) => Some("insufficient-coins"),
         Err(Error::CoinsPendingMaturity) => Some("coins-pending"),
+        Err(Error::OutgoingGuard(oteryn_wallet::Refusal::DebtOutstanding)) => Some("coins-debt"),
+        Err(Error::OutgoingGuard(oteryn_wallet::Refusal::OutgoingFrozen)) => Some("coins-frozen"),
         Err(error) => return Err(status(error)),
     };
     if notice.is_some() {

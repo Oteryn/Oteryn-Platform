@@ -62,3 +62,5 @@ invalidation-next = More pending requests
 seller-profile = Seller profile
 insufficient-coins = You do not have enough coins to feature this listing. Nothing was charged.
 coins-pending = Your coins cannot be spent yet. Nothing was charged.
+coins-debt = Your account owes coins, so no coins can be spent until the debt is paid. Nothing was charged.
+coins-frozen = Outgoing coins are frozen on this account. Contact support for help. Nothing was charged.

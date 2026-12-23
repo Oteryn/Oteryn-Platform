@@ -62,3 +62,5 @@ invalidation-next = Więcej oczekujących wniosków
 seller-profile = Profil sprzedającego
 insufficient-coins = Masz za mało coinów, aby wyróżnić tę ofertę. Nic nie pobrano.
 coins-pending = Nie możesz jeszcze wydać tych coinów. Nic nie pobrano.
+coins-debt = Na koncie jest dług w coinach, więc do czasu jego spłaty nie można wydawać coinów. Nic nie pobrano.
+coins-frozen = Wysyłanie monet z tego konta jest zablokowane. Skontaktuj się z pomocą. Nic nie pobrano.

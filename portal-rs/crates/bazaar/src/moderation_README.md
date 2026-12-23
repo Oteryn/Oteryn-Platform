@@ -31,21 +31,30 @@ The configured public router, mounted only with a Bazaar runtime, installs two
 Platform adapters.
 
 The seller adapter publishes the seller's saved main character, their join date
-and up to 50 active listings that current discovery approves. The character
-profile authority must answer that the character is not hidden and publishes
-its account, and the same transaction re-proves ownership, main selection,
-consent, account privacy, verified email, projection epoch and feed freshness,
-then takes the authority recovery fence. Every other case is not found. The
-character profile settings (`OTERYN_CHARACTER_PROFILES_ENABLED` and the
-character projection, testing or preprod only) must also be on. A listing page
-links to the seller only while that profile shows the listing.
+and up to 50 active listings that current discovery approves. The public URL
+names the seller by that main character's ID; account IDs are never published
+and do not resolve. The character profile authority must answer that the
+character is not hidden and publishes its account, and the same transaction
+re-proves ownership, main selection, consent, account privacy, verified email,
+projection epoch and feed freshness, then takes the authority recovery fence.
+Every other case is not found. A listing is shown, and its page links to the
+seller, only while the listed character's saved preferences also allow it (not
+hidden, account shown). The seller is resolved before the transaction opens, so
+no pool connection is held while another is acquired. The character profile
+settings (`OTERYN_CHARACTER_PROFILES_ENABLED` and the character projection,
+testing or preprod only) must also be on. The completed count includes coin and
+gold sales. The seller page and the featuring checkout `POST` are rate limited.
 
 The promotion adapter debits the Wallet inside the promotion transaction
 (`adjustment` operation, reason `bazaar-promotion`, operation ID equal to the
 promotion ID). It needs `OTERYN_WALLET_ENABLED` and an enabled authority, takes
 the wallet lock after the listing and issuer locks, and refuses without the
-matching promotion record. Like the listing deposit, it relies on the session's
-MFA and step-up and has no per-operation coin authorization.
+matching promotion record. It is an own-use spend (coin maturity amendment):
+immature coins are spent first and the account recovery hold does not apply,
+while purchase hold, coin debt, staff freeze and provider loss refuse. The
+listing deposit stays mature-only. Like the deposit, featuring relies on the
+session's MFA and step-up and has no per-operation coin authorization; the
+owner's featuring link leads to step-up while the session lacks it.
 
 The configured staff surface uses the panel's `PendingAuthentication`, which
 denies authority. `PendingIntegration` remains the denying default. Never trust
