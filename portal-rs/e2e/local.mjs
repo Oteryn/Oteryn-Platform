@@ -78,6 +78,8 @@ async function start() {
  }
  // Restore notice and Store delivery are mutually exclusive at startup (game_routes::validate_store_restore); keep delivery on.
  env.PORTAL_GAME_RESTORE_NOTICE_ENABLED='false';
+ // The catalogue push needs publisher settings and refuses startup next to the pinned catalogue file used here.
+ env.OTERYN_WORLD_CATALOG_PUSH_ENABLED='false';
  // Turnstile needs real site and secret keys and has its own profile (account-flows/start.sh).
  env.OTERYN_TURNSTILE_ENABLED='false';
  // The default browser suite exercises legacy coin routes with the legacy Game
