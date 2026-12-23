@@ -8,11 +8,13 @@ from contextlib import contextmanager
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import socket
 import ssl
 import stat
 import subprocess
@@ -39,6 +41,9 @@ CERTIFICATE_PENDING = 'gameplay-tls-restart-pending'
 CERTIFICATES = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
 GAME_HOST = os.environ.get('OTERYN_EDGE_GAME_HOST', 'game.oteryn.com')
 HOST_RE = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
+# Optional <IPv4 address>:<port> of the portal's mTLS listener. Unset means no check.
+PORTAL_LISTENER = os.environ.get('OTERYN_GAME_PORTAL_LISTENER', '')
+PORTAL_TIMEOUT = 120
 PROBE_TIMEOUT = 5
 RECEIPT_TIMEOUT = 180
 
@@ -412,6 +417,51 @@ def stop_game():
     raise RetryableStopError(reason)
 
 
+def portal_address():
+    host, _, port = PORTAL_LISTENER.partition(':')
+    if not re.fullmatch(r'[1-9][0-9]{0,4}', port) or int(port) > 65535:
+        raise ValueError('invalid port')
+    return str(ipaddress.IPv4Address(host)), int(port)
+
+
+def portal_answers():
+    # The relay of a test host accepts TCP while the portal behind it is still down,
+    # so only a TLS handshake counts. Nothing is sent, so the certificate is not judged;
+    # Game verifies it with its own trust root.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection(portal_address(), PROBE_TIMEOUT) as connection, \
+                context.wrap_socket(connection):
+            return True
+    except OSError:
+        return False
+
+
+def wait_portal():
+    """Wait for the portal while no launch authorization is spent; False when stopping.
+
+    Game without the portal exits before it registers, and its authorization is lost.
+    """
+    if not PORTAL_LISTENER:
+        return True
+    deadline = time.monotonic() + PORTAL_TIMEOUT
+    waiting = False
+    while not STOP:
+        if portal_answers():
+            return True
+        if time.monotonic() >= deadline:
+            raise RetryableGameError(f'portal listener {PORTAL_LISTENER} does not answer;'
+                                     ' Game not launched, no launch authorization spent')
+        if not waiting:
+            print(f'oracle_game_waiting_for_portal: {PORTAL_LISTENER}', file=sys.stderr, flush=True)
+            waiting = True
+        pause(1)
+    return False
+
+
 def matches_cycle(current, state):
     return current is not None and current['Config']['Labels'].get('io.oteryn.launch-cycle') == state['cycle']
 
@@ -518,6 +568,8 @@ def start(state, baseline, certificate_generation=None):
         return
     os.environ['OTERYN_GAME_CYCLE'] = state['cycle']
     if state['phase'] == 'authorizing':
+        if not wait_portal():
+            return
         if not resolve_ops(
             state, 'authorization', state['launch'],
             lambda: ['issue', '--file', state['launch'], '--binding', 'oracle-' + state['cycle'],
@@ -543,6 +595,8 @@ def start(state, baseline, certificate_generation=None):
         current = inspect()
         if not matches_cycle(current, state):
             if not state.get('launch_attempted'):
+                if not wait_portal():
+                    return
                 require_release_launch()
                 # Game reads the switch once per process, so the marker applies per incarnation.
                 os.environ[STEP_WAIT_ENV] = step_wait_receipts()
@@ -680,6 +734,11 @@ def main():
     # Stopping must work even when the setting is wrong.
     if args != ['--ensure-stopped'] and not HOST_RE.fullmatch(GAME_HOST):
         raise RuntimeError('OTERYN_EDGE_GAME_HOST must be a lower-case DNS name')
+    if not args and PORTAL_LISTENER:
+        try:
+            portal_address()
+        except ValueError:
+            raise RuntimeError('OTERYN_GAME_PORTAL_LISTENER must be <IPv4 address>:<port>') from None
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     if args == ['--refresh-certificate']:

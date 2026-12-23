@@ -75,6 +75,8 @@ whether Store purchase is on, with its kinds, or why it is off.
 | `OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED` | Browser command exchange switch | Boolean | Owner |
 | `OTERYN_CHARACTER_COMMANDS_ENABLED` | Browser v1 command switch | Boolean | Owner |
 | `PORTAL_CHARACTER_COMMANDS_ENABLED` | Private v1 command switch | Boolean | Owner |
+| `OTERYN_CHARACTER_COMMAND_CREATE_ENABLED` | Create-character command switch; off unless `true` | Boolean | Owner |
+| `OTERYN_CHARACTER_CREATE_WEB_ENABLED` | Character creation pages and signup character; off unless `true` | Boolean | Owner |
 | `PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED` | Private v2 command switch | Boolean | Owner |
 | `PORTAL_CHARACTER_SERVICES_PROJECTION_ENABLED` | Private v2 snapshot and watermark switch | Boolean | Owner |
 | `PORTAL_GAME_RESTORE_NOTICE_ENABLED` | Private restore-notice switch | Boolean | Owner |
@@ -109,6 +111,47 @@ configured, the fresh deployment hands the private roster feed to Game and
 retains the other synthetic feeds. Allow submissions after Game publishes both
 fresh owner projections. Keep receipt and projection switches on when pausing
 submissions to drain existing work.
+
+### Character creation
+
+Creation is off unless the file turns it on. For the creation pages set all of:
+
+- `OTERYN_CHARACTER_CREATE_WEB_ENABLED`, `OTERYN_CHARACTER_COMMAND_CREATE_ENABLED`,
+  `OTERYN_CHARACTER_COMMANDS_ENABLED` and `PORTAL_CHARACTER_COMMANDS_ENABLED` to `true`;
+- `OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY` and
+  `PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY` to the same value;
+- at least one identity in `PORTAL_CHARACTER_COMMAND_IDENTITIES`;
+- the four `OTERYN_INTERNAL_TLS_*` keys;
+- the Game roster: `PORTAL_LCFA_INTERNAL_IDENTITY` and
+  `OTERYN_LCFA_SOURCE_AUTHORITY`, with `OTERYN_LCFA_ENABLED` not `false`.
+
+The portal itself does not need the Game roster to queue a creation. The deploy
+asks for it because without it a created character never shows in the account.
+When either of the first two switches is `true`, the CLI refuses a missing or
+wrong setting before it touches the running stack.
+
+The world choices are the rows of the portal's `world_status` table, not a key of
+this file. A fresh staging database holds the sample worlds; Game rejects a
+creation for a world that it does not serve.
+
+To register the real test world, publish its route on the host, as root, after a
+deploy. The command uses a staff account with `game.world.admin` and takes the ids,
+host, port and TLS name that the Game coordinator gives:
+
+```sh
+actor=$(docker exec oteryn-staging-postgres-1 psql -U portal -d portal_e2e_staging -tAc \
+  "SELECT id FROM accounts WHERE email='staff-game-admin@staging.invalid'")
+docker exec oteryn-staging-portal-1 /app/oteryn-portal game-route publish --actor "$actor" \
+  '{"worldId":"<Game world UUIDv7>","name":"<world name>","region":"<region>",
+    "channelId":"<Game channel UUIDv7>","host":"<game host name>","port":<port>,
+    "tlsServerName":"<certificate DNS name>","version":1}'
+```
+
+It writes the `world_status` row the creation pages read: `id` is `worldId`, which
+must be Game's world UUIDv7, `name` is the world name and `location` is `region`.
+`pvp_type` stays empty, which the pages accept. An identical rerun changes nothing; a
+changed route needs a higher `version`. Without `keep_database`, the next deploy
+discards the world.
 
 ### Game client login
 
@@ -184,6 +227,32 @@ admission grants and evidence. The single issuer in `portal-public` mounts
 those directories read-write. The operator supplies qualified staging signing
 custody and Game publishes the associated trust, roster, scope, and runtime
 evidence. Stack replacement preserves host custody and witness state.
+
+On a [test host](README.md#test-host) that keeps its database, create the custody once,
+as root, while the stack runs without admission grants. A deploy with
+`PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true` comes after it, because the portal opens
+the custody and never creates it. The command stores the public key in the portal
+database and prints it with its key ID, no secret. It takes up to a minute:
+
+```sh
+(
+set -euo pipefail
+cd /opt/oteryn-staging
+state=$PWD/character-services-state
+install -m 0600 -o 10001 -g 10001 character-services-tls/admission-wrapping.key "$state/custody/"
+docker run --rm --network oteryn-staging_net --env-file "run/$(cat run/current)/portal.env" \
+  -e GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE=fresh_admission \
+  -e GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY=/run/character-services-state/witness \
+  -v "$state/custody:/run/character-services-state/custody" \
+  -v "$state/witness:/run/character-services-state/witness" \
+  "$(docker inspect -f '{{.Config.Image}}' oteryn-staging-portal-1)" \
+  seed signing-custody '{"directory":"/run/character-services-state/custody"}'
+rm "$state/custody/admission-wrapping.key"
+)
+```
+
+The file is `admission-custody.bin` in `custody`; the wrapping key stays in
+`character-services-tls/`. Use the evidence purpose that the Game coordinator gives.
 
 The opt-in `character-services` Compose profile publishes the configured
 listener ports on host IPv4 loopback. The relay passes TCP bytes to

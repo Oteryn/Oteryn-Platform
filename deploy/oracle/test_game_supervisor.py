@@ -8,6 +8,9 @@ import os
 import runpy
 import shutil
 import signal
+import socket
+import ssl
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 import subprocess
@@ -54,6 +57,59 @@ class DatabaseCertificateTests(unittest.TestCase):
             self.assertEqual(len(ca_days), 1)
             self.assertGreaterEqual(ca_days[0], 365)
             self.assertEqual((root / 'client/ca.crt').read_bytes(), (root / 'signer/ca.crt').read_bytes())
+            # A new database gets every role and the local rule that pg_basebackup needs.
+            sql = (root / 'init/10-game-roles.sql').read_text()
+            self.assertTrue(sql.startswith('\\set ON_ERROR_STOP on\n'))
+            self.assertTrue(sql.endswith(DB.game_groups_sql()))
+            for created in ('oteryn_game_owner', 'oteryn_game_runtime_login'):
+                self.assertLess(sql.index('CREATE ROLE ' + created), sql.index(DB.game_groups_sql()))
+            hba = (root / 'config/pg_hba.conf').read_text().splitlines()
+            self.assertEqual([line for line in hba if 'replication' in line],
+                             ['local replication postgres peer', 'host replication all all reject'])
+            self.assertLess(hba.index('local replication postgres peer'), hba.index('local all all reject'))
+
+    def test_game_groups_are_exactly_the_listed_ones_with_the_least_privilege(self):
+        expected = {
+            'oteryn_game_admin_read': 'INHERIT', 'oteryn_game_admin_sql_read': 'NOINHERIT',
+            'oteryn_game_host_supervisor': 'NOINHERIT', 'oteryn_game_offline_admin': 'NOINHERIT',
+            'oteryn_game_offline_executor': 'NOINHERIT', 'oteryn_game_analytics_spool_reader': 'NOINHERIT',
+        }
+        lines = []
+        for role, inherit in expected.items():
+            lines += [
+                f"SELECT 'CREATE ROLE {role}' WHERE NOT EXISTS"
+                f" (SELECT FROM pg_roles WHERE rolname = '{role}') \\gexec",
+                f'ALTER ROLE {role} NOLOGIN {inherit} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;',
+                f'GRANT {role} TO oteryn_game_owner WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;',
+            ]
+        lines.append('GRANT SET ON PARAMETER log_parameter_max_length, log_statement, log_min_duration_statement'
+                     ' TO oteryn_game_runtime_login;')
+        self.assertEqual(DB.game_groups_sql().splitlines(), lines)
+
+    def test_ensure_roles_updates_a_running_database_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o700)
+            real = Path.lstat
+
+            def owned_by_root(path):
+                fields = list(real(path))
+                fields[4] = 0
+                return os.stat_result(fields)
+
+            self.addCleanup(os.umask, os.umask(0o077))
+            with patch.object(DB, 'ROOT', root), patch.object(DB.os, 'geteuid', return_value=0), \
+                    patch.object(Path, 'lstat', owned_by_root), patch('sys.stdout', new=io.StringIO()), \
+                    patch.object(DB.subprocess, 'run') as run:
+                DB.main('ensure-roles')
+            run.assert_called_once()
+            command = run.call_args.args[0]
+            self.assertEqual(command[:6], ['docker', 'exec', '-i', '--user', 'postgres', DB.POSTGRES])
+            for option in ('ON_ERROR_STOP=1', '--single-transaction'):
+                self.assertIn(option, command)
+            self.assertEqual(run.call_args.kwargs['input'], DB.game_groups_sql())
+            self.assertTrue(run.call_args.kwargs['check'])
+            self.assertEqual({path.name for path in root.iterdir()}, {'postgres-tls.lock'})
 
     def database_certificates(self, root, ca_days):
         ca = root / 'signer'
@@ -958,6 +1014,123 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(ops.call_count, 1)
         self.assertEqual(ops.call_args.args[1:3], ('assignment', 'reconcile'))
 
+    def test_portal_wait_is_off_unless_a_listener_is_set(self):
+        self.assertEqual(SUP.PORTAL_LISTENER, '')
+        with patch.object(SUP, 'portal_answers') as answers:
+            self.assertTrue(SUP.wait_portal())
+        answers.assert_not_called()
+
+    def test_launch_waits_for_the_portal_before_anything_is_spent(self):
+        probes = []
+
+        def answers():
+            # The first launch authorization is issued only after the portal answered.
+            probes.append((self.base / 'state' / 'launch-retained.json').exists())
+            return len(probes) > 3
+
+        with patch.object(SUP, 'PORTAL_LISTENER', '192.0.2.1:8443'), \
+             patch.object(SUP, 'portal_answers', side_effect=answers), \
+             redirect_stderr(io.StringIO()) as output:
+            timeline = self.recover_start('authorizing', lambda *_: None)
+        # Four probes before the authorization, one more before the container.
+        self.assertEqual(probes, [False] * 4 + [True])
+        self.assertEqual(timeline.count('authorization-issue'), 1)
+        self.assertEqual(timeline.count('compose'), 1)
+        self.assertEqual(output.getvalue(), 'oracle_game_waiting_for_portal: 192.0.2.1:8443\n')
+
+    def test_an_absent_portal_ends_in_a_systemd_retry_without_spending_or_a_marker(self):
+        for phase in ('authorizing', 'starting'):
+            with self.subTest(phase=phase):
+                SUP.STOP = False
+                clock = iter(range(0, 100000, 10))
+                self.node.write_text('[launch]\nauthorization_file = "old"\n')
+                with patch.object(SUP, 'PORTAL_LISTENER', '192.0.2.1:8443'), \
+                     patch.object(SUP, 'portal_answers', return_value=False) as answers, \
+                     patch.object(SUP.time, 'monotonic', side_effect=lambda: next(clock)), \
+                     redirect_stderr(io.StringIO()) as output:
+                    code, saved, timeline = self.supervised_start(
+                        phase, lambda key, *_: self.result('[]', code=1) if key == 'inspect-starting' else None)
+                self.assertEqual(code, 1)
+                self.assertLessEqual(answers.call_count, 13)
+                self.assertGreater(answers.call_count, 2)
+                self.assertEqual(saved['phase'], phase)
+                self.assertFalse({'ops_attempted', 'launch_attempted'} & set(saved))
+                self.assertFalse({'authorization-issue', 'compose'} & set(timeline))
+                self.assertIn('authorization_file = "old"\n', self.node.read_text())
+                self.assertFalse((self.root / 'reconciliation-required').exists())
+                self.assertIn('does not answer; Game not launched, no launch authorization spent', output.getvalue())
+
+        # The retained cycle continues once the portal is back.
+        SUP.STOP = False
+        self.node.write_text('[launch]\nauthorization_file = "old"\n')
+        with patch.object(SUP, 'PORTAL_LISTENER', '192.0.2.1:8443'), \
+             patch.object(SUP, 'portal_answers', return_value=True):
+            timeline = self.recover_start('authorizing', lambda *_: None)
+        self.assertEqual((timeline.count('authorization-issue'), timeline.count('compose')), (1, 1))
+
+    def test_a_spent_launch_is_never_held_or_repeated_for_the_portal(self):
+        with patch.object(SUP, 'PORTAL_LISTENER', '192.0.2.1:8443'), \
+             patch.object(SUP, 'portal_answers') as answers:
+            timeline = self.recover_start('starting', lambda *_: None, fields={'launch_attempted': True})
+            self.assertNotIn('compose', timeline)
+            SUP.STOP = False
+            self.node.write_text('[launch]\nauthorization_file = "old"\n')
+            self.recover_start('assigning', lambda *_: None)
+        answers.assert_not_called()
+
+    def test_stop_ends_the_wait_for_the_portal(self):
+        with patch.object(SUP, 'PORTAL_LISTENER', '192.0.2.1:8443'), \
+             patch.object(SUP, 'portal_answers', return_value=False), \
+             patch.object(SUP, 'pause', side_effect=lambda _: SUP.request_stop()), \
+             patch.object(SUP, 'ops') as ops, redirect_stderr(io.StringIO()):
+            state = self.state()
+            SUP.start(state, {}, None)
+        ops.assert_not_called()
+        self.assertEqual(state, self.state())
+
+    def test_only_a_tls_answer_counts_as_a_portal(self):
+        certificate = self.issue_gameplay_pair('portal', 'platform-internal.test.oteryn.internal')
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, certificate.with_suffix('.key'))
+        # As in the portal, a client certificate is required; the probe has none.
+        context.load_verify_locations(certificate)
+        context.verify_mode = ssl.CERT_REQUIRED
+
+        def serve(listener, tls):
+            connection, _ = listener.accept()
+            with connection:
+                if tls:
+                    try:
+                        with context.wrap_socket(connection, server_side=True) as stream:
+                            stream.recv(1)
+                    except OSError:
+                        pass
+
+        for tls in (True, False):
+            with self.subTest(tls=tls), socket.create_server(('127.0.0.1', 0)) as listener:
+                thread = threading.Thread(target=serve, args=(listener, tls), daemon=True)
+                thread.start()
+                with patch.object(SUP, 'PORTAL_LISTENER', '127.0.0.1:%d' % listener.getsockname()[1]):
+                    self.assertEqual(SUP.portal_answers(), tls)
+                thread.join(10)
+        with socket.create_server(('127.0.0.1', 0)) as closed:
+            port = closed.getsockname()[1]
+        with patch.object(SUP, 'PORTAL_LISTENER', f'127.0.0.1:{port}'):
+            self.assertFalse(SUP.portal_answers())
+
+    def test_a_malformed_portal_listener_is_refused_but_never_blocks_a_stop(self):
+        for value in ('172.18.0.12', '172.18.0.12:', '172.18.0.12:0', '172.18.0.12:70000', '172.18.0.300:8443',
+                      'platform:8443', 'https://172.18.0.12:8443', '172.18.0.12:8443 '):
+            with self.subTest(value=value), patch.object(SUP, 'PORTAL_LISTENER', value), \
+                    patch.object(SUP.os, 'geteuid', return_value=0), patch.object(SUP, 'supervise') as supervise, \
+                    patch.object(SUP, 'stop_game'), redirect_stderr(io.StringIO()) as output:
+                with patch.object(SUP.sys, 'argv', ['game-supervisor.py']):
+                    self.assertEqual(SUP.exit_status(), 78)
+                self.assertIn('OTERYN_GAME_PORTAL_LISTENER', output.getvalue())
+                supervise.assert_not_called()
+                with patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--ensure-stopped']):
+                    self.assertEqual(SUP.exit_status(), 0)
+
     def supervised_start(self, phase, inject, *, running=True, flag=False, fields=None, reused_name=False):
         state = self.retained_ready()
         state.update(phase=phase, **(fields or {}))
@@ -1603,6 +1776,28 @@ class CustodyTests(unittest.TestCase):
         self.assertIn('      OTERYN_STEP_WAIT_RECEIPTS: ${OTERYN_STEP_WAIT_RECEIPTS:-0}\n', game)
         self.assertIn('      io.oteryn.step-wait-receipts: ${OTERYN_STEP_WAIT_RECEIPTS:-0}\n', game)
         self.assertNotIn('STEP_WAIT', ops)
+
+    def test_compose_passes_the_premium_file_to_game_only_when_it_exists(self):
+        source = Path(__file__).with_name('game-runtime.compose.yml').read_text()
+        self.assertEqual(source.count('/opt/oteryn-oracle/game-premium.env'), 1)
+        premium = self.root / 'game-premium.env'
+        compose = self.root / 'game-runtime.compose.yml'
+        compose.write_text(source.replace('/opt/oteryn-oracle/game-premium.env', str(premium)))
+
+        def environments():
+            clean = {key: value for key, value in os.environ.items() if not key.startswith('OTERYN_')}
+            services = json.loads(subprocess.run(
+                ['docker', 'compose', '-f', str(compose), '--profile', '*', 'config', '--format', 'json'],
+                env=clean, check=True, capture_output=True, text=True).stdout)['services']
+            return services['game']['environment'], services['ops'].get('environment')
+
+        before = environments()
+        self.assertEqual(before, ({'OTERYN_STEP_WAIT_RECEIPTS': '0'}, None))
+        # Any name with the prefix arrives as written; the example names no real setting.
+        premium.write_text('# comment\nOTERYN_PREMIUM_EXAMPLE=/srv/oteryn/game/a $b\nOTERYN_STEP_WAIT_RECEIPTS=1\n')
+        game, ops = environments()
+        self.assertEqual(game, {**before[0], 'OTERYN_PREMIUM_EXAMPLE': '/srv/oteryn/game/a $$b'})
+        self.assertIsNone(ops)
 
 if __name__ == '__main__':
     unittest.main()

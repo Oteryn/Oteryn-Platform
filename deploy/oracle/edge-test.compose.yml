@@ -7,6 +7,8 @@ services:
     # A test host builds the image under this tag only, so edge.compose.yml started
     # alone, from a checkout for example, finds no image and changes nothing.
     image: oteryn-edge:2.11.7-l4-0.1.3-test
+    # Built on this host; never fetch an image of this name from a registry.
+    pull_policy: never
     mem_limit: 256m
     volumes:
       - ./edge-test.Caddyfile:/etc/caddy/edge-test.Caddyfile:ro

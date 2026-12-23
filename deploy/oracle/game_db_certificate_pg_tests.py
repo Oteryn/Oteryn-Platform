@@ -1,4 +1,4 @@
-"""Run focused Game certificate renewal tests against disposable PostgreSQL 18.6."""
+"""Run focused Game certificate renewal and role tests against disposable PostgreSQL 18.6."""
 from pathlib import Path
 import ssl
 import stat
@@ -93,6 +93,41 @@ class GameDatabaseCertificatePostgresTests(unittest.TestCase):
                 return
             time.sleep(0.2)
         self.fail(self.docker('logs', self.container).stderr.decode())
+
+    def sql(self, statement):
+        return self.docker('exec', '--user', 'postgres', self.container, 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
+                           '-d', 'postgres', '-c', statement).stdout.decode().splitlines()
+
+    def test_game_roles_are_complete_and_a_second_run_changes_nothing(self):
+        names = ', '.join(f"'{role}'" for role in DB.GAME_GROUPS)
+        statements = (
+            'SELECT rolname, rolinherit, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication,'
+            f' rolbypassrls FROM pg_roles WHERE rolname IN ({names}) ORDER BY 1',
+            'SELECT roleid::regrole, admin_option, inherit_option, set_option FROM pg_auth_members'
+            f" WHERE member = 'oteryn_game_owner'::regrole AND roleid::regrole::text IN ({names})",
+            "SELECT parname, has_parameter_privilege('oteryn_game_runtime_login', parname, 'SET'),"
+            " has_parameter_privilege('oteryn_game_owner', parname, 'SET') FROM pg_parameter_acl ORDER BY 1",
+            "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NULL AND type = 'local'"
+            " AND database = '{replication}' AND user_name = '{postgres}'",
+        )
+
+        def state():
+            return [self.sql(statement) for statement in statements]
+
+        initial = state()
+        self.assertEqual(initial[0], [
+            f'{role}|{"t" if inherit == "INHERIT" else "f"}|f|f|f|f|f|f' for role, inherit in sorted(DB.GAME_GROUPS.items())])
+        self.assertEqual(sorted(initial[1]), [f'{role}|t|f|f' for role in sorted(DB.GAME_GROUPS)])
+        self.assertEqual(initial[2], [f'{name}|t|f' for name in (
+            'log_min_duration_statement', 'log_parameter_max_length', 'log_statement')])
+        self.assertEqual(initial[3], ['1'])
+        DB.main('ensure-roles')
+        self.assertEqual(state(), initial)
+        # A database from before these roles gets them.
+        for role in DB.GAME_GROUPS:
+            self.sql(f'DROP ROLE {role}')
+        DB.main('ensure-roles')
+        self.assertEqual(state(), initial)
 
     def test_renewal_retries_when_postgres_rejects_reloaded_key_permissions(self):
         old_leaf, key, ca = (path.read_bytes() for path in (self.cert, self.key, self.ca))

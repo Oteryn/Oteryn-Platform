@@ -3,7 +3,7 @@
 
 No runtime credentials are exported and no database listener is published. The
 backup spool is a separate retained volume. Failed partial files never become
-completed backups. Retention is deliberately manual during migration acceptance.
+completed backups. prepare-game.sh creates the spool's daily directory. Retention is deliberately manual during migration acceptance.
 """
 import datetime
 import fcntl

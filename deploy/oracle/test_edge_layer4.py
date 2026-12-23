@@ -129,6 +129,13 @@ class StaticContract(unittest.TestCase):
         self.assertIn('redir https://test-portal.oteryn.com{uri} 308', served)
         self.assertIn('Canonical: https://test-portal.oteryn.com/', served)
 
+    def test_no_configuration_adds_a_second_certificate_authority(self):
+        # The Game client trusts one root. Caddy's default issuer is Let's Encrypt alone
+        # and gains a second CA only from an email address or an explicit issuer.
+        for name in ('Caddyfile', 'edge-test.Caddyfile', 'edge-test-redirect.Caddyfile'):
+            with self.subTest(name=name):
+                self.assertNotRegex((HERE / name).read_text(), r'(?m)^\s*(?:email|acme_ca|cert_issuer|issuer|tls\s+\S*@\S*)\b')
+
     def test_a_test_edge_refuses_a_wrong_name_before_caddy_starts(self):
         overlay = (HERE / 'edge-test.compose.yml').read_text()
         script = overlay.split('    command:\n      - |\n', 1)[1].replace('$$', '$')
@@ -434,6 +441,9 @@ class TestHostEdge(unittest.TestCase):
         text = json.dumps(adapted)
         for name in self.PRODUCTION:
             self.assertNotIn(f'"{name}"', text)
+        # No automation policy means Caddy's default issuer, Let's Encrypt, for every name.
+        self.assertNotIn('issuers', text)
+        self.assertNotIn('policies', json.dumps(adapted['apps'].get('tls')))
 
     def test_other_names_get_404_or_no_handshake_and_never_reach_a_backend(self):
         self.foreign_names('edge-test.Caddyfile', ())

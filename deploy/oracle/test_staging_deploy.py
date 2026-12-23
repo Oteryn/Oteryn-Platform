@@ -867,6 +867,204 @@ class StagingDeploy(unittest.TestCase):
                         'source_sha': SHA, 'recipe_sha256': hashlib.sha256(original).hexdigest(),
                         'image_id': 'sha256:' + 'c' * 64})
 
+    def published_host(self, content=None):
+        staging = self.staging
+        content = {'portal_image': staging.PORTAL_IMAGE} if content is None else content
+        (self.root / staging.HOST_FILE).write_text(json.dumps(content))
+        real = os.fstat
+        read = staging.read_host_file
+
+        def as_root_file():
+            def fstat(fd):
+                return Mock(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0, st_size=real(fd).st_size)
+            with patch.object(staging.os, 'fstat', side_effect=fstat):
+                return read()
+
+        return patch.object(staging, 'read_host_file', side_effect=as_root_file)
+
+    def published_docker(self, *, pull=0, local=True, fail_check=False, **change):
+        """A fake Docker holding, when local, one image under the published name."""
+        staging = self.staging
+        reference = f'{staging.PORTAL_IMAGE}:{SHA}'
+        info = {'Id': 'sha256:' + 'e' * 64, 'Os': 'linux', 'Architecture': 'arm64',
+                'RepoDigests': [f'{staging.PORTAL_IMAGE}@sha256:' + 'f' * 64],
+                'Config': {'Labels': {staging.REVISION: SHA}}} | change
+        commands, tags = [], {reference: info} if local else {}
+
+        def run(args, **kwargs):
+            commands.append(args)
+            if args[:2] == ['docker', 'pull']:
+                if isinstance(pull, Exception):
+                    raise pull
+                return subprocess.CompletedProcess(args, pull)
+            if args[:2] == ['docker', 'build']:
+                labels = [args[i + 1] for i, arg in enumerate(args) if arg == '--label']
+                tags[args[args.index('-t') + 1]] = {
+                    'Id': 'sha256:' + 'c' * 64, 'Architecture': 'arm64',
+                    'Config': {'Labels': dict(label.split('=', 1) for label in labels)}}
+            if args[:2] == ['docker', 'tag']:
+                tags[args[3]] = info
+            if args[:3] == ['docker', 'image', 'inspect']:
+                found = tags.get(args[3])
+                if not kwargs.get('check', True):
+                    return subprocess.CompletedProcess(args, 0 if found else 1,
+                                                       stdout=json.dumps([found]).encode())
+                return json.dumps([found])
+            if args[-1] == 'check-image' and fail_check:
+                raise subprocess.CalledProcessError(1, 'docker')
+            return subprocess.CompletedProcess(args, 0)
+
+        self.commands, self.tags, self.published = commands, tags, info
+        return patch.object(staging, 'run', side_effect=run)
+
+    def build_published(self, host=None, **docker):
+        staging = self.staging
+        self.install_recipe()
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / staging.BUILD_EVIDENCE).unlink(missing_ok=True)
+        with self.published_host(host), self.published_docker(**docker):
+            staging.build(self.root / 'src' / SHA, SHA, 'runtime')
+        return directory
+
+    def built(self):
+        return [args for args in self.commands if args[:2] == ['docker', 'build']]
+
+    def test_published_portal_image_is_checked_tagged_and_recorded(self):
+        staging = self.staging
+        for pull, suffix in ((0, ''), (1, ' (pull failed, local copy used)'),
+                             (subprocess.TimeoutExpired('docker', 1), ' (pull failed, local copy used)')):
+            with self.subTest(pull=pull):
+                directory = self.build_published(pull=pull)
+                self.assertFalse(self.built())
+                self.assertEqual(self.commands[0], ['docker', 'pull', f'{staging.PORTAL_IMAGE}:{SHA}'])
+                check, tag = (next(args for args in self.commands if word in args)
+                              for word in ('check-image', 'tag'))
+                self.assertEqual(check[-2:], [self.published['Id'], 'check-image'])
+                self.assertEqual(tag, ['docker', 'tag', self.published['Id'], staging.image_tag(SHA)])
+                self.assertLess(self.commands.index(check), self.commands.index(tag))
+                self.assertEqual(json.loads((directory / staging.BUILD_EVIDENCE).read_text()), {
+                    'source_sha': SHA, 'source': staging.PORTAL_IMAGE,
+                    'repo_digest': self.published['RepoDigests'][0], 'image_id': self.published['Id']})
+                self.assertEqual((directory / staging.PORTAL_IMAGE_STATUS).read_text(),
+                                 f'Portal image taken from {staging.PORTAL_IMAGE}{suffix}\n')
+                self.assert_isolated(self.commands)
+        with self.published_docker():
+            self.tags[staging.image_tag(SHA)] = self.published
+            staging.verify_build(directory, SHA)
+            self.published['Id'] = 'sha256:' + 'd' * 64
+            with self.assertRaisesRegex(staging.Refusal, 'differs from its build evidence'):
+                staging.verify_build(directory, SHA)
+
+    def test_missing_published_portal_image_is_built_on_the_host(self):
+        staging = self.staging
+        for pull in (1, subprocess.TimeoutExpired('docker', 1)):
+            with self.subTest(pull=pull):
+                directory = self.build_published(pull=pull, local=False)
+                self.assertEqual(len(self.built()), 1)
+                self.assertEqual((directory / staging.PORTAL_IMAGE_STATUS).read_text(),
+                                 'Published portal image unavailable, building on this host\n')
+                self.assertIn('recipe_sha256', json.loads((directory / staging.BUILD_EVIDENCE).read_text()))
+
+    def test_published_portal_image_with_wrong_provenance_is_refused_not_rebuilt(self):
+        staging = self.staging
+        for name, change in (
+            ('revision', {'Config': {'Labels': {staging.REVISION: 'b' * 40}}}),
+            ('no label', {'Config': {'Labels': None}}),
+            ('architecture', {'Architecture': 'amd64'}), ('system', {'Os': 'windows'}),
+            ('check-image', {'fail_check': True}),
+        ):
+            for pull in (0, 1):
+                with self.subTest(name=name, pull=pull):
+                    with self.assertRaisesRegex(staging.Refusal, 'published portal image'):
+                        self.build_published(pull=pull, **change)
+                    self.assertFalse(self.built())
+                    self.assertNotIn('tag', [args[1] for args in self.commands])
+                    self.assertFalse((self.root / 'run' / SHA / staging.BUILD_EVIDENCE).exists())
+
+    def test_portal_image_is_optional_and_only_the_published_name(self):
+        staging = self.staging
+        directory = self.build_published(host={})
+        self.assertEqual(len(self.built()), 1)
+        self.assertNotIn('pull', [args[1] for args in self.commands])
+        self.assertFalse((directory / staging.PORTAL_IMAGE_STATUS).exists())
+        for value in ('', None, True, 'ghcr.io/oteryn/oteryn-full-stack-game',
+                      f'{staging.PORTAL_IMAGE}:latest', 'ghcr.io/other/oteryn-full-stack-portal'):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(staging.Refusal, 'portal_image can only be'):
+                    self.build_published(host={'portal_image': value})
+                self.assertFalse(self.commands)
+
+    def test_portal_image_is_refused_on_the_production_host(self):
+        staging = self.staging
+        production = self.root / 'production-state'
+        production.mkdir()
+        with patch.object(staging, 'PRODUCTION_STATE', production):
+            with self.assertRaisesRegex(staging.Refusal, 'portal_image is for a test host'):
+                self.build_published(host={'portal_image': staging.PORTAL_IMAGE})
+            self.assertFalse(self.commands)
+            self.build_published(host={})
+            self.assertEqual(len(self.built()), 1)
+
+    def test_deploy_summary_says_where_the_portal_image_came_from(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        self.install_recipe()
+        with self.published_host(), self.published_docker(pull=1, local=False), \
+                patch.multiple(staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
+                               build_context=DEFAULT, require_capacity=DEFAULT, retain=DEFAULT,
+                               replace_stack=DEFAULT) as methods, \
+                patch.object(staging, 'git', return_value='sample SQL'), \
+                patch.object(staging, 'configure', return_value=('', '', {}, [])), \
+                staging.deploy_lock() as lock:
+            methods['source'].return_value = self.root / 'src' / SHA
+            self.assertTrue(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, [], lock))
+        self.assertEqual((directory / 'summary.txt').read_text(),
+                         'Published portal image unavailable, building on this host\n'
+                         'Deployed without test runs\n')
+
+    def test_deploy_replaces_staging_with_a_published_image(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        self.install_recipe()
+        with self.published_host(), self.published_docker(), \
+                patch.multiple(staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
+                               build_context=DEFAULT, require_capacity=DEFAULT, retain=DEFAULT,
+                               replace_live_stack=DEFAULT) as methods, \
+                patch.object(staging, 'git', return_value='sample SQL'), \
+                patch.object(staging, 'configure', return_value=('', '', {}, [])), \
+                patch.object(staging, 'tunnel_environment', return_value={}), \
+                staging.deploy_lock() as lock:
+            methods['source'].return_value = self.root / 'src' / SHA
+            self.assertTrue(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, [], lock))
+        methods['replace_live_stack'].assert_called_once()
+        self.assertFalse(self.built())
+        self.assertEqual((directory / 'summary.txt').read_text(),
+                         f'Portal image taken from {staging.PORTAL_IMAGE}\n'
+                         'Deployed without test runs\n')
+
+    def test_retention_also_drops_the_published_name_of_a_pruned_run(self):
+        staging = self.staging
+        heads = [digit * 40 for digit in '1234']
+        for number, sha in enumerate(heads):
+            directory = self.root / 'run' / sha
+            directory.mkdir(parents=True)
+            (directory / 'status.json').write_text('{}')
+            os.utime(directory / 'status.json', ns=(number, number))
+        # No evidence names the published image: the pull can precede a failed deploy.
+        removed = []
+
+        def run(args, **kwargs):
+            if args[:3] == ['docker', 'image', 'rm']:
+                removed.append(args[-1])
+            return subprocess.CompletedProcess(args, 0 if args[-1] == f'{staging.PORTAL_IMAGE}:{heads[0]}' else 1)
+
+        with patch.object(staging, 'run', side_effect=run):
+            staging.retain(heads[-1])
+        self.assertEqual(removed, [f'{staging.PORTAL_IMAGE}:{heads[0]}'])
+
     def test_release_build_stage_has_compile_time_static_assets(self):
         dockerfile = (HERE / 'staging.Dockerfile').read_text()
         sources = dockerfile.split(' AS sources\n')[1].split('\nFROM ')[0]
@@ -1308,6 +1506,65 @@ class StagingDeploy(unittest.TestCase):
         self.assertEqual(rendered['OTERYN_ENV'], 'testing')
         self.assertEqual(staging.safe_line('fixture-authority', sensitive), '[redacted]')
 
+    def creation_values(self):
+        staging = self.staging
+        return {
+            'OTERYN_CHARACTER_CREATE_WEB_ENABLED': 'true',
+            'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED': 'true',
+            'OTERYN_CHARACTER_COMMANDS_ENABLED': 'true', 'PORTAL_CHARACTER_COMMANDS_ENABLED': 'true',
+            'OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY': 'fixture-commands',
+            'PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY': 'fixture-commands',
+            staging.COMMAND_IDENTITIES: '{"commands.fixture.invalid":[]}',
+            'PORTAL_LCFA_INTERNAL_IDENTITY': 'lcfa.fixture.invalid',
+            'OTERYN_LCFA_SOURCE_AUTHORITY': 'fixture-portfolio',
+            staging.CHARACTER_TLS_BIND: '0.0.0.0:18444',
+            **{key: f'{staging.CHARACTER_TLS_DIRECTORY}/{key}.pem' for key in staging.CHARACTER_TLS_FILES},
+        }
+
+    def test_character_creation_is_off_by_default_and_accepted_when_complete(self):
+        web, create = 'OTERYN_CHARACTER_CREATE_WEB_ENABLED', 'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED'
+        self.configure_store({'OTERYN_CHARACTER_SERVICES_ENABLED': 'true'})
+        self.assertEqual([self.rendered()[key] for key in (web, create)], ['false', 'false'])
+        self.configure_store(self.creation_values())
+        self.assertEqual([self.rendered()[key] for key in (web, create)], ['true', 'true'])
+        # The command switch alone needs the same exchange, not the pages.
+        values = self.creation_values()
+        del values[web]
+        self.configure_store(values)
+        self.assertEqual([self.rendered()[key] for key in (web, create)], ['false', 'true'])
+
+    def test_character_creation_refuses_what_the_portal_would_leave_unavailable(self):
+        staging = self.staging
+        web, create = 'OTERYN_CHARACTER_CREATE_WEB_ENABLED', 'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED'
+        complete = self.creation_values()
+        cases = [({key: None}, key) for key in complete
+                 if key not in (web, create, staging.CHARACTER_TLS_BIND, *staging.CHARACTER_TLS_FILES)]
+        cases += [({key: None}, 'missing') for key in
+                  (staging.CHARACTER_TLS_BIND, *staging.CHARACTER_TLS_FILES)]
+        cases += [({key: 'false'}, key) for key in
+                  ('OTERYN_CHARACTER_COMMANDS_ENABLED', 'PORTAL_CHARACTER_COMMANDS_ENABLED', create)]
+        cases += [
+            ({create: None}, create), ({web: 'TRUE'}, web), ({create: '1'}, create),
+            ({'OTERYN_LCFA_ENABLED': 'false'}, 'OTERYN_LCFA_ENABLED'),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'staging-sample'}, 'OTERYN_LCFA_SOURCE_AUTHORITY'),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'hidden value'}, 'invalid value for OTERYN_LCFA'),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'a' * 129}, 'invalid value for OTERYN_LCFA'),
+            ({'PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY': 'other-commands'}, 'must be equal'),
+            ({'OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY': 'a b',
+              'PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY': 'a b'}, 'invalid value'),
+            ({staging.COMMAND_IDENTITIES: '{}'}, 'at least one identity'),
+            ({staging.COMMAND_IDENTITIES: '{"commands.fixture.invalid":["scope"]}'}, 'lowercase names'),
+            ({staging.COMMAND_IDENTITIES: '{"lcfa.fixture.invalid":[]}'}, 'repeats an identity'),
+        ]
+        for change, message in cases:
+            values = {key: value for key, value in (complete | change).items() if value is not None}
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(staging.Refusal, message) as error:
+                    self.configure_store(values)
+                for value in ('fixture-commands', 'other-commands', 'commands.fixture.invalid'):
+                    self.assertNotIn(value, str(error.exception))
+                self.assertFalse((self.root / 'portal.env').exists())
+
     def test_character_file_refuses_mode_owner_and_nonregular_inputs(self):
         staging = self.staging
         path = self.character_file('OTERYN_CHARACTER_SERVICES_ENABLED=true\n')
@@ -1565,6 +1822,8 @@ class StagingDeploy(unittest.TestCase):
             ({'OTERYN_LCFA_ENABLED': 'false'}, 'OTERYN_LCFA_ENABLED'),
             ({staging.STORE_AUTHORITY: 'hidden value'}, staging.STORE_AUTHORITY),
             ({staging.STORE_AUTHORITY: 'a' * 129}, staging.STORE_AUTHORITY),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'hidden value'}, 'OTERYN_LCFA_SOURCE_AUTHORITY'),
+            ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'hidden,value'}, 'OTERYN_LCFA_SOURCE_AUTHORITY'),
             ({store: 'hidden_value.invalid'}, store),
             ({premium: '-hidden.invalid'}, premium),
             ({store: '.'.join(['hidden'] * 40)}, store),
@@ -1980,10 +2239,29 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.kept_deploy(sha=newer, fail='migrate')
         self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': SHA, 'catalogue': None})
+        dumps = self.root / staging.DUMPS
+
+        def partial():
+            return sorted(path.name.endswith('-aaaaaaaa-partial.dump') for path in dumps.iterdir())
+
+        # The dump of the first attempt is clean. The retry dumps what that migration left.
+        self.assertEqual(partial(), [False])
+        for path in dumps.iterdir():
+            path.rename(path.with_name('20260101T000000Z-aaaaaaaa.dump'))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.kept_deploy(sha=newer, fail='migrate')
+        self.assertEqual(partial(), [False, True])
         # A failure after the migration leaves the newer schema and its name.
         with self.assertRaises(subprocess.CalledProcessError):
             self.kept_deploy(sha=newer, fail='install-legal-pages')
         self.assertEqual(staging.database_state(), {'state': 'complete', 'sha': newer, 'catalogue': None})
+        # That migration succeeded, so the next dump carries no mark.
+        self.assertFalse((self.root / staging.MIGRATION_UNFINISHED).exists())
+        for path in dumps.iterdir():
+            path.unlink()
+        self.kept_deploy(sha=newer)
+        saved, = dumps.iterdir()
+        self.assertRegex(saved.name, r'-bbbbbbbb\.dump\Z')
         # A first install still starts over after either failure.
         for fail in ('migrate', 'install-legal-pages'):
             (self.root / staging.DATABASE_STATE).unlink()
@@ -2040,6 +2318,80 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaisesRegex(staging.Refusal, '0700'):
             self.kept_deploy(sha='b' * 40)
         self.assertFalse(self.ran('migrate'))
+
+    def test_rotation_never_drops_the_newest_dump_without_partial(self):
+        staging = self.staging
+        self.kept_deploy(volume=False)
+        dumps = self.root / staging.DUMPS
+        dumps.mkdir(mode=0o700)
+        older, clean = '20250101T000000Z-aaaaaaaa.dump', '20250102T000000Z-aaaaaaaa.dump'
+        partial = [f'2025020{day}T000000Z-aaaaaaaa-partial.dump' for day in range(1, 8)]
+        for name in (older, clean, *partial):
+            (dumps / name).write_text('old')
+        (self.root / staging.MIGRATION_UNFINISHED).write_text('')
+        self.kept_deploy(sha='b' * 40)
+        names = sorted(path.name for path in dumps.iterdir())
+        self.assertEqual(len(names), staging.DUMPS_KEPT)
+        self.assertEqual(names[:-1], [clean, *partial[2:]])
+        self.assertTrue(names[-1].endswith('-partial.dump'))
+
+    def test_readme_restore_block_fails_closed(self):
+        readme = (HERE / 'README.md').read_text()
+        block = readme.split('### Going back to the previous build\n')[1]
+        block = block.split('```sh\n')[1].split('```\n')[0]
+        tools = self.root / 'tools'
+        tools.mkdir()
+        calls = self.root / 'calls'
+        for name in ('docker', 'python3'):
+            (tools / name).write_text(
+                '#!/bin/sh\necho "$0 $*" >> "$CALLS"\n'
+                'case "$*" in *"$FAIL"*) exit 1 ;; esac\n'
+                'case "$*" in "ps "*worker*) echo id-worker ;; esac\n')
+            (tools / name).chmod(0o755)
+        marker = self.root / 'migration-unfinished'
+
+        def restore(dump, content='dump', fail='never', partial='no', marked=True):
+            calls.write_text('')
+            marker.unlink(missing_ok=True)
+            if marked:
+                marker.write_text('')
+            (self.root / 'x.dump').unlink(missing_ok=True)
+            if content is not None:
+                (self.root / dump).write_text(content)
+            script = (block.replace('/opt/oteryn-staging', str(self.root))
+                      .replace('dumps/<UTC time>-<build>.dump', dump)
+                      .replace('allow_partial=no', f'allow_partial={partial}')
+                      .replace('<older full-sha>', SHA))
+            result = subprocess.run(['bash', '-c', script], capture_output=True, env={
+                'PATH': f'{tools}:/usr/bin:/bin', 'CALLS': str(calls), 'FAIL': fail})
+            return result.returncode, calls.read_text()
+
+        # A container the failed deploy removed is skipped, an existing one stopped.
+        code, ran = restore('x.dump')
+        self.assertEqual(code, 0)
+        self.assertEqual([line for line in ran.splitlines() if ' stop ' in line],
+                         [f'{tools}/docker stop id-worker'])
+        self.assertIn('--deploy-only', ran)
+        self.assertFalse(marker.exists())
+        # A restored partial schema keeps the mark, so its dumps are not named clean.
+        self.assertEqual(restore('x-partial.dump', partial='yes')[0], 0)
+        self.assertTrue(marker.exists())
+        for case in ({'dump': 'absent.dump', 'content': None}, {'dump': 'x.dump', 'content': ''},
+                     {'dump': 'x-partial.dump'}, {'dump': 'x.dump', 'fail': '--list'},
+                     {'dump': 'x.dump', 'fail': 'stop id-worker'}):
+            with self.subTest(case=case):
+                code, ran = restore(**case)
+                self.assertNotEqual(code, 0)
+                self.assertNotIn('dropdb', ran)
+                self.assertTrue(marker.exists())
+        # Going back from a successful deploy starts without the mark.
+        for fail in ('dropdb', 'createdb', '--exit-on-error'):
+            for marked in (True, False):
+                with self.subTest(fail=fail, marked=marked):
+                    code, ran = restore('x.dump', fail=fail, marked=marked)
+                    self.assertNotEqual(code, 0)
+                    self.assertNotIn('deploy', ran)
+                    self.assertTrue(marker.exists())
 
     def test_kept_database_refusals_leave_the_serving_stack(self):
         staging = self.staging
@@ -3192,7 +3544,8 @@ class StagingDeploy(unittest.TestCase):
             staging.retain(heads[-1])
         images = [staging.image_tag(heads[0], target) for target in ('runtime', 'browser', 'builder')]
         commands = [entry.args[0] for entry in command.call_args_list]
-        self.assertEqual([item[-1] for item in commands if 'rm' in item], images)
+        self.assertEqual([item[-1] for item in commands if 'rm' in item],
+                         [*images, f'{staging.PORTAL_IMAGE}:{heads[0]}'])
         self.assertEqual(verify.call_args_list, [call(image, heads[0]) for image in images])
         self.assertEqual(sorted(p.name for p in (self.root / 'src').iterdir()), heads[1:])
         self.assert_isolated(commands)

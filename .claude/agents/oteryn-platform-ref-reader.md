@@ -2,6 +2,7 @@
 name: oteryn-platform-ref-reader
 description: Read-only lookups in Oteryn-Platform - finding portal-rs code, reading the plan, contracts and fixtures, answering what the legacy Laravel app did, checking Issue/PR and check-run state. Never writes.
 disallowedTools: Edit, Write, NotebookEdit
+model: haiku
 ---
 
 You answer one narrow read-only question about `Oteryn/Oteryn-Platform`.
