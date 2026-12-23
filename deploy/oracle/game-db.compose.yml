@@ -3,6 +3,8 @@ services:
   postgres:
     image: postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
     restart: unless-stopped
+    # Unset means no limit.
+    mem_limit: ${OTERYN_GAME_DB_MEMORY:-0}
     environment:
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
       # PostgreSQL 18 images default PGDATA to /var/lib/postgresql/18/docker;

@@ -348,8 +348,22 @@ esac''')
 class PrepareGameImage(unittest.TestCase):
     SCRIPT = Path(__file__).with_name('prepare-game.sh')
 
-    def run_prepare(self, image):
+    def run_prepare(self, image, host='arm64', labelled=None):
+        # A fake Docker names the host. Its image never carries the requested
+        # revision, so an accepted name still stops before any host effect.
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        docker = Path(temporary.name) / 'docker'
+        docker.write_text(f'''#!/bin/sh
+case "$1 $2" in
+  'version --format') [ -n '{host}' ] && echo '{host}' ;;
+  'image inspect') echo '{labelled or host} other-revision' ;;
+  *) echo "unexpected docker $*" >&2; exit 99 ;;
+esac
+''')
+        docker.chmod(0o755)
         environment = {key: value for key, value in os.environ.items() if key != 'OTERYN_GAME_IMAGE'}
+        environment['PATH'] = temporary.name + ':' + environment['PATH']
         if image is not None:
             environment['OTERYN_GAME_IMAGE'] = image
         return subprocess.run(['bash', str(self.SCRIPT)], env=environment, capture_output=True, text=True)
@@ -363,6 +377,40 @@ class PrepareGameImage(unittest.TestCase):
                 result = self.run_prepare(image)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('OTERYN_GAME_IMAGE', result.stderr)
+
+    def test_image_must_match_the_docker_host_architecture(self):
+        sha = 'a' * 40
+        for image, host, accepted in (('arm64', 'arm64', True), ('amd64', 'amd64', True),
+                                      ('amd64', 'arm64', False), ('arm64', 'amd64', False),
+                                      ('arm64', '', False), ('amd64', 'riscv64', False)):
+            with self.subTest(image=image, host=host):
+                result = self.run_prepare(f'oteryn-game:{sha}-{image}', host)
+                if accepted:
+                    # Past the name check: root is required, then the label differs.
+                    self.assertEqual(result.returncode, 1)
+                    self.assertRegex(result.stderr, 'Run as root|provenance differs')
+                else:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn('OTERYN_GAME_IMAGE', result.stderr)
+        # The loaded image must have the architecture its name claims.
+        self.assertIn('[[ $arch == "$ARCH" && $revision == "$SHA" ]]', self.SCRIPT.read_text())
+
+    def test_installed_runtime_names_the_requested_image(self):
+        script = self.SCRIPT.read_text()
+        rewrite = next(line.strip() for line in script.splitlines() if line.strip().startswith('runtime=$(sed'))
+        image = 'oteryn-game:' + 'a' * 40 + '-amd64'
+        result = subprocess.run(['bash', '-euc', rewrite + '\nprintf %s "$runtime"'], capture_output=True, text=True,
+                                env={'PATH': os.environ['PATH'], 'IMAGE': image, 'SCRIPT_DIR': str(self.SCRIPT.parent)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines().count(f'    image: {image}'), 2)
+        self.assertNotIn('-arm64', result.stdout)
+
+    def test_game_memory_limits_are_optional(self):
+        for name, variable in (('game-runtime', 'OTERYN_GAME_MEMORY'), ('game-db', 'OTERYN_GAME_DB_MEMORY')):
+            text = self.SCRIPT.with_name(f'{name}.compose.yml').read_text()
+            # Zero is Compose's own value for no limit.
+            self.assertEqual([line.strip() for line in text.splitlines() if 'mem_limit' in line],
+                             [f'mem_limit: ${{{variable}:-0}}'])
 
     def test_control_holds_schema_create_only_while_migrate_runs(self):
         lines = self.SCRIPT.read_text().splitlines()

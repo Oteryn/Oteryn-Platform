@@ -38,6 +38,7 @@ thais-home-client-info = Check the server information page for client details.
 
 brand = Oteryn
 skip = Skip to content
+test-server-notice = Test server. Payments are not real, and accounts and characters can be deleted at any time.
 navigation = Main navigation
 home-link = Home
 language-switch = Polski

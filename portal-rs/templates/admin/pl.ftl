@@ -238,6 +238,7 @@ system-flag-oteryn-shop-top-ups-enabled = Umożliwia doładowanie portfela w skl
 system-flag-oteryn-shop-transfers-enabled = Umożliwia przekazywanie monet w sklepie.
 system-flag-oteryn-store-codes-enabled = Włącza obsługę kodów sklepu.
 system-flag-oteryn-support-tickets = Włącza obsługę zgłoszeń do pomocy.
+system-flag-oteryn-test-server-notice = Pokazuje na każdej stronie informację o serwerze testowym i blokuje indeksowanie.
 system-flag-oteryn-wallet-enabled = Udostępnia widoki i operacje portfela.
 system-flag-oteryn-world-admin = Umożliwia zespołowi zarządzanie światami.
 system-flag-oteryn-world-catalog-publication-enabled = Włącza publikację katalogu świata.

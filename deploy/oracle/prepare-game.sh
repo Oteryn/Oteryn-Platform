@@ -3,20 +3,26 @@
 #
 # OTERYN_GAME_IMAGE names the Game CI image already loaded on this host
 # (oteryn-game:<40-hex sha>-arm64, from the oteryn-game-image-<sha> artifact).
-# Later releases change it only through `actions-deploy.py game deploy-image`.
+# An amd64 test host takes the -amd64 image instead.
+# Later releases change it only through `actions-deploy.py game deploy-image`;
+# on a test host by hand, see README.md, "Test host".
 set -euo pipefail
 umask 077
 IMAGE=${OTERYN_GAME_IMAGE:-}
-[[ $IMAGE =~ ^oteryn-game:([0-9a-f]{40})-arm64$ ]] \
-    || { echo 'Set OTERYN_GAME_IMAGE=oteryn-game:<40-hex sha>-arm64.' >&2; exit 2; }
+[[ $IMAGE =~ ^oteryn-game:([0-9a-f]{40})-(arm64|amd64)$ ]] \
+    || { echo 'Set OTERYN_GAME_IMAGE=oteryn-game:<40-hex sha>-<arm64 or amd64>.' >&2; exit 2; }
 SHA=${BASH_REMATCH[1]}
+ARCH=${BASH_REMATCH[2]}
+host_arch=$(docker version --format '{{.Server.Arch}}' 2>/dev/null) || host_arch=unknown
+[[ $ARCH == "$host_arch" ]] \
+    || { echo "OTERYN_GAME_IMAGE is for $ARCH, but the Docker host is $host_arch." >&2; exit 2; }
 [[ $EUID == 0 ]] || { echo 'Run as root.' >&2; exit 1; }
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT=/opt/oteryn-oracle/game-db
 RUNTIME=/opt/oteryn-oracle/game-runtime.compose.yml
 read -r arch revision < <(docker image inspect --format \
     '{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
-[[ $arch == arm64 && $revision == "$SHA" ]] \
+[[ $arch == "$ARCH" && $revision == "$SHA" ]] \
     || { echo 'Game image provenance differs (architecture or revision label).' >&2; exit 1; }
 if [[ ! -e $ROOT ]]; then
     python3 "$SCRIPT_DIR/prepare-game-db.py"

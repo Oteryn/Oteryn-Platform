@@ -1,0 +1,10 @@
+# edge-test.compose.yml starts Caddy with this file instead of edge-test.Caddyfile
+# when OTERYN_EDGE_REDIRECT_HOSTS names hosts to send to the test portal.
+import /etc/caddy/edge-test.Caddyfile
+
+# Plain HTTP only, so Caddy requests no certificate for these names. Temporary and
+# not stored: the names go back to production later.
+{$OTERYN_EDGE_REDIRECT_SITES} {
+	header Cache-Control no-store
+	redir https://{$OTERYN_EDGE_PORTAL_HOST}{uri} 302
+}

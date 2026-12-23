@@ -1,0 +1,16 @@
+# Configuration of a test host's edge; edge-test.compose.yml starts Caddy with it.
+# The host also receives traffic for production names, from the production tunnel
+# and from DNS records. This edge serves the test names and nothing else.
+import /etc/caddy/Caddyfile
+
+# Any other name, no Host header, or a bare address.
+http:// {
+	respond 404
+}
+
+# Reached only with a test name in the TLS handshake and another one in Host.
+# Without a host name here, Caddy requests no certificate for this site, and a
+# handshake for an unknown name fails.
+https:// {
+	respond 404
+}

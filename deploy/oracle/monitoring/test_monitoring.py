@@ -6,6 +6,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import socketserver
@@ -424,7 +425,8 @@ tests:
             origin.worker_status = 200
             origin.database_signal = 1
             public, private = free_address(), free_address()
-            edge = (HERE.parent / 'Caddyfile').read_text()
+            # Host names are placeholders with production defaults.
+            edge = re.sub(r'\{\$[A-Z_]+:([^{}]+)\}', r'\1', (HERE.parent / 'Caddyfile').read_text())
             snippets = edge[edge.index('(no_robots) {'):edge.index('\noteryn.com {')]
             apex = edge[edge.index('\noteryn.com {'):edge.index('\nwww.oteryn.com {')]
             probe = edge[edge.index('\nhttp://:9080 {'):edge.index('\n# Native gameplay reaches')]

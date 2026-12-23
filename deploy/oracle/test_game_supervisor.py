@@ -861,6 +861,43 @@ class CustodyTests(unittest.TestCase):
              patch.object(SUP.subprocess, 'run', side_effect=[self.result(code=1), self.result()]):
             self.assertEqual(SUP.exit_status(), 78)
 
+    def test_game_host_defaults_to_production_and_a_wrong_name_is_refused(self):
+        def load(**environment):
+            inherited = {key: value for key, value in os.environ.items() if key != 'OTERYN_EDGE_GAME_HOST'}
+            spec = importlib.util.spec_from_file_location('configured_supervisor', SUP.__file__)
+            module = importlib.util.module_from_spec(spec)
+            with patch.dict(os.environ, inherited | environment, clear=True):
+                spec.loader.exec_module(module)
+            return module
+
+        self.assertEqual(load().GAME_HOST, 'game.oteryn.com')
+        configured = load(OTERYN_EDGE_GAME_HOST='test-game.oteryn.com')
+        certificates = self.root / 'certificates'
+        site = certificates / 'acme/test-game.oteryn.com'
+        site.mkdir(parents=True)
+        (certificates / 'acme/game.oteryn.com').mkdir()
+        for suffix in ('crt', 'key'):
+            (site / f'test-game.oteryn.com.{suffix}').write_text(suffix)
+            (certificates / f'acme/game.oteryn.com/game.oteryn.com.{suffix}').write_text('production')
+        with patch.object(configured, 'CERTIFICATES', certificates), \
+                patch.object(configured, 'read_certificate_file', side_effect=Path.read_text):
+            self.assertEqual(configured.caddy_pair(), ('crt', 'key'))
+        for value in ('', 'localhost', '*', '../game.oteryn.com', 'Game.oteryn.com', 'game.oteryn.com '):
+            module = load(OTERYN_EDGE_GAME_HOST=value)
+            with self.subTest(value=value), patch.object(module.os, 'geteuid', return_value=0), \
+                    patch.object(module, 'ROOT', self.root / 'supervisor'), \
+                    patch.object(module, 'supervise') as supervise, patch.object(module, 'stop_game') as stop, \
+                    patch.object(module, 'copy_certificate') as copy, patch('sys.stderr', new=io.StringIO()):
+                for argument in ([], ['--refresh-certificate']):
+                    with patch.object(module.sys, 'argv', ['game-supervisor.py', *argument]):
+                        self.assertEqual(module.exit_status(), 78)
+                supervise.assert_not_called()
+                copy.assert_not_called()
+                # A wrong name never blocks the shutdown.
+                with patch.object(module.sys, 'argv', ['game-supervisor.py', '--ensure-stopped']):
+                    self.assertEqual(module.exit_status(), 0)
+                stop.assert_called_once_with()
+
     def test_atomic_never_follows_destination_symlink(self):
         protected = self.root / 'protected'
         protected.write_bytes(b'retained')

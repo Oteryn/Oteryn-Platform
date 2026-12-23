@@ -15,7 +15,7 @@
 		listener_wrappers {
 			layer4 {
 				@gameplay tls {
-					sni game.oteryn.com
+					sni {$OTERYN_EDGE_GAME_HOST:game.oteryn.com}
 					alpn oteryn-game/1
 				}
 				route @gameplay {
@@ -82,7 +82,10 @@ Disallow: /
 	}
 }
 
-oteryn.com {
+# Public host names have production defaults; edge-test.compose.yml sets others.
+# There the three SITE addresses are http://, so Caddy requests no certificate for
+# a name that a tunnel serves.
+{$OTERYN_EDGE_PORTAL_SITE:oteryn.com} {
 	import tunnel_only
 	import portal_maintenance
 	import no_robots
@@ -96,7 +99,7 @@ oteryn.com {
 			Contact: mailto:security@oteryn.com
 			Expires: 2027-11-01T00:00:00Z
 			Preferred-Languages: en, pl
-			Canonical: https://oteryn.com/.well-known/security.txt
+			Canonical: https://{$OTERYN_EDGE_PORTAL_HOST:oteryn.com}/.well-known/security.txt
 			TXT 200
 	}
 	# Preserve the native contract alias to the Rust authenticated API handler.
@@ -109,13 +112,13 @@ oteryn.com {
 	}
 }
 
-www.oteryn.com {
+{$OTERYN_EDGE_WWW_SITE:www.oteryn.com} {
 	import no_robots
 	import portal_maintenance
-	redir https://oteryn.com{uri} 308
+	redir https://{$OTERYN_EDGE_PORTAL_HOST:oteryn.com}{uri} 308
 }
 
-gateway.oteryn.com, login.oteryn.com {
+{$OTERYN_EDGE_GATEWAY_HOST:gateway.oteryn.com}, {$OTERYN_EDGE_LOGIN_HOST:login.oteryn.com} {
 	import no_robots
 	import portal_maintenance
 	reverse_proxy platform:8081 {
@@ -126,7 +129,7 @@ gateway.oteryn.com, login.oteryn.com {
 # Machine host for native clients, served only through the Cloudflare Tunnel
 # (no challenges on these paths). Only the machine paths are served; browser steps
 # (OAuth authorize, login, pages) stay on oteryn.com and answer 404 here.
-api.oteryn.com {
+{$OTERYN_EDGE_API_SITE:api.oteryn.com} {
 	import no_robots
 	import cloudflare_only
 	import portal_maintenance
@@ -160,7 +163,7 @@ http://:9080 {
 # (SNI game.oteryn.com + ALPN oteryn-game/1). This HTTP site only keeps the
 # ACME certificate that game-supervisor.py still installs on the node; it
 # serves no game API.
-game.oteryn.com {
+{$OTERYN_EDGE_GAME_HOST:game.oteryn.com} {
 	import no_robots
 	respond "Native gameplay uses TLS on :443 with ALPN oteryn-game/1." 404
 }

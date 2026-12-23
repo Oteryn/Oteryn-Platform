@@ -26,6 +26,14 @@ GAME_ALPN = 'oteryn-game/1'
 GAME_UPSTREAM = '172.18.0.11:7172'
 
 
+PLACEHOLDER = re.compile(r'\{\$([A-Z_]+):([^{}]+)\}')
+
+
+def served_text():
+    """The Caddyfile as production serves it, where no name is configured."""
+    return PLACEHOLDER.sub(r'\2', CADDYFILE.read_text())
+
+
 def global_block(text):
     """The leading global options block of a Caddyfile, braces balanced."""
     assert text.startswith('{\n')
@@ -39,7 +47,7 @@ def global_block(text):
 
 class StaticContract(unittest.TestCase):
     def test_gameplay_route_matches_sni_and_alpn_before_tls_and_relays_raw(self):
-        text = CADDYFILE.read_text()
+        text = served_text()
         block = global_block(text)
         wrappers = block[block.index('listener_wrappers'):]
         self.assertLess(wrappers.index('layer4'), wrappers.index('\n\t\t\ttls\n'))
@@ -51,6 +59,115 @@ class StaticContract(unittest.TestCase):
         # The HTTP site for the Game host stays only for its ACME certificate.
         site = text[text.index('\ngame.oteryn.com {'):]
         self.assertNotIn('reverse_proxy', site)
+
+    def test_host_names_default_to_production_and_a_test_host_must_set_them_all(self):
+        defaults = {
+            'OTERYN_EDGE_PORTAL_HOST': 'oteryn.com', 'OTERYN_EDGE_PORTAL_SITE': 'oteryn.com',
+            'OTERYN_EDGE_WWW_SITE': 'www.oteryn.com', 'OTERYN_EDGE_API_SITE': 'api.oteryn.com',
+            'OTERYN_EDGE_LOGIN_HOST': 'login.oteryn.com', 'OTERYN_EDGE_GATEWAY_HOST': 'gateway.oteryn.com',
+            'OTERYN_EDGE_GAME_HOST': 'game.oteryn.com',
+        }
+        text = CADDYFILE.read_text()
+        self.assertEqual(set(PLACEHOLDER.findall(text)), set(defaults.items()))
+        self.assertEqual(text.count('{$'), len(PLACEHOLDER.findall(text)))
+        sites = re.findall(r'(?m)^([a-z][^\s{(]*(?:, [^\s{]+)*) \{\n', served_text())
+        self.assertEqual(sites, ['oteryn.com', 'www.oteryn.com', 'gateway.oteryn.com, login.oteryn.com',
+                                 'api.oteryn.com', 'http://:9080', 'game.oteryn.com'])
+        # Production passes no name, so only the defaults apply there.
+        self.assertNotIn('OTERYN_EDGE', (HERE / 'edge.compose.yml').read_text())
+        overlay = (HERE / 'edge-test.compose.yml').read_text()
+        # `:?` makes Compose refuse an unset or empty name before it creates anything.
+        names = {key for key in defaults if key.endswith('_HOST')} | {'OTERYN_EDGE_API_HOST'}
+        self.assertEqual(set(re.findall(r'(?m)^      ([A-Z_]+): \$\{\1:\?[^}]+\}$', overlay)), names)
+        self.assertEqual(set(re.findall(r'(?m)^      (\w+_SITE): (\S+)\$\{(\w+):\?[^}]+\}$', overlay)), {
+            ('OTERYN_EDGE_PORTAL_SITE', 'http://', 'OTERYN_EDGE_PORTAL_HOST'),
+            ('OTERYN_EDGE_WWW_SITE', 'http://www.', 'OTERYN_EDGE_PORTAL_HOST'),
+            ('OTERYN_EDGE_API_SITE', 'http://', 'OTERYN_EDGE_API_HOST')})
+        self.assertRegex(overlay, r'(?m)^    mem_limit: 256m$')
+
+    def test_only_a_test_edge_answers_404_for_every_other_name(self):
+        test = (HERE / 'edge-test.Caddyfile').read_text()
+        lines = [line for line in test.splitlines() if line and not line.startswith('#')]
+        self.assertEqual(lines, ['import /etc/caddy/Caddyfile',
+                                 'http:// {', '\trespond 404', '}', 'https:// {', '\trespond 404', '}'])
+        redirect = (HERE / 'edge-test-redirect.Caddyfile').read_text()
+        lines = [line for line in redirect.splitlines() if line and not line.startswith('#')]
+        self.assertEqual(lines, [
+            'import /etc/caddy/edge-test.Caddyfile', '{$OTERYN_EDGE_REDIRECT_SITES} {',
+            '\theader Cache-Control no-store', '\tredir https://{$OTERYN_EDGE_PORTAL_HOST}{uri} 302', '}'])
+        # A site without a host name is a catch-all; production has none.
+        self.assertNotRegex(CADDYFILE.read_text(), r'(?m)^(?:https?://|:\d+)[ ,]')
+        base = (HERE / 'edge.compose.yml').read_text()
+        self.assertNotIn('edge-test', base)
+
+    def test_every_proxy_to_the_portal_overwrites_the_client_address(self):
+        text = served_text()
+        site = text[text.index('\ngateway.oteryn.com, login.oteryn.com {'):]
+        site = site[:site.index('\n}\n')]
+        self.assertIn('\treverse_proxy platform:8081 {\n\t\theader_up X-Forwarded-For {client_ip}\n\t}', site)
+        self.assertEqual(text.count('platform:8081'), 1)
+        # {client_ip} is the peer itself unless the peer is this one tunnel address.
+        self.assertEqual(re.findall(r'(?m)^\t\ttrusted_proxies.*$', text),
+                         ['\t\ttrusted_proxies static 172.18.0.20', '\t\ttrusted_proxies_strict'])
+
+    def test_a_test_edge_serves_the_tunnel_names_without_a_certificate(self):
+        names = {f'OTERYN_EDGE_{role}_HOST': f'test-{role.lower()}.oteryn.com'
+                 for role in ('PORTAL', 'API', 'LOGIN', 'GATEWAY', 'GAME')}
+        merged = json.loads(subprocess.run(
+            ['docker', 'compose', '-f', HERE / 'edge.compose.yml', '-f', HERE / 'edge-test.compose.yml',
+             'config', '--format', 'json'], check=True, capture_output=True, text=True,
+            env={**{key: value for key, value in os.environ.items() if not key.startswith('OTERYN_')},
+                 **names}).stdout)
+        served = PLACEHOLDER.sub(
+            lambda match: merged['services']['edge']['environment'][match[1]], CADDYFILE.read_text())
+        sites = re.findall(r'(?m)^([a-z][^\s{(]*(?:, [^\s{]+)*) \{\n', served)
+        # Caddy manages a certificate for every site address without http://.
+        self.assertEqual(sites, [
+            'http://test-portal.oteryn.com', 'http://www.test-portal.oteryn.com',
+            'test-gateway.oteryn.com, test-login.oteryn.com', 'http://test-api.oteryn.com',
+            'http://:9080', 'test-game.oteryn.com'])
+        self.assertIn('redir https://test-portal.oteryn.com{uri} 308', served)
+        self.assertIn('Canonical: https://test-portal.oteryn.com/', served)
+
+    def test_a_test_edge_refuses_a_wrong_name_before_caddy_starts(self):
+        overlay = (HERE / 'edge-test.compose.yml').read_text()
+        script = overlay.split('    command:\n      - |\n', 1)[1].replace('$$', '$')
+        names = {f'OTERYN_EDGE_{role}_HOST': f'test-{role.lower()}.oteryn.com'
+                 for role in ('PORTAL', 'API', 'LOGIN', 'GATEWAY', 'GAME')}
+        with tempfile.TemporaryDirectory() as temporary:
+            caddy = Path(temporary) / 'caddy'
+            caddy.write_text('#!/bin/sh\necho "caddy $*"\necho "$OTERYN_EDGE_REDIRECT_SITES"\n')
+            caddy.chmod(0o755)
+
+            def start(changes):
+                return subprocess.run(['sh', '-ec', script], capture_output=True, text=True,
+                                      env={'PATH': f'{temporary}:/usr/bin:/bin', 'OTERYN_EDGE_REDIRECT_HOSTS': '',
+                                           **names, **changes})
+
+            result = start({})
+            self.assertEqual((result.returncode, result.stdout), (
+                0, 'caddy run --config /etc/caddy/edge-test.Caddyfile --adapter caddyfile\n\n'), result.stderr)
+            for hosts, sites in (('oteryn.com', 'http://oteryn.com'),
+                                 ('oteryn.com,www.oteryn.com', 'http://oteryn.com, http://www.oteryn.com')):
+                result = start({'OTERYN_EDGE_REDIRECT_HOSTS': hosts})
+                self.assertEqual((result.returncode, result.stdout), (
+                    0, f'caddy run --config /etc/caddy/edge-test-redirect.Caddyfile --adapter caddyfile\n{sites}\n'),
+                    result.stderr)
+            # A test name keeps its own site, and no name is served twice.
+            for value in (*names.values(), 'www.test-portal.oteryn.com', 'oteryn.com,oteryn.com', ' ', ',',
+                          'oteryn.com,', ',oteryn.com', 'oteryn.com,,www.oteryn.com', 'oteryn.com www.oteryn.com',
+                          'oteryn.com, www.oteryn.com', 'https://oteryn.com', 'oteryn.com:80', '*.oteryn.com', '*',
+                          'Oteryn.com', 'localhost', 'oteryn.com {', 'oteryn.com\nwww.oteryn.com', '-oteryn.com'):
+                with self.subTest(redirect=value):
+                    result = start({'OTERYN_EDGE_REDIRECT_HOSTS': value})
+                    self.assertEqual((result.returncode, result.stdout), (78, ''))
+            for key in names:
+                for value in ('', 'oteryn.com', 'game.oteryn.com', 'login.oteryn.com', 'localhost', 'https://a.oteryn.com', 'a.oteryn.com:443', 'A.oteryn.com',
+                              'a..oteryn.com', '.oteryn.com', 'a.oteryn.com.', '-a.oteryn.com',
+                              'a-.oteryn.com', 'a.oteryn.com b.oteryn.com', 'a.oteryn.com {', 'a.oteryn.com\nb.c'):
+                    with self.subTest(key=key, value=value):
+                        result = start({key: value})
+                        self.assertEqual((result.returncode, result.stdout), (78, ''))
 
     def test_runtime_compose_keeps_the_game_listener_private_at_the_relay_address(self):
         compose = (HERE / 'game-runtime.compose.yml').read_text()
@@ -72,7 +189,7 @@ class StaticContract(unittest.TestCase):
         self.assertIn(froms[1], (HERE / 'README.md').read_text())
 
     def test_apex_is_served_only_through_the_tunnel(self):
-        text = CADDYFILE.read_text()
+        text = served_text()
         tunnel = '172.18.0.20'
         self.assertRegex(global_block(text), r'(?m)^\t\ttrusted_proxies static ' + re.escape(tunnel) + '$')
         snippet = text[text.index('\n(tunnel_only) {'):]
@@ -87,7 +204,7 @@ class StaticContract(unittest.TestCase):
         self.assertNotIn('ports:', compose)
 
     def test_apex_publishes_an_unexpired_security_contact(self):
-        text = CADDYFILE.read_text()
+        text = served_text()
         apex = text[text.index('\noteryn.com {'):]
         apex = apex[:apex.index('\n}\n')]
         block = apex[apex.index('\thandle /.well-known/security.txt {\n'):]
@@ -98,7 +215,7 @@ class StaticContract(unittest.TestCase):
         self.assertLess(block.index('security.txt {'), apex.index('reverse_proxy platform:8080'))
 
     def test_every_site_is_kept_out_of_indexes_before_launch(self):
-        text = CADDYFILE.read_text()
+        text = served_text()
         snippet = text[text.index('\n(no_robots) {'):]
         snippet = snippet[:snippet.index('\n}\n')]
         self.assertIn('header X-Robots-Tag "noindex, nofollow, noarchive"', snippet)
@@ -110,7 +227,7 @@ class StaticContract(unittest.TestCase):
                 self.assertIn('\timport no_robots\n', body)
 
     def test_machine_host_serves_only_native_client_paths(self):
-        text = CADDYFILE.read_text()
+        text = served_text()
         self.assertTrue(global_block(text).startswith(
             '{\n\torder abort first\n'
             '\t# The cloudflare_only abort must run before any handle block in a site.\n'))
@@ -257,6 +374,161 @@ class Passthrough(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get('OTERYN_EDGE_CADDY'), 'OTERYN_EDGE_CADDY is unset')
+class TestHostEdge(unittest.TestCase):
+    NAMES = {'OTERYN_EDGE_PORTAL_HOST': 'test.oteryn.com', 'OTERYN_EDGE_PORTAL_SITE': 'http://test.oteryn.com',
+             'OTERYN_EDGE_WWW_SITE': 'http://www.test.oteryn.com',
+             'OTERYN_EDGE_API_SITE': 'http://test-api.oteryn.com',
+             'OTERYN_EDGE_LOGIN_HOST': 'test-login.oteryn.com',
+             'OTERYN_EDGE_GATEWAY_HOST': 'test-gateway.oteryn.com',
+             'OTERYN_EDGE_GAME_HOST': 'test-game.oteryn.com'}
+    PRODUCTION = ('oteryn.com', 'www.oteryn.com', 'api.oteryn.com', 'login.oteryn.com',
+                  'gateway.oteryn.com', 'game.oteryn.com', 'staff.oteryn.com')
+
+    REDIRECT = {'OTERYN_EDGE_REDIRECT_SITES': 'http://oteryn.com, http://www.oteryn.com'}
+
+    def config(self, root, main, name='edge-test.Caddyfile'):
+        """The test host's configuration in `root`, importing `main` as the edge's Caddyfile."""
+        (root / 'Caddyfile').write_text(main)
+        for file in ('edge-test.Caddyfile', 'edge-test-redirect.Caddyfile'):
+            (root / file).write_text((HERE / file).read_text().replace('import /etc/caddy/', f'import {root}/'))
+        return root / name
+
+    def test_a_redirect_adds_only_plain_http_hosts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plain, redirect = (json.loads(subprocess.run(
+                [os.environ['OTERYN_EDGE_CADDY'], 'adapt', '--config',
+                 str(self.config(root, CADDYFILE.read_text(), name)), '--adapter', 'caddyfile'],
+                env={**os.environ, **self.NAMES, **self.REDIRECT}, check=True, capture_output=True, text=True).stdout)
+                for name in ('edge-test.Caddyfile', 'edge-test-redirect.Caddyfile'))
+
+        def served(adapted, listen):
+            server, = (server for server in adapted['apps']['http']['servers'].values() if server['listen'] == [listen])
+            return server
+
+        # TLS, the game relay and every certificate are as without the redirect.
+        self.assertEqual(served(plain, ':443'), served(redirect, ':443'))
+        self.assertEqual(plain['apps'].get('tls'), redirect['apps'].get('tls'))
+        added = [route for route in served(redirect, ':80')['routes'] if route not in served(plain, ':80')['routes']]
+        self.assertEqual([route['match'] for route in added], [[{'host': ['oteryn.com', 'www.oteryn.com']}]])
+        self.assertNotIn('match', served(redirect, ':80')['routes'][-1])
+
+    def test_the_adapted_configuration_names_no_production_host(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self.config(Path(temporary), CADDYFILE.read_text())
+            adapted = json.loads(subprocess.run(
+                [os.environ['OTERYN_EDGE_CADDY'], 'adapt', '--config', str(config), '--adapter', 'caddyfile'],
+                env={**os.environ, **self.NAMES}, check=True, capture_output=True, text=True).stdout)
+        hosts = {}
+        for server in adapted['apps']['http']['servers'].values():
+            for route in server.get('routes', ()):
+                for match in route.get('match', ()):
+                    hosts.setdefault(tuple(server['listen']), set()).update(match.get('host', ()))
+        self.assertEqual(hosts[':443',], {'test-login.oteryn.com', 'test-gateway.oteryn.com', 'test-game.oteryn.com'})
+        self.assertEqual(hosts[':80',], {'test.oteryn.com', 'www.test.oteryn.com', 'test-api.oteryn.com'})
+        for server in adapted['apps']['http']['servers'].values():
+            if server['listen'] in ([':80'], [':443']):
+                last = server['routes'][-1]
+                self.assertNotIn('match', last)
+                self.assertIn('404', json.dumps(last))
+        text = json.dumps(adapted)
+        for name in self.PRODUCTION:
+            self.assertNotIn(f'"{name}"', text)
+
+    def test_other_names_get_404_or_no_handshake_and_never_reach_a_backend(self):
+        self.foreign_names('edge-test.Caddyfile', ())
+
+    def test_only_the_configured_names_are_redirected_and_only_over_http(self):
+        self.foreign_names('edge-test-redirect.Caddyfile', ('oteryn.com', 'www.oteryn.com'))
+
+    def foreign_names(self, file, redirected):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            http_port, https = free_port(), free_port()
+            reached = []
+
+            class Upstream(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    reached.append(self.path)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(self.headers.get_all('X-Forwarded-For')).encode())
+
+                def log_message(self, *args):
+                    pass
+
+            upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+            self.addCleanup(upstream.server_close)
+            self.addCleanup(upstream.shutdown)
+            game = socket.create_server(('127.0.0.1', 0))
+            self.addCleanup(game.close)
+            game.settimeout(0.5)
+            address = f'127.0.0.1:{upstream.server_port}'
+            config = self.config(root, CADDYFILE.read_text().replace('platform:8080', address)
+                                 .replace('platform:8081', address)
+                                 .replace(GAME_UPSTREAM, f'127.0.0.1:{game.getsockname()[1]}')
+                                 .replace('{\n', '{\n\tadmin off\n\tskip_install_trust\n\tlocal_certs\n'
+                                          f'\thttp_port {http_port}\n\thttps_port {https}\n', 1), file)
+            environment = dict(os.environ, **self.NAMES, **self.REDIRECT, XDG_DATA_HOME=str(root / 'data'),
+                               XDG_CONFIG_HOME=str(root / 'config'))
+            with (root / 'edge.log').open('w') as log:
+                process = subprocess.Popen(
+                    [os.environ['OTERYN_EDGE_CADDY'], 'run', '--config', str(config), '--adapter', 'caddyfile'],
+                    env=environment, stdout=log, stderr=log)
+                try:
+                    wait_listening(https)
+                    wait_listening(http_port)
+                    # The configured name works, and a forged address does not pass.
+                    status, _, body = PortalMaintenance.request(
+                        https, 'test-login.oteryn.com', '/v1/login', headers='X-Forwarded-For: 203.0.113.9\r\n')
+                    self.assertEqual((status, json.loads(body)), (200, ['127.0.0.1']))
+                    self.assertEqual(reached, ['/v1/login'])
+
+                    for host in redirected:
+                        for path in ('/', '/pl/news?page=2&q=a%20b', '//evil.example/x'):
+                            with self.subTest(redirect=host, path=path):
+                                connection = http.client.HTTPConnection('127.0.0.1', http_port, timeout=10)
+                                connection.request('GET', path, headers={
+                                    'Host': host, 'X-Forwarded-Host': 'evil.example', 'X-Forwarded-Proto': 'https'})
+                                response = connection.getresponse()
+                                self.assertEqual(
+                                    (response.status, response.getheader('Location'), response.getheader('Cache-Control')),
+                                    (302, 'https://test.oteryn.com' + path, 'no-store'))
+                                self.assertIsNone(response.getheader('Strict-Transport-Security'))
+                                connection.close()
+                    others = [name for name in self.PRODUCTION if name not in redirected]
+                    for host in (*others, '127.0.0.1', '192.0.2.1', None):
+                        with self.subTest(http=host):
+                            with socket.create_connection(('127.0.0.1', http_port), timeout=10) as plain:
+                                line = 'GET / HTTP/1.0\r\n' if host is None else f'GET / HTTP/1.1\r\nHost: {host}\r\n'
+                                plain.sendall((line + 'Connection: close\r\n\r\n').encode())
+                                self.assertRegex(plain.recv(64), rb'^HTTP/1\.[01] 404 ')
+
+                    context = ssl._create_unverified_context()
+                    for name in (*self.PRODUCTION, None):
+                        for alpn in ('http/1.1', GAME_ALPN):
+                            context.set_alpn_protocols([alpn])
+                            with self.subTest(tls=name, alpn=alpn), self.assertRaises((ssl.SSLError, OSError)):
+                                with socket.create_connection(('127.0.0.1', https), timeout=10) as raw:
+                                    context.wrap_socket(raw, server_hostname=name).close()
+                    # A test name in the handshake does not open another Host.
+                    context.set_alpn_protocols(['http/1.1'])
+                    with socket.create_connection(('127.0.0.1', https), timeout=10) as raw:
+                        with context.wrap_socket(raw, server_hostname='test-login.oteryn.com') as tls:
+                            tls.sendall(b'GET /v1/login HTTP/1.1\r\nHost: oteryn.com\r\nConnection: close\r\n\r\n')
+                            self.assertRegex(tls.recv(64), rb'^HTTP/1\.1 404 ')
+                    self.assertEqual(reached, ['/v1/login'])
+                    with self.assertRaises(TimeoutError):
+                        game.accept()
+                finally:
+                    process.terminate()
+                    process.wait(timeout=10)
+            issued = {path.stem for path in (root / 'data').rglob('*.crt')}
+            self.assertFalse(issued & set(self.PRODUCTION), issued)
+
+
+@unittest.skipUnless(os.environ.get('OTERYN_EDGE_CADDY'), 'OTERYN_EDGE_CADDY is unset')
 class PortalMaintenance(unittest.TestCase):
     def test_production_routes_switch_to_bilingual_503_and_back(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -267,7 +539,8 @@ class PortalMaintenance(unittest.TestCase):
                 def do_GET(self):
                     self.send_response(200)
                     self.end_headers()
-                    self.wfile.write(self.path.encode())
+                    client = self.headers.get_all('X-Forwarded-For')
+                    self.wfile.write(json.dumps(client).encode() if self.path == '/v1/login' else self.path.encode())
 
                 def log_message(self, *args):
                     pass
@@ -315,6 +588,12 @@ class PortalMaintenance(unittest.TestCase):
                         ('oteryn.com', '/.well-known/security.txt', 200),
                         ('game.oteryn.com', '/', 404),
                     )
+                    # A header that the client sent never reaches the gateway.
+                    for forged in ('X-Forwarded-For: 203.0.113.9\r\n',
+                                   'X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-For: 203.0.113.8\r\n'):
+                        _, _, body = self.request(https, 'login.oteryn.com', '/v1/login', source='127.0.0.2',
+                                                  headers=forged)
+                        self.assertEqual(json.loads(body), ['127.0.0.2'])
                     for enabled in (False, True, False):
                         if enabled:
                             marker.touch()
@@ -346,7 +625,7 @@ class PortalMaintenance(unittest.TestCase):
                     process.wait(timeout=10)
 
     @staticmethod
-    def request(port, host, path, *, method='GET', source='127.0.0.1'):
+    def request(port, host, path, *, method='GET', source='127.0.0.1', headers=''):
         context = ssl._create_unverified_context()
         context.set_alpn_protocols(['http/1.1'])
         deadline = time.monotonic() + 10
@@ -354,7 +633,7 @@ class PortalMaintenance(unittest.TestCase):
             try:
                 with socket.create_connection(('127.0.0.1', port), timeout=5, source_address=(source, 0)) as raw:
                     with context.wrap_socket(raw, server_hostname=host) as tls:
-                        tls.sendall(f'{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n'.encode())
+                        tls.sendall(f'{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\n\r\n'.encode())
                         response = http.client.HTTPResponse(tls)
                         response.begin()
                         return response.status, response.headers, response.read().decode()

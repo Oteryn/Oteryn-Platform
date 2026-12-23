@@ -38,6 +38,7 @@ thais-home-client-info = Informacje o kliencie znajdziesz na stronie serwera.
 
 brand = Oteryn
 skip = Przejdź do treści
+test-server-notice = Serwer testowy. Płatności są na niby, a konta i postacie mogą zostać usunięte w każdej chwili.
 navigation = Nawigacja główna
 home-link = Strona główna
 language-switch = English
