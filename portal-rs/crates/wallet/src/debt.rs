@@ -237,6 +237,56 @@ pub async fn debit_in(
     crate::maturity::snapshot(connection, operation, account, as_of).await
 }
 
+/// [`debit_in`] for the account's own use (the coin maturity amendment, such as
+/// featuring its own listing): immature purchase coins are spent first and the
+/// account recovery hold does not apply. Purchase hold, coin debt, staff freeze
+/// and provider loss still refuse. With coin maturity off and no pending lot it
+/// is exactly [`debit_in`], as for a reservation. Same preconditions.
+pub async fn debit_own_use_in(
+    connection: &mut PgConnection,
+    operation: Uuid,
+    account: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    if coins <= 0 {
+        return Err(Refusal::InvalidAmount.into());
+    }
+    let maturity = crate::coin_maturity_enabled();
+    let as_of = crate::maturity::clock_if(connection, maturity).await?;
+    // Without a clock there is no purchase inventory at all.
+    let own_use = maturity
+        || match as_of {
+            Some(as_of) => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM wallet_purchase_lots
+                     WHERE account_id=$1 AND remaining>0 AND matures_at>$2)",
+                )
+                .bind(account)
+                .bind(as_of)
+                .fetch_one(&mut *connection)
+                .await?
+            }
+            None => false,
+        };
+    if !own_use {
+        return debit_in(connection, operation, account, coins).await;
+    }
+    crate::market_inventory::check_account(connection, account).await?;
+    check_spendable_balance_in(connection, account).await?;
+    crate::outgoing::check_rollback_own_use(connection, account).await?;
+    crate::maturity::allocate(
+        connection,
+        operation,
+        account,
+        coins,
+        crate::maturity::Spend::OwnUse,
+        as_of,
+    )
+    .await?;
+    crate::ledger::entry(connection, operation, account, -coins, 0).await?;
+    crate::maturity::snapshot(connection, operation, account, as_of).await
+}
+
 /// For a module that moves coins inside its own transaction (bazaar): enter a
 /// credit of `coins` to `account` under the caller's wallet operation
 /// `operation`, then pay the account's debt from it as every wallet credit

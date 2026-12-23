@@ -2588,7 +2588,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/moderation_web.rs:206"
+        "crates/bazaar/src/moderation_web.rs:311"
       ]
     },
     {
@@ -2599,7 +2599,7 @@
         "GET"
       ],
       "sources": [
-        "crates/bazaar/src/moderation_web.rs:214"
+        "crates/bazaar/src/moderation_web.rs:320"
       ]
     },
     {
@@ -2611,7 +2611,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/moderation_web.rs:217"
+        "crates/bazaar/src/moderation_web.rs:326"
       ]
     },
     {

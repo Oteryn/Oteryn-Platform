@@ -502,6 +502,20 @@ async fn lifecycle_gold_completion_requires_awaiting_delivery() {
     .await
     .unwrap();
     assert!(completed);
+    // A completed gold sale counts on the seller's profile.
+    crate::lifecycle::write_listing(
+        &mut tx,
+        listing,
+        crate::lifecycle::Event::Listing(State::Completed),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::moderation::completed_sales(&mut tx, sale.seller)
+            .await
+            .unwrap(),
+        1
+    );
     tx.rollback().await.unwrap();
     db.end().await;
 }

@@ -3,7 +3,7 @@ import {actor, listing, post, uuid7} from '../game-sim-helpers.mjs';
 import {query} from '../staff-rbac-helpers.mjs';
 import {submit} from '../helpers.mjs';
 
-test('Game-backed buyer can edit the owned profile and seller promotion fails closed', async ({browser}, info) => {
+test('Game-backed buyer can edit the owned profile and promotion refuses a foreign or unknown quote', async ({browser}, info) => {
   test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
   const seller = await actor(browser, info, {mfa: true});
@@ -19,10 +19,14 @@ test('Game-backed buyer can edit the owned profile and seller promotion fails cl
       await expect(buyer.page.locator('main [name=comment]')).toHaveValue('Local buyer profile.');
 
       const path = `/${lang}/account/bazaar/${lot.id}/promote`;
-      const response = await post(seller.page, path, {
-        id: uuid7(), fee_revision: uuid7(), amount: '1',
-      });
-      expect(response.status()).toBe(403);
+      // A current quote must exist, so the seller's unknown one is a conflict in any database.
+      await query(`
+        INSERT INTO bazaar_fee_revisions(id,actor,coin_bps,gold_bps,listing_fee,promotion_price,reason)
+        SELECT uuidv7(),owner,1000,250,0,1,'Local ledger fixture' FROM bazaar_listings WHERE id=$1
+      `, [lot.id]);
+      const form = {id: uuid7(), fee_revision: uuid7(), amount: '1'};
+      expect((await post(buyer.page, path, form)).status()).toBe(403);
+      expect((await post(seller.page, path, form)).status()).toBe(409);
       expect(await query('SELECT id FROM bazaar_promotions WHERE listing_id=$1', [lot.id])).toEqual([]);
     } finally {
       await buyer.context.close();

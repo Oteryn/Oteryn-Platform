@@ -1219,8 +1219,19 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                         .bind(account)
                         .fetch_one(&mut *tx)
                         .await?;
+                        // Paid Bazaar featuring is a player spend, not a staff
+                        // adjustment.
+                        let promotion: bool = sqlx::query_scalar(
+                            "SELECT COALESCE(reason='bazaar-promotion',false)
+                             FROM wallet_operations WHERE id=$1",
+                        )
+                        .bind(entry.operation_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
                         if reversed {
                             "COIN_PACKAGE_REVERSAL"
+                        } else if promotion {
+                            "OTHER"
                         } else {
                             "OPERATOR_ADJUSTMENT"
                         }

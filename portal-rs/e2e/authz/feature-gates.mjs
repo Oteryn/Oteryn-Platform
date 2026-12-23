@@ -3,6 +3,7 @@ import { mirrorHead } from './head.mjs';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
 import { pool } from '../helpers.mjs';
+import { rateKey } from './database.mjs';
 
 const fixture = '019a541b-a000-7000-8000-000000000001';
 const cases = [
@@ -14,13 +15,14 @@ const cases = [
     source: 'crates/minigames/src/collection_pvp/mod.rs:127', form: { op: 'create', capacity: '2' },
     charge: 'collection-pvp-action' },
   { method: 'GET', path: '/{lang}/bazaar/sellers/{seller}', anonymous: 404, signed: 404,
-    source: 'crates/bazaar/src/moderation_web.rs:60' },
+    source: 'crates/bazaar/src/moderation_web.rs:320' },
   { method: 'GET', path: '/{lang}/account/bazaar/{listing}/promote', anonymous: 303, signed: 403,
-    source: 'crates/bazaar/src/moderation_web.rs:215' },
+    source: 'crates/bazaar/src/moderation_web.rs:326' },
   { method: 'POST', path: '/{lang}/account/bazaar/{listing}/promote', anonymous: 403, signed: 403,
-    source: 'crates/bazaar/src/moderation.rs:267', promotion: true },
+    source: 'crates/bazaar/src/moderation.rs:378', promotion: true,
+    charge: 'marketplace-bid', sourceKeyed: true },
   { method: 'POST', path: '/{lang}/account/bazaar/{listing}/report', anonymous: 403, signed: 404, restricted: 403,
-    source: 'crates/bazaar/src/moderation.rs:235',
+    source: 'crates/bazaar/src/moderation.rs:260',
     form: { id: fixture, category: 'other', detail: 'Local authorization fixture' } },
   { method: 'GET', path: '/{lang}/puzzles/{id}/image', anonymous: 303, signed: 200,
     source: 'crates/minigames/src/puzzles/store.rs:152', puzzleImage: true },
@@ -185,7 +187,9 @@ export async function exerciseFeatureGates(request, locale, token, accountId, re
       await test.step(`${method} ${path}`, async () => {
         const refused = !accountId || status >= 400;
         // An authenticated action charges its account budget before the feature refuses it.
-        const charge = row.charge && accountId ? { policy: row.charge, key: accountKey(accountId) } : undefined;
+        // Budgets keyed by account and source see the loopback proxy as the source.
+        const charge = row.charge && accountId ? { policy: row.charge, key: row.sourceKeyed
+          ? rateKey(row.charge, accountId, '127.0.0.1') : accountKey(accountId) } : undefined;
         const before = method === 'POST' && refused ? await snapshot(charge) : null;
         const response = await request.fetch(target, {
           method, headers: { origin, 'x-csrf-token': token }, maxRedirects: 0,

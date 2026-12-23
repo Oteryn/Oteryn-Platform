@@ -1822,3 +1822,68 @@ async fn outgoing_actions_preserve_the_other_guard() -> Result<(), Box<dyn std::
     db.close().await;
     Ok(())
 }
+
+async fn own_use_debit(db: &Database, account: Uuid) -> Result<(), Error> {
+    let operation = id();
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+         VALUES($1,'adjustment',$2,-5,$1,'own-use')",
+    )
+    .bind(operation)
+    .bind(account)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    debit_own_use_in(&mut tx, operation, account, 5).await?;
+    tx.commit().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn own_use_debit_refuses_debt_purchase_hold_and_freeze()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger();
+    let actor = create_account(&db).await?;
+    let [payer, indebted, held] = [
+        create_account(&db).await?,
+        create_account(&db).await?,
+        create_account(&db).await?,
+    ];
+    for account in [payer, indebted, held] {
+        ledger.adjust(id(), account, 50, actor, "Funds").await?;
+    }
+    own_use_debit(&db, payer).await?;
+    assert_eq!(db.available(payer).await, 45);
+
+    let reversal = db.debt(indebted, 10, 0).await;
+    refused(own_use_debit(&db, indebted).await, Refusal::DebtOutstanding);
+    sqlx::query(
+        "INSERT INTO coin_purchase_holds(account_id,order_id,reason)
+         SELECT $1,order_id,'reversal_insufficient_balance'
+         FROM coin_purchase_reversals WHERE id=$2",
+    )
+    .bind(held)
+    .bind(reversal)
+    .execute(&db.pool)
+    .await?;
+    refused(own_use_debit(&db, held).await, Refusal::DebtOutstanding);
+
+    let mut tx = db.pool.begin().await?;
+    freeze_outgoing_in(
+        &mut tx,
+        id(),
+        payer,
+        actor,
+        "review",
+        "Reviewed account change",
+    )
+    .await?;
+    tx.commit().await?;
+    refused(own_use_debit(&db, payer).await, Refusal::OutgoingFrozen);
+    assert_eq!(db.available(payer).await, 45);
+    assert_eq!(db.available(held).await, 50);
+    db.close().await;
+    Ok(())
+}

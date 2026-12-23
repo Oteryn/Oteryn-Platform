@@ -2359,6 +2359,46 @@ async fn package_credit_and_provider_reversal_history() {
         ]
     );
 
+    // A paid Bazaar featuring debit is the player's own spend, not a staff one.
+    let promotion = Uuid::now_v7();
+    sqlx::query(
+        "WITH operation AS (
+             INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+             VALUES($1,'adjustment',$2,-1,$1,'bazaar-promotion') RETURNING id
+         )
+         INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+         SELECT uuidv7(),id,$2,-1,0 FROM operation",
+    )
+    .bind(promotion)
+    .bind(seller)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let after = db
+        .service(settings())
+        .read(&read_request(true, &seller.to_string(), "0", 32), true)
+        .await
+        .unwrap();
+    let after = value(&after);
+    let after_kinds: Vec<_> = array(&after, "entries")
+        .iter()
+        .map(|entry| string(entry, "kind"))
+        .collect();
+    assert_eq!(
+        after_kinds.iter().filter(|kind| **kind == "OTHER").count(),
+        1
+    );
+    assert_eq!(
+        after_kinds
+            .iter()
+            .filter(|kind| **kind == "OPERATOR_ADJUSTMENT")
+            .count(),
+        seller_kinds
+            .iter()
+            .filter(|kind| **kind == "OPERATOR_ADJUSTMENT")
+            .count()
+    );
+
     let seller = Uuid::now_v7();
     db.account(&seller.to_string(), "active").await;
     db.fund(&seller.to_string(), 10).await;
