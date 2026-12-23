@@ -881,7 +881,7 @@ async fn exercise_reads(
             ("/admin/console/audit?lang=en", "legacy-ledger"),
         ] {
             let html = browser_get(&reads, cookie, path).await?;
-            assert!(html.contains("Unavailable"));
+            assert!(html.contains("Waiting for data from the game"));
             assert!(!html.contains(marker));
         }
         let replacement = poll(internal).await?;
@@ -1220,7 +1220,10 @@ async fn multi_world_player_search(
     .await?;
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     assert!(poll(internal).await?.is_empty());
-    browser_get(reads, cookie, path).await?;
+    // The dossier and the reads that follow it all wait for Game.
+    let waiting = browser_get(reads, cookie, path).await?;
+    assert_eq!(waiting.matches("Waiting for data from the game").count(), 3);
+    assert!(!waiting.contains("<p>Unavailable</p>"));
     let dossier = poll(internal).await?;
     let [request] = dossier.as_slice() else {
         return Err(missing().into());
@@ -2672,7 +2675,7 @@ async fn game_staff_access_respects_console_and_platform_permissions()
             ("/admin/console/players", expected_console),
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
-            ("/admin/console/access", expected_platform),
+            ("/admin/console/access", expected_console),
             ("/admin/console/approvals", expected_platform),
         ] {
             let response = app
@@ -2684,6 +2687,27 @@ async fn game_staff_access_respects_console_and_platform_permissions()
                 )
                 .await?;
             assert_eq!(response.status(), expected, "{role} GET {path}");
+        }
+
+        // Game staff read the Game policy only, never Platform roles or agents.
+        for lang in ["en", "pl"] {
+            let path = format!("/admin/console/access?lang={lang}");
+            let html = browser_get(&app, "", &path).await?;
+            let platform = expected_platform == StatusCode::OK;
+            assert!(html.contains(&access::tr(lang, "policy")), "{role}");
+            for title in [
+                "roles",
+                "signers",
+                "result-authority",
+                "agents",
+                "agent-contact",
+            ] {
+                let heading = format!("<h2>{}</h2>", access::tr(lang, title));
+                assert_eq!(html.contains(&heading), platform, "{role} {title}");
+            }
+            for private in ["security_admin: ", "/admin/staff-invites", "approval-agent"] {
+                assert!(platform || !html.contains(private), "{role} {private}");
+            }
         }
 
         let approvals = || {
@@ -2985,7 +3009,7 @@ async fn game_staff_navigation_and_approval_evidence_respect_permissions()
             ("/admin/console/players", expected_console),
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
-            ("/admin/console/access", expected_platform),
+            ("/admin/console/access", expected_console),
             ("/admin/console/approvals", expected_platform),
         ] {
             let response = app

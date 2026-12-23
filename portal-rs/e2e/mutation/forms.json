@@ -2859,7 +2859,19 @@
       ]
     },
     {
-      "source": "templates/components/thais-header.html:155",
+      "source": "templates/components/thais-header.html:154",
+      "ordinal": 1,
+      "action": "/{{ chrome.lang }}/logout",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/components/thais-header.html:158",
       "ordinal": 1,
       "action": "/{{ chrome.lang }}/logout",
       "actionVariants": [],
@@ -6153,7 +6165,7 @@
       "route": "/admin/console/players",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:594",
+          "source": "crates/admin/src/console/access.rs:603",
           "handler": "super::players::search::"
         }
       ]
@@ -6163,7 +6175,7 @@
       "route": "/admin/console/players/retry",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:598",
+          "source": "crates/admin/src/console/access.rs:607",
           "handler": "super::players::retry::"
         }
       ]
@@ -6970,7 +6982,7 @@
       "route": "/console/agents",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:684",
+          "source": "crates/admin/src/console/mod.rs:686",
           "handler": "submit::"
         }
       ]
@@ -6980,7 +6992,7 @@
       "route": "/console/analytics-catalog",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:688",
+          "source": "crates/admin/src/console/mod.rs:690",
           "handler": "submit::"
         }
       ]
@@ -7070,7 +7082,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:668",
+          "source": "crates/admin/src/console/mod.rs:670",
           "handler": "submit::"
         }
       ]
@@ -7080,7 +7092,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:680",
+          "source": "crates/admin/src/console/mod.rs:682",
           "handler": "submit::"
         }
       ]
@@ -7230,7 +7242,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:676",
+          "source": "crates/admin/src/console/mod.rs:678",
           "handler": "submit::"
         }
       ]
@@ -7250,7 +7262,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:672",
+          "source": "crates/admin/src/console/mod.rs:674",
           "handler": "submit::"
         }
       ]

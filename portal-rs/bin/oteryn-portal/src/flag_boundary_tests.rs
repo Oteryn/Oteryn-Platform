@@ -1106,7 +1106,6 @@ mod flag_boundary {
         let platform_pages = [
             "/admin/roles",
             "/admin/account-closure",
-            "/admin/console/access",
             "/admin/news",
             "/admin/pages",
             "/admin/media",
@@ -1146,6 +1145,27 @@ mod flag_boundary {
                     "{role} GET {path}"
                 );
             }
+            // The Game policy on the access page follows `game.ops.read`.
+            let reads_policy = matches!(
+                role,
+                "platform_admin"
+                    | "game_master_senior"
+                    | "game_viewer"
+                    | "game_admin"
+                    | "game_operator"
+                    | "game_support"
+            );
+            let response = exchange(address, None, "GET", "/admin/console/access").await?;
+            assert_eq!(
+                response.split_whitespace().nth(1),
+                Some(if reads_policy { "200" } else { "403" }),
+                "{role} GET /admin/console/access"
+            );
+            assert_eq!(
+                response.contains("security_admin: "),
+                role == "platform_admin",
+                "{role} role list"
+            );
             if role == "platform_admin" {
                 let response = exchange(
                     address,

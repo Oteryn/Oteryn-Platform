@@ -906,6 +906,10 @@ pub(crate) async fn page<B: Backend>(
             {
                 return Err(error);
             }
+            Err(Error::Waiting) => {
+                page.waiting.push("game-source");
+                None
+            }
             Err(_) if platform => None,
             Err(error) => return Err(error),
         }

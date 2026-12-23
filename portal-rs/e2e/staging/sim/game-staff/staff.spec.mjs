@@ -39,7 +39,7 @@ const analytics = [
   ['/economy', null, 'Analityka gospodarki', 'Economy analytics'],
 ];
 const protectedPages = [
-  '/admin/roles', '/admin/players', '/admin/console/access', '/admin/console/approvals',
+  '/admin/roles', '/admin/players', '/admin/console/approvals',
   '/admin/support/tickets', '/admin/moderation/reports', '/admin/moderation/enforcement',
   '/admin/moderation/enforcement/create', '/admin/news', '/admin/pages', '/admin/media',
   '/admin/wiki', '/admin/announcements', '/admin/events', '/admin/events/create',
@@ -327,6 +327,9 @@ async function inspectRole(page, lang, role, grants, info) {
       await checkStatus(page, path, 403);
       matrix[path] = { page: 'refused' };
     }
+    const readsPolicy = grants.includes('game.ops.read');
+    await checkStatus(page, '/admin/console/access', readsPolicy ? 200 : 403);
+    matrix['/admin/console/access'] = { page: readsPolicy ? 'allowed' : 'refused' };
     for (const path of ['/admin/world', `/admin/${lang}/bazaar`]) {
       // Both routers are unmounted when their feature flags are disabled.
       const status = (await get(page.request, path, 10_000, staffURL)).status();
