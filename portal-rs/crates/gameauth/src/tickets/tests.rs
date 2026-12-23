@@ -136,7 +136,7 @@ async fn only_the_bearer_check_without_a_write_skips_the_durable_commit()
         Err(Error::Unauthorized)
     ));
     assert_eq!(
-        *authority.0.lock().map_err(|error| error.to_string())?,
+        *authority.0.lock().map_err(|_| "poisoned lock")?,
         [(false, "off".to_owned()), (true, "on".to_owned())]
     );
     pool.close().await;
