@@ -1012,6 +1012,8 @@ mod trace_tests;
 
 pub mod decoration;
 
+pub mod test_notice;
+
 #[cfg(test)]
 #[path = "routes/verify_budget_db.rs"]
 mod auth_test_database;

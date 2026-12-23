@@ -905,7 +905,9 @@ async fn run_configured(
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
             let internal_listener =
                 internal_tls::start(app, game_ingress, internal_tls_config).await?;
-            let app = public_app
+            // Outside every public route, fallback and header layer; the native
+            // listener serves a clone. The internal Game wire is left alone.
+            let app = oteryn_web::test_notice::apply(public_app, config.test_server_notice)
                 .layer(axum::Extension(
                     oteryn_admin::operations::AccountExportReachable(export_enabled),
                 ))
@@ -1467,6 +1469,21 @@ mod browser_configuration_tests {
             assert!(routes.contains(factory));
             assert!(routes.contains(permission));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn serve_applies_the_test_server_notice_before_the_native_listener() -> Result<(), &'static str>
+    {
+        let (_, serve) = include_str!("main.rs")
+            .split_once("async fn run(role: Role)")
+            .ok_or("missing serve composition")?;
+        let (serve, _) = serve
+            .split_once("devices::tls::start(app.clone())")
+            .ok_or("missing native listener")?;
+        assert!(
+            serve.contains("oteryn_web::test_notice::apply(public_app, config.test_server_notice)")
+        );
         Ok(())
     }
 

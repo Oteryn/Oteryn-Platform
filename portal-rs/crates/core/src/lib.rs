@@ -61,6 +61,8 @@ pub struct Config {
     database_url: String,
     /// Connection limit of the process's main pool; `None` keeps the default.
     pub database_max_connections: Option<u32>,
+    /// Mark every page as a test server and keep it out of search indexes.
+    pub test_server_notice: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -70,6 +72,7 @@ impl std::fmt::Debug for Config {
             .field("bind", &self.bind)
             .field("database_url", &"<redacted>")
             .field("database_max_connections", &self.database_max_connections)
+            .field("test_server_notice", &self.test_server_notice)
             .finish()
     }
 }
@@ -88,6 +91,9 @@ pub enum ConfigError {
         /// Rejected value (never a secret).
         value: String,
     },
+    /// Production never presents itself as a test server.
+    #[error("OTERYN_TEST_SERVER_NOTICE=true is refused when OTERYN_ENV=production")]
+    TestServerNoticeInProduction,
 }
 
 impl Config {
@@ -113,11 +119,25 @@ impl Config {
                     })
             })
             .transpose()?;
+        let test_server_notice = match lookup("OTERYN_TEST_SERVER_NOTICE").as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(other) => {
+                return Err(ConfigError::Invalid {
+                    key: "OTERYN_TEST_SERVER_NOTICE",
+                    value: other.to_owned(),
+                });
+            }
+        };
+        if test_server_notice && environment == Environment::Production {
+            return Err(ConfigError::TestServerNoticeInProduction);
+        }
         Ok(Self {
             environment,
             bind,
             database_url,
             database_max_connections,
+            test_server_notice,
         })
     }
 
@@ -209,6 +229,43 @@ mod tests {
                     read(Some(raw)),
                     Err(ConfigError::Invalid {
                         key: "OTERYN_DATABASE_MAX_CONNECTIONS",
+                        ..
+                    })
+                ),
+                "{raw:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_server_notice_is_a_strict_flag_refused_in_production() -> Result<(), ConfigError> {
+        let read = |environment: Option<&str>, value: Option<&str>| {
+            Config::from_lookup(|key| match key {
+                "OTERYN_DATABASE_URL" => Some("x".to_owned()),
+                "OTERYN_ENV" => environment.map(str::to_owned),
+                "OTERYN_TEST_SERVER_NOTICE" => value.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert!(!read(None, None)?.test_server_notice);
+        assert!(!read(None, Some("false"))?.test_server_notice);
+        for environment in ["local", "testing", "preprod"] {
+            assert!(read(Some(environment), Some("true"))?.test_server_notice);
+        }
+        for value in [None, Some("false")] {
+            assert!(!read(Some("production"), value)?.test_server_notice);
+        }
+        assert!(matches!(
+            read(Some("production"), Some("true")),
+            Err(ConfigError::TestServerNoticeInProduction)
+        ));
+        for raw in ["", "1", "0", "TRUE", "False", "yes", "true ", " false"] {
+            assert!(
+                matches!(
+                    read(None, Some(raw)),
+                    Err(ConfigError::Invalid {
+                        key: "OTERYN_TEST_SERVER_NOTICE",
                         ..
                     })
                 ),

@@ -123,6 +123,7 @@ public result verification key.
 | `OTERYN_STATIC_DIR` | `bin/oteryn-portal/src/main.rs:79` |
 | `OTERYN_SUPPORT_TICKETS` | `bin/oteryn-portal/src/worker.rs:227`, `crates/support/src/tickets/web.rs:45` |
 | `OTERYN_TERMS_VERSION` | `crates/web/src/routes/register.rs:132` |
+| `OTERYN_TEST_SERVER_NOTICE` | `crates/core/src/lib.rs` |
 | `OTERYN_TOTAL_CHARACTER_LIMIT` | `crates/characters/src/overview/mod.rs:243` |
 | `OTERYN_WALLET_ENABLED` | `crates/admin/src/commerce/http.rs:62` |
 | `OTERYN_WEBAUTHN_RP_ID` | `crates/identity/src/passkeys_http.rs:25` |

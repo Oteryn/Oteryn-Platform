@@ -1,0 +1,15 @@
+/* Test-server strip (OTERYN_TEST_SERVER_NOTICE). It is in flow above the header, so it covers nothing.
+   The fallbacks serve documents that do not load tokens.css. */
+.op-test-notice {
+  box-sizing: border-box;
+  flex: none;
+  width: 100%;
+  margin: 0;
+  padding: var(--op-space-3, 0.75rem) var(--op-space-4, 1rem);
+  border-bottom: var(--op-line, 1px) solid currentColor;
+  color: var(--op-warning, #ffd58a);
+  background: var(--op-warning-bg, #2e2410);
+  font: 600 var(--op-type-sm, 0.875rem) / 1.5 var(--op-font, system-ui, sans-serif);
+  text-align: center;
+  overflow-wrap: anywhere;
+}

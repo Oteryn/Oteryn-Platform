@@ -238,6 +238,7 @@ system-flag-oteryn-shop-top-ups-enabled = Enables shop wallet top-ups.
 system-flag-oteryn-shop-transfers-enabled = Enables shop coin transfers.
 system-flag-oteryn-store-codes-enabled = Enables Store code workflows.
 system-flag-oteryn-support-tickets = Enables support ticket workflows.
+system-flag-oteryn-test-server-notice = Shows the test-server notice on every page and blocks search indexing.
 system-flag-oteryn-wallet-enabled = Enables wallet views and operations.
 system-flag-oteryn-world-admin = Enables staff world management.
 system-flag-oteryn-world-catalog-publication-enabled = Enables publication of the world catalogue.

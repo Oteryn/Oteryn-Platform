@@ -39,6 +39,12 @@ After a new session is stored, the rest of a password sign-in is repeated once o
 connection. MFA codes, recovery keys and email changes test the connection after the
 attempt is counted and before the proof is checked. The worker tests every connection.
 
+`OTERYN_TEST_SERVER_NOTICE` (optional, `true` or `false`, absent means off; any other
+value stops the start). With `true`, every response of the public and native listeners
+carries `X-Robots-Tag: noindex`, and every HTML document starts with a strip that says
+it is a test server, in Polish or English. `true` with `OTERYN_ENV=production` stops the
+start. The internal mTLS listener and the `gateway` role are not changed.
+
 `OTERYN_NATIVE_TLS_MAX_CONNECTIONS` (optional, a whole number from 1 to 4096, default
 64) limits the open connections of the direct TLS listener for remembered devices. An
 empty value means the default; any other value stops `serve`. A connection over the limit
