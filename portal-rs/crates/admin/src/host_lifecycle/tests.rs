@@ -165,6 +165,21 @@ fn settings_are_required_together_and_production_refuses() -> TestResult {
     let mut shared = map.clone();
     shared.insert("PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE", seed_file(OPS_SEED)?);
     assert!(matches!(config_of(&shared), Config::Refused));
+    for (key, value) in [
+        ("OTERYN_GATEWAY_SAN", RELAY.to_owned()),
+        (
+            "PORTAL_CHARACTER_COMMAND_IDENTITIES",
+            format!(r#"{{"{RELAY}":[]}}"#),
+        ),
+        (
+            "PORTAL_ADMIN_CONTROL_AGENTS_JSON",
+            format!(r#"[{{"identity":{{"san":"{RELAY}"}}}}]"#),
+        ),
+    ] {
+        let mut peer = map.clone();
+        peer.insert(key, value);
+        assert!(matches!(config_of(&peer), Config::Refused), "{key}");
+    }
     let mut admin_id = map.clone();
     admin_id.insert(config::OPS_KEY_ID, "platform-admin-signer-1".into());
     assert!(matches!(config_of(&admin_id), Config::Refused));
@@ -354,6 +369,49 @@ impl Db {
         Ok(serde_json::from_str(&body)?)
     }
 
+    /// End a signed command's admission lifetime but not its execution time.
+    async fn lapse_admission(&self) -> TestResult {
+        sqlx::query(
+            "UPDATE admin_host_lifecycle_commands
+                SET expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint-1
+              WHERE state='pending'",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn audit_count(&self, action: &str) -> TestResult<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action=$1")
+                .bind(action)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn latest_state(&self) -> TestResult<String> {
+        Ok(sqlx::query_scalar(
+            "SELECT state FROM admin_host_lifecycle_commands
+              ORDER BY requested_at DESC,command_id DESC LIMIT 1",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn withdraw(
+        &self,
+        settings: &Settings,
+        context: CheckContext,
+        command_id: &str,
+    ) -> Result<(), Error> {
+        let authority = Authorizer::new(
+            self.pool.clone(),
+            PortalIdentity::configured_from(self.pool.clone(), &|_| None),
+        );
+        store::withdraw(&self.pool, &authority, context, settings, command_id).await
+    }
+
     /// Move a signed command past its lifetime without waiting.
     async fn lapse(&self) -> TestResult {
         sqlx::query("UPDATE admin_host_lifecycle_commands SET expires_at=0 WHERE state='pending'")
@@ -378,6 +436,24 @@ fn receipt(
     error: Option<HostError>,
     seed: u8,
 ) -> TestResult<String> {
+    receipt_at(
+        envelope,
+        status,
+        error,
+        seed,
+        HostState::Running,
+        envelope.not_before,
+    )
+}
+
+fn receipt_at(
+    envelope: &Envelope,
+    status: ReceiptStatus,
+    error: Option<HostError>,
+    seed: u8,
+    state: HostState,
+    recorded_at: u64,
+) -> TestResult<String> {
     let mut receipt = Receipt {
         contract: wire::CONTRACT.into(),
         command_id: envelope.command_id.clone(),
@@ -386,12 +462,12 @@ fn receipt(
         seq: envelope.seq,
         request_digest: wire::request_digest(envelope)?,
         status,
-        state: HostState::Running,
+        state,
         safe_point: wire::SafePoint::Reconciled,
         error,
         audit_id: "audit-test".into(),
         impact: (),
-        recorded_at: envelope.not_before,
+        recorded_at,
         signer_key_id: "test-supervisor".into(),
         signature: String::new(),
     };
@@ -544,8 +620,34 @@ async fn expiry_withdrawal_and_rejection_keep_the_sequence_honest() -> TestResul
     db.step_up(admin).await?;
     db.request(settings, admin, START, Some("node-test"))
         .await?;
-    db.collect(settings).await?;
+    let start = store::pending(&db.pool, settings)
+        .await?
+        .ok_or("no command")?;
+    let start_envelope: Envelope = serde_json::from_str(&start)?;
+    db.lapse_admission().await?;
+    // Still served, still open, and not yet withdrawable.
+    assert_eq!(
+        store::pending(&db.pool, settings).await?.as_ref(),
+        Some(&start)
+    );
+    assert!(matches!(
+        db.request(settings, admin, START, Some("node-test")).await,
+        Err(Error::Busy)
+    ));
+    assert!(matches!(
+        db.withdraw(settings, admin, &start_envelope.command_id)
+            .await,
+        Err(Error::NotWithdrawable)
+    ));
     db.lapse().await?;
+    assert_eq!(
+        store::pending(&db.pool, settings).await?.as_ref(),
+        Some(&start)
+    );
+    assert_eq!(db.audit_count("admin.host.command.expired").await?, 0);
+    db.withdraw(settings, admin, &start_envelope.command_id)
+        .await?;
+    assert_eq!(db.audit_count("admin.host.command.withdrawn").await?, 1);
     assert!(store::pending(&db.pool, settings).await?.is_none());
     assert!(matches!(
         db.request(settings, admin, START, Some("node-test")).await,
@@ -553,6 +655,8 @@ async fn expiry_withdrawal_and_rejection_keep_the_sequence_honest() -> TestResul
     ));
     db.request(settings, admin, STATUS, None).await?;
     let status = db.collect(settings).await?;
+    // The withdrawal consumed nothing.
+    assert_eq!(status.seq, start_envelope.seq);
     let done = receipt(&status, ReceiptStatus::Succeeded, None, SUPERVISOR_SEED)?;
     store::receive(&db.pool, settings, done.as_bytes()).await?;
     db.request(settings, admin, START, Some("node-test"))
@@ -596,6 +700,8 @@ async fn concurrent_starts_leave_one_open_command() -> TestResult {
 #[derive(Clone)]
 struct Staff(Uuid, PgPool);
 
+const MFA_KEY_BYTE: u8 = 0x13;
+
 impl StaffSession for Staff {
     async fn resolve(&self, session: &BrowserSession) -> Option<StaffIdentity> {
         crate::test_staff_authenticate(&self.1, session, self.0)
@@ -609,8 +715,10 @@ impl StaffSession for Staff {
 }
 
 fn page_app(db: &Db, config: Arc<Config>, account: Uuid) -> Router {
+    let lookup =
+        |key: &str| (key == "OTERYN_MFA_KEY").then(|| format!("{MFA_KEY_BYTE:02x}").repeat(32));
     web::guarded(
-        crate::console::host_lifecycle::routes(db.pool.clone(), (*config).clone(), &|_| None),
+        crate::console::host_lifecycle::routes(db.pool.clone(), (*config).clone(), &lookup),
         db.pool.clone(),
         PanelConfig {
             admin_panel: true,
@@ -618,7 +726,7 @@ fn page_app(db: &Db, config: Arc<Config>, account: Uuid) -> Router {
         },
         Staff(account, db.pool.clone()),
         PortalIdentity::configured_from(db.pool.clone(), &|_| None),
-        crate::rbac::Permission::Access,
+        crate::rbac::Permission::ManageHostLifecycle,
     )
     .layer(Extension(ConnectInfo(SocketAddr::from((
         [127, 0, 0, 1],
@@ -689,5 +797,303 @@ async fn the_page_renders_in_both_languages_and_records_a_request() -> TestResul
         )
         .await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    db.close().await
+}
+
+#[tokio::test]
+async fn an_unanswered_envelope_is_served_again_and_takes_a_late_receipt() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    db.request(settings, admin, STATUS, None).await?;
+    let first = store::pending(&db.pool, settings)
+        .await?
+        .ok_or("no command")?;
+    let envelope: Envelope = serde_json::from_str(&first)?;
+    // Set back for a host clock that runs behind.
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(i64::try_from(envelope.not_before)? <= now - 5);
+    assert_eq!(envelope.expires_at - envelope.not_before, 120);
+
+    db.lapse().await?;
+    assert_eq!(
+        store::pending(&db.pool, settings).await?.as_ref(),
+        Some(&first)
+    );
+    let overview = store::overview(&db.pool, &settings.host_id).await?;
+    assert!(overview.open);
+    assert_eq!(
+        overview.history.first().map(|row| row.state.as_str()),
+        Some("unanswered")
+    );
+    assert_eq!(
+        overview.withdrawable.as_deref(),
+        Some(envelope.command_id.as_str())
+    );
+    assert!(matches!(
+        db.request(settings, admin, STATUS, None).await,
+        Err(Error::Busy)
+    ));
+
+    let done = receipt(&envelope, ReceiptStatus::Succeeded, None, SUPERVISOR_SEED)?;
+    store::receive(&db.pool, settings, done.as_bytes()).await?;
+    assert_eq!(db.latest_state().await?, "final");
+    assert!(store::pending(&db.pool, settings).await?.is_none());
+    db.request(settings, admin, STATUS, None).await?;
+    assert_eq!(db.collect(settings).await?.seq, envelope.seq + 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn two_polls_at_once_sign_one_envelope() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    db.request(settings, admin, STATUS, None).await?;
+    let (a, b) = tokio::join!(
+        store::pending(&db.pool, settings),
+        store::pending(&db.pool, settings),
+    );
+    let a = a?.ok_or("no command")?;
+    assert_eq!(b?.as_ref(), Some(&a));
+    assert_eq!(db.audit_count("admin.host.command.signed").await?, 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn a_receipt_from_the_future_does_not_hide_the_reported_state() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    for (state, ahead) in [(HostState::Running, 0), (HostState::Stopped, 10_000)] {
+        db.request(settings, admin, STATUS, None).await?;
+        let envelope = db.collect(settings).await?;
+        let body = receipt_at(
+            &envelope,
+            ReceiptStatus::Succeeded,
+            None,
+            SUPERVISOR_SEED,
+            state,
+            envelope.not_before + ahead,
+        )?;
+        store::receive(&db.pool, settings, body.as_bytes()).await?;
+    }
+    let overview = store::overview(&db.pool, &settings.host_id).await?;
+    assert_eq!(
+        overview.observed.map(|(state, _)| state).as_deref(),
+        Some("running")
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn a_requester_who_lost_the_role_gets_nothing_signed() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    db.request(settings, admin, STATUS, None).await?;
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(admin.account)
+        .execute(&db.pool)
+        .await?;
+    assert!(store::pending(&db.pool, settings).await?.is_none());
+    assert_eq!(db.latest_state().await?, "withdrawn");
+    assert_eq!(db.audit_count("admin.host.command.withdrawn").await?, 1);
+    assert_eq!(db.audit_count("admin.host.command.signed").await?, 0);
+    db.close().await
+}
+
+/// A browser on the staff page: the current cookie and CSRF token.
+#[derive(Default)]
+struct Browser {
+    cookie: String,
+    csrf: String,
+}
+
+impl Browser {
+    fn remember(&mut self, response: &axum::response::Response) -> TestResult {
+        if let Some(value) = response.headers().get("set-cookie") {
+            value
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("cookie")?
+                .clone_into(&mut self.cookie);
+        }
+        Ok(())
+    }
+
+    async fn open(&mut self, app: &Router) -> TestResult<String> {
+        let mut request = Request::get("/en/admin/console/host").header("host", "staff.test");
+        if !self.cookie.is_empty() {
+            request = request.header("cookie", &self.cookie);
+        }
+        let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        self.remember(&response)?;
+        let body = to_bytes(response.into_body(), 1 << 20).await?;
+        let html = String::from_utf8(body.to_vec())?;
+        html.split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .ok_or("csrf")?
+            .clone_into(&mut self.csrf);
+        Ok(html)
+    }
+
+    async fn submit(
+        &mut self,
+        app: &Router,
+        path: &str,
+        body: String,
+        with_csrf: bool,
+    ) -> TestResult<StatusCode> {
+        let mut request = Request::post(path)
+            .header("host", "staff.test")
+            .header("cookie", &self.cookie)
+            .header("content-type", "application/x-www-form-urlencoded");
+        if with_csrf {
+            request = request.header("x-csrf-token", &self.csrf);
+        }
+        let response = app.clone().oneshot(request.body(Body::from(body))?).await?;
+        self.remember(&response)?;
+        Ok(response.status())
+    }
+}
+
+const PAGE: &str = "/en/admin/console/host";
+const STEP_UP: &str = "/en/admin/console/host/step-up";
+const START_FORM: &str = "verb=start&reason=planned+start&confirmation=node-test";
+
+#[tokio::test]
+async fn staff_confirm_identity_and_start_over_http() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = Arc::new(config_of(&settings_map()?));
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    let password = "local staff test passphrase";
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(admin.account)
+        .bind(oteryn_identity::password::hash(password)?)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE account_mfa_totp SET confirmed=false WHERE account_id=$1")
+        .bind(admin.account)
+        .execute(&db.pool)
+        .await?;
+    let mfa = oteryn_identity::mfa::Mfa::new(db.pool.clone(), [MFA_KEY_BYTE; 32]);
+    let secret = [8; 20];
+    assert!(
+        mfa.enroll_with_secret(admin.account, password, secret)
+            .await?
+            .is_some()
+    );
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
+    assert!(
+        mfa.confirm(
+            admin.account,
+            password,
+            &totp.generate_current().to_string()
+        )
+        .await?
+        .is_some()
+    );
+    // The confirmation spent the current code; allow it once more.
+    sqlx::query("UPDATE account_mfa_totp SET last_step=-1 WHERE account_id=$1")
+        .bind(admin.account)
+        .execute(&db.pool)
+        .await?;
+
+    let app = page_app(&db, config.clone(), admin.account);
+    let mut browser = Browser::default();
+    browser.open(&app).await?;
+    // Without the CSRF token nothing is recorded.
+    assert_eq!(
+        browser
+            .submit(&app, PAGE, "verb=status&reason=check".into(), false)
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(db.audit_count("admin.host.command.requested").await?, 0);
+    assert_eq!(
+        browser.submit(&app, PAGE, START_FORM.into(), true).await?,
+        StatusCode::FORBIDDEN
+    );
+    let code = totp.generate_current().to_string();
+    assert_eq!(
+        browser
+            .submit(&app, STEP_UP, format!("code={code}"), true)
+            .await?,
+        StatusCode::SEE_OTHER
+    );
+    assert!(browser.open(&app).await?.contains("name=\"confirmation\""));
+    assert_eq!(
+        browser.submit(&app, PAGE, START_FORM.into(), true).await?,
+        StatusCode::SEE_OTHER
+    );
+    let envelope = db.collect(settings).await?;
+    assert!(wire::is_direct(&envelope));
+    assert_eq!(envelope.action, START);
+    db.close().await
+}
+
+#[tokio::test]
+async fn the_page_refuses_staff_without_the_permission_and_an_unready_step_up() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let map = settings_map()?;
+    let support = db.account(false).await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'",
+    )
+    .bind(support.account)
+    .execute(&db.pool)
+    .await?;
+    let response = page_app(&db, Arc::new(config_of(&map)), support.account)
+        .oneshot(
+            Request::get(PAGE)
+                .header("host", "staff.test")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(db.audit_count("admin.access.denied").await?, 1);
+
+    let admin = db.account(true).await?;
+    let mut browser = Browser::default();
+    browser
+        .open(&page_app(&db, Arc::new(config_of(&map)), admin.account))
+        .await?;
+    let mut production = map.clone();
+    production.insert("OTERYN_ENV", "production".into());
+    let unready = page_app(&db, Arc::new(config_of(&production)), admin.account);
+    assert_eq!(
+        browser
+            .submit(&unready, STEP_UP, "code=000000".into(), true)
+            .await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_step_up_attempts")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(attempts, 0);
     db.close().await
 }

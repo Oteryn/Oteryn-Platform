@@ -23402,11 +23402,12 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:62",
+          "source": "crates/admin/src/console/host_lifecycle.rs:65",
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
+              "admin.access",
+              "admin.host.lifecycle"
             ]
           }
         }
@@ -23418,11 +23419,12 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:62",
+          "source": "crates/admin/src/console/host_lifecycle.rs:65",
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
+              "admin.access",
+              "admin.host.lifecycle"
             ]
           },
           "implicitFrom": "GET"
@@ -23435,11 +23437,12 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:62",
+          "source": "crates/admin/src/console/host_lifecycle.rs:65",
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
+              "admin.access",
+              "admin.host.lifecycle"
             ]
           }
         }
@@ -23451,11 +23454,12 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:63",
+          "source": "crates/admin/src/console/host_lifecycle.rs:66",
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
+              "admin.access",
+              "admin.host.lifecycle"
             ]
           }
         }

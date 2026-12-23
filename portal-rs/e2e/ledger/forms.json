@@ -2701,7 +2701,23 @@
   },
   {
     "template": "templates/admin/host_lifecycle.html",
-    "line": 25,
+    "line": 26,
+    "action": "/{lang}/admin/console/host",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/host",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "command_id",
+      "verb"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/host_lifecycle.html",
+    "line": 34,
     "action": "/{lang}/admin/console/host",
     "method": "POST",
     "route_pattern": "/{lang}/admin/console/host",
@@ -2717,7 +2733,7 @@
   },
   {
     "template": "templates/admin/host_lifecycle.html",
-    "line": 37,
+    "line": 46,
     "action": "/{lang}/admin/console/host",
     "method": "POST",
     "route_pattern": "/{lang}/admin/console/host",
@@ -2734,7 +2750,7 @@
   },
   {
     "template": "templates/admin/host_lifecycle.html",
-    "line": 49,
+    "line": 58,
     "action": "/{lang}/admin/console/host/step-up",
     "method": "POST",
     "route_pattern": "/{lang}/admin/console/host/step-up",

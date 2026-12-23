@@ -842,6 +842,12 @@ pub const ADMIN_PANEL_SECTIONS: &[(&str, &str, Permission, Option<&str>)] = &[
         Some("OTERYN_ADMIN_PLAYERS"),
     ),
     (
+        "/{lang}/admin/console/host",
+        "panel-host",
+        Permission::ManageHostLifecycle,
+        Some("OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED"),
+    ),
+    (
         "/admin/{lang}/bazaar",
         "panel-bazaar",
         Permission::ManageMarketplace,

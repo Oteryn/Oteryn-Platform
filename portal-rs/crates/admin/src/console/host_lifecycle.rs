@@ -19,6 +19,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use oteryn_identity::mfa::Mfa;
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -32,6 +33,7 @@ struct Panel {
     pool: PgPool,
     config: Config,
     authority: Authorizer<web::PortalIdentity>,
+    mfa: Option<Mfa>,
 }
 
 pub(crate) fn router(
@@ -42,7 +44,7 @@ pub(crate) fn router(
     let guarded = web::configured_guard_from(
         routes(pool.clone(), config, lookup),
         pool,
-        Permission::Access,
+        Permission::ManageHostLifecycle,
         lookup,
     )?;
     Ok(guarded.route_layer(axum::middleware::from_fn(locale::response_language)))
@@ -58,6 +60,7 @@ pub(crate) fn routes(
         pool.clone(),
         web::PortalIdentity::configured_from(pool.clone(), lookup),
     );
+    let mfa = Mfa::configured_from(pool.clone(), lookup).ok();
     Router::new()
         .route(ROUTE, get(index).post(submit))
         .route(STEP_UP_ROUTE, post(step_up))
@@ -66,6 +69,7 @@ pub(crate) fn routes(
             pool,
             config,
             authority,
+            mfa,
         })
 }
 
@@ -84,6 +88,7 @@ fn refusal(lang: &'static str, error: &Error) -> Response {
         Error::Reason => "host-reason-invalid",
         Error::Confirmation => "host-confirmation-invalid",
         Error::Busy => "host-busy",
+        Error::NotWithdrawable => "host-withdraw-refused",
         Error::Unresolved => "host-unresolved",
         _ => "host-unavailable",
     };
@@ -119,6 +124,7 @@ struct Page {
     node_id: String,
     observed: Option<(String, i64)>,
     open: bool,
+    withdrawable: Option<String>,
     unresolved: bool,
     stepped_up: bool,
     history: Vec<Row>,
@@ -141,6 +147,7 @@ async fn load(
     let Overview {
         observed,
         open,
+        withdrawable,
         unresolved,
         history,
     } = store::overview(&panel.pool, &settings.host_id).await?;
@@ -183,6 +190,7 @@ async fn load(
         node_id: settings.node_id.clone(),
         observed: observed.map(|(state, age)| (text(lang, &format!("host-state-{state}")), age)),
         open,
+        withdrawable,
         unresolved,
         stepped_up,
         history,
@@ -206,9 +214,13 @@ async fn index(
 #[derive(Deserialize)]
 struct CommandForm {
     verb: String,
+    #[serde(default)]
     reason: String,
     #[serde(default)]
     confirmation: Option<String>,
+    /// Sent only by the `withdraw` form.
+    #[serde(default)]
+    command_id: Option<String>,
 }
 
 async fn submit(
@@ -218,9 +230,14 @@ async fn submit(
     Form(form): Form<CommandForm>,
 ) -> Result<Response, StatusCode> {
     let lang = language(&lang)?;
-    let result: Result<String, Error> = async {
+    let result: Result<(), Error> = async {
         panel.permitted(context).await?;
         let settings = panel.config.ready().ok_or(Error::Unavailable)?;
+        if form.verb == "withdraw" {
+            let command_id = form.command_id.as_deref().ok_or(Error::Malformed)?;
+            return store::withdraw(&panel.pool, &panel.authority, context, settings, command_id)
+                .await;
+        }
         let action = Action::parse(&form.verb).ok_or(Error::Malformed)?;
         store::request(
             &panel.pool,
@@ -234,6 +251,7 @@ async fn submit(
             },
         )
         .await
+        .map(drop)
     }
     .await;
     Ok(match result {
@@ -258,8 +276,12 @@ async fn step_up(
     if let Err(error) = panel.permitted(context).await {
         return Ok(refusal(lang, &error));
     }
+    // No code is accepted, or spent, for a facility that cannot act.
+    let Some(mfa) = panel.config.ready().and(panel.mfa.clone()) else {
+        return Ok(refusal(lang, &Error::Unavailable));
+    };
     Ok(
-        match enforcement_step_up::verify(&panel.pool, &session, &form.code).await {
+        match enforcement_step_up::verify_with_mfa(&panel.pool, mfa, &session, &form.code).await {
             Ok(()) => Redirect::to(&format!("/{lang}/admin/console/host")).into_response(),
             Err(Refusal::RateLimited) => locale::error_page(
                 lang,

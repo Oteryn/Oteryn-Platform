@@ -22,6 +22,15 @@
     {% if unresolved %}<p>{{ self.t("host-unresolved") }}</p>{% endif %}
     <a href="/{{ lang }}/admin/console/host">{{ self.t("host-refresh") }}</a>
   </section>
+  {% if let Some(command_id) = withdrawable %}
+  <form method="post" action="/{{ lang }}/admin/console/host" class="op-card op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="verb" value="withdraw">
+    <input type="hidden" name="command_id" value="{{ command_id }}">
+    <p>{{ self.t("host-withdraw-note") }}</p>
+    <button class="op-button">{{ self.t("host-withdraw") }}</button>
+  </form>
+  {% endif %}
   <form method="post" action="/{{ lang }}/admin/console/host" class="op-card op-stack">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="verb" value="status">

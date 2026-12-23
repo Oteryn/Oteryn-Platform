@@ -24,6 +24,8 @@ pub enum Error {
     Confirmation,
     #[error("another command is open for this host")]
     Busy,
+    #[error("the command cannot be withdrawn")]
+    NotWithdrawable,
     #[error("an earlier start has no known outcome")]
     Unresolved,
     #[error("the document is malformed or not authentic")]
@@ -42,7 +44,9 @@ impl Error {
         match self {
             Self::Denied | Self::StepUp => StatusCode::FORBIDDEN,
             Self::Reason | Self::Confirmation | Self::Malformed => StatusCode::BAD_REQUEST,
-            Self::Busy | Self::Unresolved | Self::Conflict => StatusCode::CONFLICT,
+            Self::Busy | Self::NotWithdrawable | Self::Unresolved | Self::Conflict => {
+                StatusCode::CONFLICT
+            }
             Self::Mismatch => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unavailable | Self::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
         }

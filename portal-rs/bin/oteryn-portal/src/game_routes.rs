@@ -785,6 +785,9 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
     let analytics_ingest = values
         .get("OTERYN_ADMIN_ANALYTICS_INGEST")
         .is_some_and(|value| value == "true");
+    let host_lifecycle = values
+        .get("OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED")
+        .is_some_and(|value| value == "true");
     let mut bindings = Vec::new();
     use oteryn_internal_api::identity_config;
     let locator_enabled =
@@ -839,6 +842,9 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
             // Keep valid analytics SANs reserved for overlap checks even with ingest off.
             let identity = match Identity::san(raw) {
                 Err(_) if key == "OTERYN_ADMIN_ANALYTICS_PEER_SAN" && !analytics_ingest => continue,
+                Err(_) if key == "OTERYN_ADMIN_HOST_LIFECYCLE_RELAY_SAN" && !host_lifecycle => {
+                    continue;
+                }
                 identity => identity?,
             };
             bindings.push(Binding {

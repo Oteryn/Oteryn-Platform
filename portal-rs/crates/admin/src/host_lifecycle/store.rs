@@ -1,7 +1,9 @@
 //! Command, receipt and sequence state. A command is `requested` until the relay
 //! first asks for it; only then is it given the next sequence and signed, so a
-//! command nobody collects consumes nothing. One command per host is open at a
-//! time, and every writer holds the host row.
+//! command nobody collects consumes nothing. A signed command stays `pending`,
+//! and keeps its sequence, until its receipt arrives or staff withdraw it. One
+//! command per host is open at a time, and every writer holds the host row.
+//! Writers that also need accounts and the role fence take those first.
 use super::{
     Error,
     config::Settings,
@@ -22,6 +24,11 @@ const REQUEST_SECONDS: i64 = 120;
 pub const STATE_FRESH_SECONDS: i64 = 300;
 /// Tolerated host clock lead.
 const CLOCK_SKEW_SECONDS: i64 = 30;
+/// `not_before` is set back by this much for a host clock that runs behind.
+const BACKDATE_SECONDS: i64 = 5;
+/// The host's command timeout: an admitted command may report this long after
+/// its admission lifetime, so it cannot be withdrawn earlier.
+const EXECUTION_SECONDS: i64 = 330;
 
 async fn now(connection: &mut PgConnection) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
@@ -69,12 +76,12 @@ async fn lock_host(tx: &mut Transaction<'_, Postgres>, host_id: &str) -> Result<
     .await
 }
 
-/// Close uncollected requests and signed commands past their lifetime.
+/// Close requests the relay never collected. A signed command never lapses here:
+/// its receipt may still be on the way.
 async fn expire(tx: &mut Transaction<'_, Postgres>, host_id: &str, at: i64) -> Result<(), Error> {
     let expired: Vec<String> = sqlx::query_scalar(
         "UPDATE admin_host_lifecycle_commands SET state='expired'
-          WHERE host_id=$1 AND ((state='requested' AND requested_at+$3<=$2)
-             OR (state='pending' AND expires_at<=$2))
+          WHERE host_id=$1 AND state='requested' AND requested_at+$3<=$2
          RETURNING command_id",
     )
     .bind(host_id)
@@ -95,12 +102,12 @@ async fn expire(tx: &mut Transaction<'_, Postgres>, host_id: &str, at: i64) -> R
     Ok(())
 }
 
-/// A signed `start` expired without a receipt and no later command has reported.
-/// Whether it took effect is unknown, so another `start` is refused.
+/// A signed `start` was withdrawn without a receipt and no later command has
+/// reported. Whether it took effect is unknown, so another `start` is refused.
 async fn unresolved(connection: &mut PgConnection, host_id: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM admin_host_lifecycle_commands c
-          WHERE c.host_id=$1 AND c.verb='start' AND c.state='expired' AND c.seq IS NOT NULL
+          WHERE c.host_id=$1 AND c.verb='start' AND c.state='withdrawn' AND c.seq IS NOT NULL
             AND NOT EXISTS(SELECT 1 FROM admin_host_lifecycle_commands d
               JOIN admin_host_lifecycle_receipts r ON r.command_id=d.command_id
               WHERE d.host_id=c.host_id AND d.seq>=c.seq AND r.status<>'rejected'))",
@@ -215,11 +222,73 @@ struct Open {
     envelope: Option<String>,
 }
 
+/// Close an unanswered signed command once the host can no longer be working on
+/// it. The sequence is not consumed: an envelope the host never admitted is
+/// refused after its lifetime, so the next command reuses the number. A receipt
+/// that arrives later is still recorded.
+pub async fn withdraw(
+    pool: &PgPool,
+    authority: &dyn MutationCheck,
+    context: CheckContext,
+    settings: &Settings,
+    command_id: &str,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
+    rbac::authorize_mutation(
+        &mut tx,
+        &[],
+        authority,
+        context,
+        &[Permission::Access, Permission::ManageHostLifecycle],
+    )
+    .await?;
+    lock_host(&mut tx, &settings.host_id).await?;
+    let at = now(&mut tx).await?;
+    let withdrawn = sqlx::query(
+        "UPDATE admin_host_lifecycle_commands SET state='withdrawn'
+          WHERE command_id=$1 AND host_id=$2 AND state='pending' AND expires_at+$3<=$4",
+    )
+    .bind(command_id)
+    .bind(&settings.host_id)
+    .bind(EXECUTION_SECONDS)
+    .bind(at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if withdrawn != 1 {
+        return Err(Error::NotWithdrawable);
+    }
+    record(
+        &mut tx,
+        Some(context.account),
+        "admin.host.command.withdrawn",
+        command_id,
+        json!({ "host_id": settings.host_id }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// The open command's signed envelope, signing it on first collection. The same
-/// bytes are returned until a receipt arrives or the command expires.
+/// bytes are returned, also past their lifetime, until a receipt arrives or
+/// staff withdraw the command.
 pub async fn pending(pool: &PgPool, settings: &Settings) -> Result<Option<String>, Error> {
     let mut tx = pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
+    // Signing rechecks the requester, whose account and the role fence are
+    // locked before the host row, the order `request` uses.
+    let unsigned: Option<Uuid> = sqlx::query_scalar(
+        "SELECT requester FROM admin_host_lifecycle_commands
+          WHERE host_id=$1 AND state='requested'",
+    )
+    .bind(&settings.host_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(requester) = unsigned {
+        rbac::lock_accounts_and_mutation(&mut tx, &[requester]).await?;
+    }
     let consumed = lock_host(&mut tx, &settings.host_id).await?;
     let at = now(&mut tx).await?;
     expire(&mut tx, &settings.host_id, at).await?;
@@ -238,6 +307,11 @@ pub async fn pending(pool: &PgPool, settings: &Settings) -> Result<Option<String
     if open.envelope.is_some() {
         tx.commit().await?;
         return Ok(open.envelope);
+    }
+    // A request made after the first read has no lock yet; the next poll signs it.
+    if unsigned != Some(open.requester) {
+        tx.commit().await?;
+        return Ok(None);
     }
     // Authority may have been withdrawn since the request.
     let permitted: bool = sqlx::query_scalar(
@@ -271,10 +345,12 @@ pub async fn pending(pool: &PgPool, settings: &Settings) -> Result<Option<String
         return Ok(None);
     }
     let lifetime = i64::try_from(wire::MAX_TTL_SECONDS).map_err(|_| Error::Unavailable)?;
-    let expires_at = at + lifetime;
+    // Backdated, but never to before the step-up the envelope claims.
+    let not_before = (at - BACKDATE_SECONDS).max(open.step_up_at.unwrap_or_default());
+    let expires_at = not_before + lifetime;
     let keys_current = [settings.ops_validity, settings.receipt_validity]
         .into_iter()
-        .all(|validity| validity.contains(at) && validity.contains(expires_at - 1));
+        .all(|validity| validity.contains(not_before) && validity.contains(expires_at - 1));
     if !keys_current {
         return Err(Error::Unavailable);
     }
@@ -295,7 +371,7 @@ pub async fn pending(pool: &PgPool, settings: &Settings) -> Result<Option<String
         delegation: (),
         environment: wire::Environment::Test,
         seq: number(seq)?,
-        not_before: number(at)?,
+        not_before: number(not_before)?,
         expires_at: number(expires_at)?,
         dry_run: false,
         controls: Controls {
@@ -456,6 +532,8 @@ pub struct Overview {
     /// State and age in seconds from the newest receipt, if it is still fresh.
     pub observed: Option<(String, i64)>,
     pub open: bool,
+    /// The unanswered command staff may withdraw now.
+    pub withdrawable: Option<String>,
     pub unresolved: bool,
     pub history: Vec<HistoryRow>,
 }
@@ -466,34 +544,49 @@ pub async fn overview(pool: &PgPool, host_id: &str) -> Result<Overview, Error> {
     lock_host(&mut tx, host_id).await?;
     let at = now(&mut tx).await?;
     expire(&mut tx, host_id, at).await?;
-    let latest: Option<(String, i64)> = sqlx::query_as(
+    // Out-of-range times are dropped before the limit, so that one receipt with
+    // a future time cannot hide the reports that follow it.
+    let observed: Option<(String, i64)> = sqlx::query_as(
         "SELECT state,recorded_at FROM admin_host_lifecycle_receipts
-          WHERE host_id=$1 ORDER BY recorded_at DESC,received_at DESC LIMIT 1",
+          WHERE host_id=$1 AND recorded_at BETWEEN $2 AND $3
+          ORDER BY recorded_at DESC,received_at DESC LIMIT 1",
     )
     .bind(host_id)
+    .bind(at - STATE_FRESH_SECONDS)
+    .bind(at + CLOCK_SKEW_SECONDS)
     .fetch_optional(&mut *tx)
-    .await?;
-    let observed = latest.and_then(|(state, recorded_at)| {
-        let age = at.saturating_sub(recorded_at);
-        (-CLOCK_SKEW_SECONDS..=STATE_FRESH_SECONDS)
-            .contains(&age)
-            .then(|| (state, age.max(0)))
-    });
+    .await?
+    .map(|(state, recorded_at): (String, i64)| (state, at.saturating_sub(recorded_at).max(0)));
     let open = open_command(&mut tx, host_id).await?;
     let unresolved = unresolved(&mut tx, host_id).await?;
+    let withdrawable: Option<String> = sqlx::query_scalar(
+        "SELECT command_id FROM admin_host_lifecycle_commands
+          WHERE host_id=$1 AND state='pending' AND expires_at+$2<=$3",
+    )
+    .bind(host_id)
+    .bind(EXECUTION_SECONDS)
+    .bind(at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    // `unanswered` is derived: the lifetime ended and no receipt has come.
     let history = sqlx::query_as(
-        "SELECT c.verb,c.reason,c.requester,c.state,c.requested_at,r.status,r.error
+        "SELECT c.verb,c.reason,c.requester,
+                CASE WHEN c.state='pending' AND c.expires_at<=$2 THEN 'unanswered'
+                     ELSE c.state END AS state,
+                c.requested_at,r.status,r.error
            FROM admin_host_lifecycle_commands c
            LEFT JOIN admin_host_lifecycle_receipts r ON r.command_id=c.command_id
           WHERE c.host_id=$1 ORDER BY c.requested_at DESC,c.command_id DESC LIMIT 20",
     )
     .bind(host_id)
+    .bind(at)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(Overview {
         observed,
         open,
+        withdrawable,
         unresolved,
         history,
     })

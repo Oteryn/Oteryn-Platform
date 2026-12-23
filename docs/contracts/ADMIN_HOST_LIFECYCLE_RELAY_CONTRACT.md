@@ -14,7 +14,7 @@ without transfer or content encoding.
 | Condition | Answer |
 | --- | --- |
 | Facility off | 404 |
-| On, but not testing/pre-production or settings incomplete or invalid | 503 |
+| On, but not testing/pre-production, settings incomplete or invalid, or the relay SAN shared with another purpose | 503 |
 | Another client identity | 401 |
 | Another `host_id` | 403 |
 | Body over the limit | 413 |
@@ -28,14 +28,30 @@ Request, at most 1024 bytes: `{"host_id":"<HostId>"}`.
   supervisor unchanged.
 - 204 with an empty body when there is nothing to do.
 
-The same bytes are returned on every call until a receipt arrives or the command
-expires, so the relay may repeat a delivery; the supervisor is idempotent by
-command id. The sequence and the 120-second lifetime are assigned at the first
-call that collects the command. A request not collected within 120 seconds is
-dropped and consumes no sequence.
+The sequence and the 120-second admission lifetime are assigned at the first
+call that collects the command. `not_before` is set 5 seconds back, so that a
+host clock slightly behind still admits it, but never before the `step_up_at` of
+the envelope; `expires_at` is `not_before` plus 120 seconds. A request not
+collected within 120 seconds is dropped and consumes no sequence.
+
+The same bytes are returned on every call, **also after `expires_at`**, until a
+receipt arrives or staff withdraw the command, so the relay may repeat a
+delivery and can reconcile a lost receipt. The supervisor is idempotent by
+command id: for an identical retry it returns its stored receipt, even after
+expiry, and it never executes a command anew after expiry. While a signed
+command is unanswered, no new command is signed.
 
 Only `status` and `start` are issued, without delegation, approvals, preview or
 dry run. `start` carries the requester's step-up time and the node confirmation.
+
+## Authority at signing
+
+The requester is checked again when the command is signed: the account must
+still be active and verified and hold the panel and host permissions, and the
+configured node must be unchanged. Otherwise the command is withdrawn, audited,
+and nothing is signed. The step-up is not checked again: it is at most 300
+seconds old when `start` is requested, and may therefore be up to 420 seconds
+old at signing.
 
 ## `POST /internal/v1/host-commands/receipts`
 
@@ -52,21 +68,31 @@ Only final statuses are accepted: `succeeded`, `failed`, `rejected`,
 | Unknown or unverifiable signer, expired receipt key, bad signature, malformed document | 400 |
 | Not final, or no signed command with this id, node, sequence and request digest | 422 |
 
-A receipt that arrives after the command expired is still recorded.
+A receipt that arrives after `expires_at`, or after the command was withdrawn,
+is still recorded.
 
 ## Sequence and unknown outcomes
 
 The Platform signs the last consumed sequence plus one. `succeeded`, `failed`,
 `cancelled` and a `rejected` receipt with `replay` mark the sequence consumed;
-other rejections do not. After a signed `start` expires without a receipt the
-Platform refuses another `start` until a later command returns a receipt that is
-not `rejected`.
+other rejections do not.
+
+After `expires_at` without a receipt the command stays open and is shown as
+waiting for the host's answer. A host command may run for up to 330 seconds, so
+staff may withdraw an unanswered command only from `expires_at` plus 330
+seconds. A withdrawal does not consume the sequence: a command the host never
+admitted is refused after expiry, and the next command reuses the number. After
+a signed `start` is withdrawn without a receipt, the Platform refuses another
+`start` until a later command returns a receipt that is not `rejected`.
 
 ## Open points
 
+- A refusal before admission (for example `expired`, `replay` or
+  `out-of-order`) carries no receipt today, because only the supervisor holds
+  the receipt key and it signs none for it. Game should sign these refusals as
+  `rejected` receipts. Until then staff must withdraw such a command, and if the
+  host did consume a sequence whose receipt is permanently lost, the Platform
+  cannot learn it and later commands stay unanswered.
 - ADM-03 defines no way to read the supervisor's last consumed sequence. After a
   Platform restore each `replay` rejection advances the Platform by one only.
-- The relay must also return a signed `rejected` receipt for a command the
-  supervisor refuses before admission; otherwise the command can only expire and
-  the Platform cannot learn that it was not consumed.
 - No receipt test vector or receipt test key is published.

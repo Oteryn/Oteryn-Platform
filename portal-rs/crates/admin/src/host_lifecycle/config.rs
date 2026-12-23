@@ -4,7 +4,7 @@ use super::wire;
 use crate::control::signer::Validity;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use oteryn_internal_api::guard::Identity;
+use oteryn_internal_api::{guard::Identity, identity_config};
 use std::{io::Read, path::Path, sync::Arc};
 
 pub const ENABLED: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED";
@@ -20,6 +20,7 @@ pub const RECEIPT_KEY_ID: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_ID";
 pub const RECEIPT_KEY_NOT_BEFORE: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_BEFORE";
 pub const RECEIPT_KEY_NOT_AFTER: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_AFTER";
 
+const ADMIN_AGENTS: &str = "PORTAL_ADMIN_CONTROL_AGENTS_JSON";
 const ADMIN_SIGNER_KEY_FILE: &str = "PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE";
 
 /// Validated settings. The ops key is used for host commands only.
@@ -58,12 +59,18 @@ impl Config {
             return Self::Disabled;
         }
         if !oteryn_core::restricted_environment(lookup) {
-            return Self::Refused;
+            return Self::refused("environment");
         }
         match Settings::from_lookup(lookup) {
-            Some(settings) => Self::Ready(Arc::new(settings)),
-            None => Self::Refused,
+            Ok(settings) => Self::Ready(Arc::new(settings)),
+            Err(category) => Self::refused(category),
         }
+    }
+
+    /// `category` names the group of settings at fault, never a value.
+    fn refused(category: &'static str) -> Self {
+        tracing::warn!(category, "host lifecycle refused because of its settings");
+        Self::Refused
     }
 
     pub fn ready(&self) -> Option<&Settings> {
@@ -75,51 +82,98 @@ impl Config {
 }
 
 impl Settings {
-    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
-        let id = |key: &str| lookup(key).filter(|value| wire::valid_id(value));
-        let validity = |from: &str, until: &str| -> Option<Validity> {
-            let validity = Validity {
-                not_before: lookup(from)?.parse().ok()?,
-                not_after: lookup(until)?.parse().ok()?,
-            };
-            (validity.not_before < validity.not_after).then_some(validity)
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, &'static str> {
+        let id = |key: &str, category: &'static str| {
+            lookup(key)
+                .filter(|value| wire::valid_id(value))
+                .ok_or(category)
         };
-        let relay = Identity::dns_san(&lookup(RELAY_SAN)?).ok()?;
-        let path = lookup(OPS_KEY_FILE)?;
-        let ops_key = load_seed(OPS_KEY_FILE, &path)?;
-        let ops_key_id = id(OPS_KEY_ID)?;
+        let validity =
+            |from: &str, until: &str, category: &'static str| -> Result<Validity, &'static str> {
+                let time = |key: &str| -> Option<i64> { lookup(key)?.parse().ok() };
+                let validity = Validity {
+                    not_before: time(from).ok_or(category)?,
+                    not_after: time(until).ok_or(category)?,
+                };
+                (validity.not_before < validity.not_after)
+                    .then_some(validity)
+                    .ok_or(category)
+            };
+        let relay = lookup(RELAY_SAN)
+            .and_then(|san| Identity::dns_san(&san).ok())
+            .ok_or("relay_identity")?;
+        if shared_identity(lookup, &relay) {
+            return Err("relay_identity_shared");
+        }
+        let path = lookup(OPS_KEY_FILE).ok_or("ops_key")?;
+        let ops_key = load_seed(OPS_KEY_FILE, &path).ok_or("ops_key")?;
+        let ops_key_id = id(OPS_KEY_ID, "ops_key_id")?;
         // Purpose separation from the admin-control request signer.
         if ops_key_id.starts_with("platform-admin-signer") {
-            return None;
+            return Err("ops_key_purpose");
         }
         if let Some(admin) = lookup(ADMIN_SIGNER_KEY_FILE)
             && (admin == path
-                || load_seed(ADMIN_SIGNER_KEY_FILE, &admin)?.verifying_key()
+                || load_seed(ADMIN_SIGNER_KEY_FILE, &admin)
+                    .ok_or("ops_key_purpose")?
+                    .verifying_key()
                     == ops_key.verifying_key())
         {
-            return None;
+            return Err("ops_key_purpose");
         }
-        let receipt_bytes: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(lookup(RECEIPT_PUBLIC_KEY)?)
-            .ok()?
-            .try_into()
-            .ok()?;
-        let receipt_key = VerifyingKey::from_bytes(&receipt_bytes).ok()?;
-        if receipt_key.is_weak() || receipt_key == ops_key.verifying_key() {
-            return None;
-        }
-        Some(Self {
-            host_id: id(HOST_ID)?,
-            node_id: id(NODE_ID)?,
+        let receipt_key = lookup(RECEIPT_PUBLIC_KEY)
+            .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
+            .filter(|key| !key.is_weak() && *key != ops_key.verifying_key())
+            .ok_or("receipt_key")?;
+        Ok(Self {
+            host_id: id(HOST_ID, "host_id")?,
+            node_id: id(NODE_ID, "node_id")?,
             relay,
             ops_key,
             ops_key_id,
-            ops_validity: validity(OPS_KEY_NOT_BEFORE, OPS_KEY_NOT_AFTER)?,
+            ops_validity: validity(OPS_KEY_NOT_BEFORE, OPS_KEY_NOT_AFTER, "ops_key_validity")?,
             receipt_key,
-            receipt_key_id: id(RECEIPT_KEY_ID)?,
-            receipt_validity: validity(RECEIPT_KEY_NOT_BEFORE, RECEIPT_KEY_NOT_AFTER)?,
+            receipt_key_id: id(RECEIPT_KEY_ID, "receipt_key_id")?,
+            receipt_validity: validity(
+                RECEIPT_KEY_NOT_BEFORE,
+                RECEIPT_KEY_NOT_AFTER,
+                "receipt_key_validity",
+            )?,
         })
     }
+}
+
+/// Whether another purpose on the internal listener names the relay's identity.
+fn shared_identity(lookup: &dyn Fn(&str) -> Option<String>, relay: &Identity) -> bool {
+    let same = |san: &str| Identity::san(san).is_ok_and(|other| other == *relay);
+    let locator_enabled = identity_config::locator_enabled(lookup);
+    let other_setting = identity_config::keys()
+        .filter(|key| *key != RELAY_SAN)
+        .any(|key| {
+            let Some((shape, raw)) = identity_config::shape(key, locator_enabled).zip(lookup(key))
+            else {
+                return false;
+            };
+            match shape {
+                identity_config::Shape::Single => same(&raw),
+                identity_config::Shape::Map => {
+                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+                        .is_ok_and(|members| members.keys().any(|san| same(san)))
+                }
+            }
+        });
+    other_setting
+        || lookup(ADMIN_AGENTS)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .is_some_and(|agents| {
+                agents.as_array().is_some_and(|agents| {
+                    agents
+                        .iter()
+                        .any(|agent| agent["identity"]["san"].as_str().is_some_and(same))
+                })
+            })
 }
 
 /// A raw 32-byte Ed25519 seed in an owner-only file.

@@ -900,7 +900,21 @@
       ]
     },
     {
-      "source": "templates/admin/host_lifecycle.html:25",
+      "source": "templates/admin/host_lifecycle.html:26",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/host",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "verb",
+        "command_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/host_lifecycle.html:34",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/host",
       "actionVariants": [],
@@ -914,7 +928,7 @@
       ]
     },
     {
-      "source": "templates/admin/host_lifecycle.html:37",
+      "source": "templates/admin/host_lifecycle.html:46",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/host",
       "actionVariants": [],
@@ -929,7 +943,7 @@
       ]
     },
     {
-      "source": "templates/admin/host_lifecycle.html:49",
+      "source": "templates/admin/host_lifecycle.html:58",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/host/step-up",
       "actionVariants": [],
@@ -7986,7 +8000,7 @@
       "route": "/{lang}/admin/console/host",
       "sources": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:62",
+          "source": "crates/admin/src/console/host_lifecycle.rs:65",
           "handler": "submit"
         }
       ]
@@ -7996,7 +8010,7 @@
       "route": "/{lang}/admin/console/host/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:63",
+          "source": "crates/admin/src/console/host_lifecycle.rs:66",
           "handler": "step_up"
         }
       ]
