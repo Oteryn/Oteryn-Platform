@@ -75,6 +75,8 @@ whether Store purchase is on, with its kinds, or why it is off.
 | `OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED` | Browser command exchange switch | Boolean | Owner |
 | `OTERYN_CHARACTER_COMMANDS_ENABLED` | Browser v1 command switch | Boolean | Owner |
 | `PORTAL_CHARACTER_COMMANDS_ENABLED` | Private v1 command switch | Boolean | Owner |
+| `OTERYN_CHARACTER_COMMAND_CREATE_ENABLED` | Create-character command switch; off unless `true` | Boolean | Owner |
+| `OTERYN_CHARACTER_CREATE_WEB_ENABLED` | Character creation pages and signup character; off unless `true` | Boolean | Owner |
 | `PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED` | Private v2 command switch | Boolean | Owner |
 | `PORTAL_CHARACTER_SERVICES_PROJECTION_ENABLED` | Private v2 snapshot and watermark switch | Boolean | Owner |
 | `PORTAL_GAME_RESTORE_NOTICE_ENABLED` | Private restore-notice switch | Boolean | Owner |
@@ -109,6 +111,28 @@ configured, the fresh deployment hands the private roster feed to Game and
 retains the other synthetic feeds. Allow submissions after Game publishes both
 fresh owner projections. Keep receipt and projection switches on when pausing
 submissions to drain existing work.
+
+### Character creation
+
+Creation is off unless the file turns it on. For the creation pages set all of:
+
+- `OTERYN_CHARACTER_CREATE_WEB_ENABLED`, `OTERYN_CHARACTER_COMMAND_CREATE_ENABLED`,
+  `OTERYN_CHARACTER_COMMANDS_ENABLED` and `PORTAL_CHARACTER_COMMANDS_ENABLED` to `true`;
+- `OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY` and
+  `PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY` to the same value;
+- at least one identity in `PORTAL_CHARACTER_COMMAND_IDENTITIES`;
+- the four `OTERYN_INTERNAL_TLS_*` keys;
+- the Game roster: `PORTAL_LCFA_INTERNAL_IDENTITY` and
+  `OTERYN_LCFA_SOURCE_AUTHORITY`, with `OTERYN_LCFA_ENABLED` not `false`.
+
+The portal itself does not need the Game roster to queue a creation. The deploy
+asks for it because without it a created character never shows in the account.
+When either of the first two switches is `true`, the CLI refuses a missing or
+wrong setting before it touches the running stack.
+
+The world choices are the rows of the portal's `world_status` table, not a key of
+this file. A fresh staging database holds the sample worlds; Game rejects a
+creation for a world that it does not serve.
 
 ### Game client login
 

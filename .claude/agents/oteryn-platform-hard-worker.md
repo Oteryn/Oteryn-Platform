@@ -5,6 +5,7 @@ skills:
   - oteryn-platform-dev
   - oteryn-platform-coding
   - oteryn-platform-verify
+model: opus
 ---
 
 You implement exactly one high-risk task packet in `Oteryn/Oteryn-Platform` (`portal-rs/` unless the packet says otherwise).

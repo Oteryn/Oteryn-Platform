@@ -34,6 +34,10 @@ REVISION = 'org.opencontainers.image.revision'
 # Labels are part of the image config, so the image ID covers both values.
 RECIPE = 'com.oteryn.staging.recipe-sha256'
 BUILD_EVIDENCE = 'runtime-image.json'
+# The only value host.json may give portal_image.
+PORTAL_IMAGE = 'ghcr.io/oteryn/oteryn-full-stack-portal'
+PORTAL_IMAGE_STATUS = 'portal-image-status'
+PULL_TIMEOUT = 1800
 PLAYWRIGHT_VERSION = '1.58.2'
 CARGO_REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
 # Match the temporary upstream TOML parser fix pinned in portal-rs/Cargo.toml.
@@ -113,6 +117,8 @@ DATABASE_KEYS = 'database-keys.json'
 # Records the installation: pending until every first-install seed has run.
 DATABASE_STATE = 'database-state.json'
 DUMPS = 'dumps'
+# Exists while a kept database may hold part of a newer schema.
+MIGRATION_UNFINISHED = 'migration-unfinished'
 MIGRATE_TIMEOUT = 7200
 DUMPS_KEPT = 7
 DUMP_MARGIN = 2 * 1024**3
@@ -206,6 +212,7 @@ CHARACTER_KEYS = frozenset((
     'OTERYN_LCFA_SOURCE_AUTHORITY', 'PORTAL_LCFA_INTERNAL_IDENTITY',
     'PORTAL_CHARACTER_COMMAND_IDENTITIES', 'PORTAL_CHARACTER_SERVICES_IDENTITY',
     'PORTAL_GAME_RESTORE_NOTICE_IDENTITY', CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES,
+    'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED',
     'PORTAL_OAUTH_CONFIG', 'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
     'PORTAL_NATIVE_PROTOCOL3_ENABLED', 'PORTAL_GAME_TICKETS_ENABLED',
     'PORTAL_NATIVE_ADMISSIONS_ENABLED', 'PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED',
@@ -568,22 +575,62 @@ def verify_build(directory, sha):
     """Refuse unless the serving tag still names the image this deploy built."""
     try:
         evidence = json.loads((directory / BUILD_EVIDENCE).read_text())
-        recipe = recipe_digest()
+        # A published image was not built from this host's recipe.
+        published = isinstance(evidence, dict) and evidence.get('source') == PORTAL_IMAGE
+        recipe = None if published else recipe_digest()
     except (OSError, ValueError):
         raise Refusal('staging build evidence is missing or unreadable') from None
     try:
         info = verify_image(image_tag(sha), sha)
-        image = {'source_sha': sha, 'recipe_sha256': info['Config']['Labels'].get(RECIPE),
-                 'image_id': info['Id']}
+        origin = ({'source': PORTAL_IMAGE, 'repo_digest': evidence.get('repo_digest')} if published
+                  else {'recipe_sha256': info['Config']['Labels'].get(RECIPE)})
+        image = {'source_sha': sha, **origin, 'image_id': info['Id']}
     except Refusal:
         raise
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raise Refusal('staging image could not be inspected') from None
-    if image != evidence or image['recipe_sha256'] != recipe:
+    if image != evidence or not published and image['recipe_sha256'] != recipe:
         raise Refusal('staging image differs from its build evidence')
 
 
+def use_published_image(repository, sha):
+    """Serves the published image of sha. False when there is none to check."""
+    run_directory = ROOT / 'run' / sha
+    reference = f'{repository}:{sha}'
+    try:
+        pulled = run(['docker', 'pull', reference], check=False, timeout=PULL_TIMEOUT).returncode == 0
+    except subprocess.TimeoutExpired:
+        pulled = False
+    # An operator who is logged in to the registry can have pulled it earlier.
+    found = run(['docker', 'image', 'inspect', reference], check=False, output=True)
+    if found.returncode:
+        write(run_directory / PORTAL_IMAGE_STATUS,
+              'Published portal image unavailable, building on this host\n')
+        return False
+    info, = json.loads(found.stdout)
+    if (info['Os'] != 'linux' or info['Architecture'] != host_architecture()
+            or (info['Config']['Labels'] or {}).get(REVISION) != sha):
+        raise Refusal('published portal image provenance differs')
+    try:
+        check_image(info['Id'])
+    except subprocess.SubprocessError:
+        raise Refusal('published portal image failed check-image') from None
+    run(['docker', 'tag', info['Id'], image_tag(sha)])
+    digest = next((item for item in info.get('RepoDigests') or []
+                   if item.startswith(f'{repository}@sha256:')), None)
+    write(run_directory / BUILD_EVIDENCE, json.dumps(
+        {'source_sha': sha, 'source': repository, 'repo_digest': digest, 'image_id': info['Id']}) + '\n')
+    local = '' if pulled else ' (pull failed, local copy used)'
+    write(run_directory / PORTAL_IMAGE_STATUS, f'Portal image taken from {repository}{local}\n')
+    return True
+
+
 def build(directory, sha, target):
+    if target == 'runtime':
+        (ROOT / 'run' / sha / PORTAL_IMAGE_STATUS).unlink(missing_ok=True)
+        repository = host_portal_image()
+        if repository and use_published_image(repository, sha):
+            return
     portal = directory / 'portal-rs'
     image = image_tag(sha, target)
     recipe = recipe_digest()
@@ -952,6 +999,48 @@ def character_identities(values):
                 yield key, identity
 
 
+def require_distinct_identities(values):
+    # One wrong or shared identity switches off every internal route.
+    seen = {}
+    for key, identity in character_identities(values):
+        if not valid_dns_san(identity):
+            raise Refusal(f'character-services.env: each identity in {key} must be one DNS name')
+        if identity.lower() in seen:
+            raise Refusal(f'character-services.env: {key} repeats an identity of {seen[identity.lower()]}')
+        seen[identity.lower()] = key
+
+
+def require_character_creation(values):
+    """Refuses creation switches that portal-rs would silently leave unavailable."""
+    create, web = 'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED'
+    for key in (create, web):
+        if values.get(key, 'false') not in ('true', 'false'):
+            raise Refusal(f'character-services.env: {key} must be true or false')
+    if 'true' not in (values.get(create), values.get(web)):
+        return
+    authorities = ('OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY',
+                   'PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY')
+    require_character_keys(values, (
+        *authorities, COMMAND_IDENTITIES, CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES,
+        'PORTAL_LCFA_INTERNAL_IDENTITY', 'OTERYN_LCFA_SOURCE_AUTHORITY'))
+    switches = ['OTERYN_CHARACTER_COMMANDS_ENABLED', 'PORTAL_CHARACTER_COMMANDS_ENABLED']
+    if values.get(web) == 'true':
+        switches.append(create)
+    for key in switches:
+        if values.get(key) != 'true':
+            raise Refusal(f'character-services.env: {key} must be on for character creation')
+    if values.get('OTERYN_LCFA_ENABLED', 'true') != 'true':
+        raise Refusal('character-services.env: OTERYN_LCFA_ENABLED must be on for character creation')
+    for key in authorities:
+        if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[key]):
+            raise Refusal(f'character-services.env: invalid value for {key}')
+    if values[authorities[0]] != values[authorities[1]]:
+        raise Refusal(f'character-services.env: {authorities[0]} and {authorities[1]} must be equal')
+    require_distinct_identities(values)
+    if not json.loads(values[COMMAND_IDENTITIES]):
+        raise Refusal(f'character-services.env: {COMMAND_IDENTITIES} needs at least one identity')
+
+
 def store_kinds(values):
     if STORE_KINDS not in values:
         return STORE_DEFAULT_KINDS
@@ -1021,14 +1110,7 @@ def store_profile(values):
         require_character_keys(values, ('PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY',))
     if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[STORE_AUTHORITY]):
         raise Refusal(f'character-services.env: invalid value for {STORE_AUTHORITY}')
-    # One wrong or shared identity switches off every internal route.
-    seen = {}
-    for key, identity in character_identities(values):
-        if not valid_dns_san(identity):
-            raise Refusal(f'character-services.env: each identity in {key} must be one DNS name')
-        if identity.lower() in seen:
-            raise Refusal(f'character-services.env: {key} repeats an identity of {seen[identity.lower()]}')
-        seen[identity.lower()] = key
+    require_distinct_identities(values)
     kinds = store_kinds(values)
     catalogue = store_catalogue()
     status = (f'Store purchase on: {", ".join(kinds)}' if catalogue is not None
@@ -1067,19 +1149,33 @@ def random_hex_key():
     return hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest()
 
 
-def host_settings():
-    """Returns (keep_database, limits, edge, tunnel) from the optional host file."""
+def read_host_file():
+    """Returns the settings of the optional host file, empty when it is absent."""
     content = root_file(
         HOST_FILE, 64 * 1024,
         f'{HOST_FILE} must be a root-owned regular file of 1 byte to 64 KiB, writable by root only')
     if content is None:
-        return False, {}, False, False
+        return {}
     try:
         settings = json.loads(content, object_pairs_hook=distinct_members)
     except (ValueError, RecursionError):
         settings = None
-    if not isinstance(settings, dict) or settings.keys() - {'keep_database', 'limits', 'edge', 'tunnel'}:
-        raise Refusal(f'{HOST_FILE} must be a JSON object with only keep_database, limits, edge and tunnel')
+    if not isinstance(settings, dict) or settings.keys() - {
+            'keep_database', 'limits', 'edge', 'tunnel', 'portal_image'}:
+        raise Refusal(f'{HOST_FILE} must be a JSON object with only keep_database, limits, edge, '
+                      'tunnel and portal_image')
+    if settings.get('portal_image', PORTAL_IMAGE) != PORTAL_IMAGE:
+        raise Refusal(f'{HOST_FILE}: portal_image can only be "{PORTAL_IMAGE}"')
+    return settings
+
+
+def host_portal_image():
+    return read_host_file().get('portal_image')
+
+
+def host_settings():
+    """Returns (keep_database, limits, edge, tunnel) from the optional host file."""
+    settings = read_host_file()
     keep = settings.get('keep_database', False)
     if not isinstance(keep, bool):
         raise Refusal(f'{HOST_FILE}: keep_database must be true or false')
@@ -1229,6 +1325,7 @@ def configure(directory, sha):
         raise Refusal('test-accounts.json is missing for the kept database')
     character = character_services_environment()
     listener = character_compose(character)
+    require_character_creation(character)
     if edge:
         edge_attachment(character, listener)
     if tunnel:
@@ -1622,7 +1719,8 @@ def dump_database(directory, sha):
             compose(directory, 'exec', '-T', 'postgres', 'pg_restore', '--list',
                     stdin=stream, timeout=600)
         stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
-        os.replace(temporary, dumps / f'{stamp}-{sha[:8]}.dump')
+        partial = '-partial' if (ROOT / MIGRATION_UNFINISHED).exists() else ''
+        os.replace(temporary, dumps / f'{stamp}-{sha[:8]}{partial}.dump')
         sync_directory(dumps)
     except (OSError, subprocess.SubprocessError):
         Path(temporary).unlink(missing_ok=True)
@@ -1674,10 +1772,15 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     receipt.unlink(missing_ok=True)
     install_tls(directory, smtp_password)
     compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'postgres', 'mail')
+    unfinished = ROOT / MIGRATION_UNFINISHED
     if installed:
         dump_database(directory, installed['sha'])
+        write(unfinished, f'{sha}\n')
+        sync_directory(ROOT)
         migrate_kept_database(directory)
         write_database_state('complete', sha, installed['catalogue'])
+    # A fresh volume has nothing left over from an earlier migration.
+    unfinished.unlink(missing_ok=True)
     oneoff = ('run', '--rm', '--no-deps', '-T', 'portal')
     if not installed:
         compose(directory, *oneoff, 'migrate')
@@ -2039,6 +2142,10 @@ def retain(sha):
             if run(['docker', 'image', 'inspect', image], check=False).returncode == 0:
                 verify_image(image, old)
                 run(['docker', 'image', 'rm', '--no-prune', image])
+        if PORTAL_IMAGE in optional_text(directory / BUILD_EVIDENCE):
+            image = f'{PORTAL_IMAGE}:{old}'
+            if run(['docker', 'image', 'inspect', image], check=False).returncode == 0:
+                run(['docker', 'image', 'rm', '--no-prune', image])
         checkout = ROOT / 'src' / old
         if checkout.exists():
             shutil.rmtree(checkout)
@@ -2110,7 +2217,10 @@ def deploy(directory, sha, spec, crates, lock, attempt=None):
         require_capacity()
         production_idle()
         progress(directory, sha, 'building runtime', attempt)
-        build(checkout, sha, 'runtime')
+        try:
+            build(checkout, sha, 'runtime')
+        finally:
+            summary.extend(optional_text(directory / PORTAL_IMAGE_STATUS).splitlines())
         if spec != DEPLOY_ONLY:
             build_browser(directory, checkout, sha, crates, attempt)
             progress(directory, sha, 'checking browser provenance', attempt)

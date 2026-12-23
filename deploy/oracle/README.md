@@ -1501,13 +1501,31 @@ key. Keep the host's address out of this repository.
 3. Write `https://test.oteryn.com` to `/opt/oteryn-staging/public-origin` and
    `https://test-staff.oteryn.com` to `/opt/oteryn-staging/admin-origin`. In the tunnel
    whose `cloudflared` runs on this host, add a rule with the target above for each
-   tunnel name, before any rule without a host name. Keep the public Host header and
+   tunnel name, before any rule without a host name. The tunnel rules of this host are
+   changed in Cloudflare, not in a local configuration file. Keep the public Host header and
    the visitor IP header, leave Pseudo IPv4's overwrite mode off, and put the staff
    name behind Cloudflare Access. Do not create `tunnel-token`. The `Caddyfile` does
    not see these requests, so its path rules do not apply: `/metrics` and `/release/*`
    must be blocked in the tunnel. For each of the three names, put a rule with the path
    `^/(metrics|release)(/|$)` and the service `http_status:404` before the name's own
    rule.
+
+   Before the deploy of step 6, check the tunnel names without signing in:
+
+   ```sh
+   for url in https://test-staff.oteryn.com/ https://test.oteryn.com/metrics \
+              https://test.oteryn.com/release/worker; do
+     curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' "$url"
+   done
+   ```
+
+   The first must be Cloudflare Access: a 302 to `<team>.cloudflareaccess.com`, or its
+   403. On any other answer, a 502 too, remove that tunnel rule until Access covers the name.
+   The other two must be 404. `/release/worker` decides whether the blocking rule works:
+   `/metrics` is 404 without the token anyway. Any other answer means that the rule is
+   missing; before the first deploy that is a 502. Check `test-api.oteryn.com` the same
+   way when it is used.
+
 4. Create the character-services files, from the reviewed checkout. Each Game purpose
    has its own identity:
 
@@ -1611,19 +1629,6 @@ key. Keep the host's address out of this repository.
      then echo "ok     $name"; else echo "FAILED $name"; fi
    done
    ```
-
-   Then check the tunnel names without signing in:
-
-   ```sh
-   for url in https://test-staff.oteryn.com/ https://test.oteryn.com/metrics \
-              https://test.oteryn.com/release/worker; do
-     curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' "$url"
-   done
-   ```
-
-   The first must be Cloudflare Access: a 302 to `<team>.cloudflareaccess.com`, or its
-   403. If the portal answers, remove that tunnel rule until Access covers the name.
-   The other two must be 404; check `test-api.oteryn.com` the same way when it is used.
 
 ### Identities, authorities and the edge
 
@@ -1795,6 +1800,26 @@ which have no memory limit. Browser qualification needs up to 7 GB more, so pref
 the default 128 MB of shared buffers fits, and the rest of the limit serves as page
 cache. `limits` changes only the serving stack.
 
+### The published portal image
+
+`"portal_image": "ghcr.io/oteryn/oteryn-full-stack-portal"` in `host.json` makes a
+deploy of `<sha>` first pull `<that name>:<sha>` instead of building the portal. No
+other value is accepted. The image must carry the label
+`org.opencontainers.image.revision=<sha>`, be a Linux image for the Docker host's
+architecture and pass `check-image`; otherwise the deploy is refused before anything is
+stopped. When there is no image to check, the deploy builds on the host. The
+deployment summary says which happened.
+
+The deploy uses its own Docker configuration in `/opt/oteryn-staging/docker`, not the
+login of a user. A logged-in user can pull the image first, and the deploy then uses
+that local image after the same checks:
+
+```sh
+docker pull ghcr.io/oteryn/oteryn-full-stack-portal:<full-sha>
+```
+
+The browser and PostgreSQL test images of a qualification are still built on the host.
+
 ### Keeping the database
 
 With `keep_database`, a deploy keeps the `data` volume and replaces the others. Turn
@@ -1821,10 +1846,11 @@ Before migrations, each later deploy writes a checked `pg_dump -Fc` to
 build that last migrated that database. A failed dump stops the deploy before any
 migration; the old stack is already down then, and the database is untouched. The
 migration may take two hours; after that its container is removed and the deploy fails.
-After a failed migration the next dump keeps the older build's name but can hold part
-of the newer schema, so go back with the dump from before that failure. The
-last seven dumps stay. Every retry of a deploy adds one, so copy a dump you may need
-to another place first. The deploy refuses before the teardown when the disk has less
+After a failed migration the next dumps keep the older build's name but can hold part
+of the newer schema. They end in `-partial.dump` until a migration succeeds; go back
+with the newest dump without that mark. The last seven dumps stay, partial ones
+included. Every retry of a deploy adds one, so copy a dump you may need to another
+place first. The deploy refuses before the teardown when the disk has less
 free space than the size of the volume plus 2 GB.
 
 ### Going back to the previous build
@@ -1832,17 +1858,21 @@ free space than the size of the volume plus 2 GB.
 An older image does not undo a migration, and it refuses a newer schema. Going back
 means restoring the dump that was taken before the newer build, and loses everything
 written since. The older SHA must again be the head of a `codex/*` or `staging/*`
-branch. The commands below erase the current database:
+branch. The commands below erase the current database. Before `dropdb`, check that
+`$dump` names an existing file without `-partial` and keep a copy of it elsewhere:
 
 ```sh
 cd /opt/oteryn-staging
 dump=dumps/<UTC time>-<build>.dump
+test -s "$dump" && docker exec -i oteryn-staging-postgres-1 pg_restore --list < "$dump" >/dev/null
 docker stop oteryn-staging-portal-1 oteryn-staging-portal-public-1 \
   oteryn-staging-worker-1 oteryn-staging-sample-feed-1
+# Warning: this erases the database. Stop here if a command above failed.
 docker exec oteryn-staging-postgres-1 dropdb -U portal --force portal_e2e_staging
 docker exec oteryn-staging-postgres-1 createdb -U portal portal_e2e_staging
 docker exec -i oteryn-staging-postgres-1 pg_restore -U portal -d portal_e2e_staging \
   --exit-on-error --single-transaction < "$dump"
+rm -f migration-unfinished
 python3 staging-deploy.py deploy <older full-sha> --deploy-only
 ```
 
