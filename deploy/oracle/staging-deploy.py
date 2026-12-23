@@ -22,6 +22,7 @@ import tempfile
 import time
 import tomllib
 import urllib.request
+import uuid
 
 from portal_assets import STATIC_PATHS
 
@@ -127,7 +128,10 @@ MAIL_TLS_RECEIPT = 'mail-tls-renewed'
 # Features this stack cannot finish stay off:
 # - Bazaar needs its own Game peer, keys and fence files.
 # - The Store refuses services with coin maturity or coin operation
-#   authorization on. Sandbox refunds and staff commerce need coin maturity.
+#   authorization on. Coin refunds need coin maturity, so refunds stay off;
+#   the other staff commerce actions do not read it.
+# - Game login history and the collection journal read need the Game progress
+#   feed, and analytics ingest needs its Game peer.
 # - Sex change is sold through the Store, not as a free portal service.
 OFF = (
     'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
@@ -135,9 +139,9 @@ OFF = (
     'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED',
     'OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED', 'PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY',
     'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED', 'OTERYN_COINS_V2_WIRE',
-    'OTERYN_STORE_ENABLED', 'OTERYN_REFUNDS_ENABLED',
-    'OTERYN_ADMIN_COMMERCE', 'OTERYN_BAZAAR_ENABLED', 'OTERYN_BAZAAR_MODERATION', 'OTERYN_BAZAAR_PROFILES',
-    'OTERYN_BAZAAR_PROMOTIONS', 'OTERYN_GAME_WORLD_EVENT_GUILD_SEASON',
+    'OTERYN_REFUNDS_ENABLED', 'OTERYN_COLLECTION_JOURNAL_READ_ENABLED',
+    'OTERYN_ADMIN_ANALYTICS_INGEST', 'OTERYN_BAZAAR_ENABLED', 'OTERYN_BAZAAR_MODERATION', 'OTERYN_BAZAAR_PROFILES',
+    'OTERYN_BAZAAR_PROMOTIONS',
     'OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED', 'PORTAL_GAME_RESTORE_NOTICE_ENABLED',
     'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED', 'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED',
     'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED',
@@ -228,6 +232,60 @@ CHARACTER_KEYS = frozenset((
     'OTERYN_NATIVE_TLS_MAX_CONNECTIONS',
     *STORE_GAME_KEYS, STORE_KINDS,
 ))
+# Real data from Game over mTLS (host.json "sample_data": false). Every key is
+# optional; the flags are off unless the host file or PUBLIC_FLAGS turns them on.
+PROJECTIONS_ENABLED = 'PORTAL_PUBLIC_PROJECTIONS_ENABLED'
+PROJECTIONS_AUTHORITY = 'PORTAL_PUBLIC_PROJECTIONS_AUTHORITY'
+PROJECTIONS_SAN = 'PORTAL_PUBLIC_PROJECTIONS_SAN'
+PROJECTIONS_RATE = 'PORTAL_PUBLIC_PROJECTIONS_REQUESTS_PER_MINUTE'
+WORLD_DAILY_WORLDS = 'PORTAL_WORLD_DAILY_WORLDS'
+PROJECTION_INGEST_FLAGS = (
+    'PORTAL_DEATHS_V2_INGEST_ENABLED', 'PORTAL_GUILDS_INGEST_ENABLED', 'PORTAL_HOUSES_INGEST_ENABLED',
+    'PORTAL_G4_SKILLS_INGEST_ENABLED', 'PORTAL_G4_ACHIEVEMENTS_INGEST_ENABLED',
+    'PORTAL_G4_EQUIPMENT_INGEST_ENABLED', 'PORTAL_G4_OUTFIT_INGEST_ENABLED',
+    'PORTAL_WORLD_DAILY_INGEST_ENABLED', 'PORTAL_STATS_WORLD_TOTALS_ENABLED',
+    'PORTAL_STATS_ONLINE_INTERVALS_ENABLED',
+)
+PROJECTION_SERVING_FLAGS = (
+    PROJECTIONS_ENABLED, 'PORTAL_GUILDS_ENABLED', 'PORTAL_HOUSES_SERVING_ENABLED',
+    'PORTAL_G4_SKILLS_SERVING_ENABLED', 'PORTAL_G4_ACHIEVEMENTS_SERVING_ENABLED',
+    'PORTAL_G4_EQUIPMENT_SERVING_ENABLED', 'PORTAL_G4_OUTFIT_SERVING_ENABLED',
+    'PORTAL_G4_PUBLIC_SERVING_QUALIFIED', 'PORTAL_WORLD_DAILY_PUBLIC_ENABLED',
+    'PORTAL_STATS_WATCHES_ENABLED', 'PORTAL_STATS_WATCHES_G4_QUALIFIED',
+)
+PROJECTION_KEYS = (PROJECTIONS_AUTHORITY, PROJECTIONS_SAN, PROJECTIONS_RATE, WORLD_DAILY_WORLDS,
+                   *PROJECTION_INGEST_FLAGS, *PROJECTION_SERVING_FLAGS)
+# World catalogue push. These keys reach only portal-public, which serves the
+# /internal routes to Game.
+CATALOG_PUSH = 'OTERYN_WORLD_CATALOG_PUSH_ENABLED'
+CATALOG_PUBLISHERS = 'OTERYN_WORLD_CATALOG_PUBLISHERS'
+CATALOG_PRIMARY = 'OTERYN_WORLD_CATALOG_PRIMARY_WORLD'
+CATALOG_MAX_BYTES = 'OTERYN_WORLD_CATALOG_PUSH_MAX_BYTES'
+CATALOG_UNALLOCATED = 'OTERYN_WORLD_CATALOG_PUSH_ALLOW_UNALLOCATED_EPOCH'
+CATALOG_KEYS = (CATALOG_PUSH, CATALOG_PUBLISHERS, CATALOG_PRIMARY, CATALOG_MAX_BYTES, CATALOG_UNALLOCATED)
+# Set for portal-public with an enabled push; without it no publication is shown.
+CATALOG_PUBLICATION = 'OTERYN_WORLD_CATALOG_PUBLICATION_ENABLED'
+CATALOG_MAX_LIMIT = 268435456
+CHARACTER_KEYS |= frozenset((*PROJECTION_KEYS, *CATALOG_KEYS))
+# The authority of staging-sample-data.sql and the ids of its worlds.
+SAMPLE_AUTHORITY = 'staging-sample'
+SAMPLE_WORLD_PREFIX = '019a0000-0000-7001-8000-'
+# Marks a prepared stack that serves real data only.
+REAL_DATA = 'real-data'
+# Admin-agent transport (ADMIN_CONTROL.md). These keys reach only the services
+# that use them, never the portal.env that every service shares.
+ADMIN_CONTROL = 'PORTAL_ADMIN_CONTROL_ENABLED'
+ADMIN_AGENTS = 'PORTAL_ADMIN_CONTROL_AGENTS_JSON'
+ADMIN_OPERATIONS = 'PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS'
+ADMIN_CATALOG_READS = 'PORTAL_ADMIN_CONTROL_CATALOG_READS'
+ADMIN_LOST_AFTER = 'PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS'
+ADMIN_SIGNER_FILE = 'PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE'
+ADMIN_SIGNER_ID = 'PORTAL_ADMIN_CONTROL_SIGNER_KEY_ID'
+ADMIN_SIGNER_NOT_BEFORE = 'PORTAL_ADMIN_CONTROL_SIGNER_NOT_BEFORE'
+ADMIN_SIGNER_NOT_AFTER = 'PORTAL_ADMIN_CONTROL_SIGNER_NOT_AFTER'
+ADMIN_CONTROL_KEYS = (ADMIN_CONTROL, ADMIN_AGENTS, ADMIN_OPERATIONS, ADMIN_CATALOG_READS,
+                      ADMIN_SIGNER_FILE, ADMIN_SIGNER_ID, ADMIN_SIGNER_NOT_BEFORE,
+                      ADMIN_SIGNER_NOT_AFTER, ADMIN_LOST_AFTER)
 # The deployed staging profile keeps the read-only public features. Sales run
 # on SANDBOX_SALES_FLAGS; the Game side comes only from the host file.
 PUBLIC_FLAGS = (
@@ -259,6 +317,32 @@ ADMIN_FLAGS = (
     'OTERYN_ADMIN_PANEL', 'OTERYN_ADMIN_PLAYERS', 'OTERYN_ADMIN_PLAYER_CHARACTERS',
     'OTERYN_ADMIN_CONSOLE', 'OTERYN_ADMIN_CONTROL', 'OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED',
 )
+# Finished features that need no Game side, switched on for a test host only
+# (owner decision). A host that also holds production state gets them as false.
+TEST_HOST_FLAGS = (
+    'OTERYN_ACCOUNT_CONSENTS_ENABLED', 'OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED',
+    # The device page appears only once the host file also turns on
+    # OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED.
+    'OTERYN_PANEL_NATIVE_DEVICES_ENABLED', 'OTERYN_PANEL_STORE_ORDERS_ENABLED',
+    'PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED', 'OTERYN_PLAYERDATA_JOURNAL_EXPORT_ENABLED',
+    'PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED',
+)
+# The same for staff; like ADMIN_FLAGS they stay off without a staff host.
+TEST_HOST_ADMIN_FLAGS = (
+    'OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED', 'OTERYN_ADMIN_PRIVILEGED_GRANTS',
+    # Analytics shows its unavailable state while ingest is off.
+    'OTERYN_ADMIN_ANALYTICS_PRESENT', 'OTERYN_ADMIN_COMMERCE',
+    'OTERYN_PANEL_PAYMENTS_ENABLED', 'OTERYN_PANEL_STORE_CATALOG_ENABLED',
+)
+# A mode, not a boolean: any value other than read or write is off.
+DATA_BROWSER = 'OTERYN_ADMIN_DATA_BROWSER'
+INTEGRITY_FLAGS = 'OTERYN_ADMIN_INTEGRITY_FLAGS'
+# The staff panel's dummy payment provider, keyed by a file made on each deploy.
+# Only the serving containers with a staff panel get the file and the setting naming it.
+COMMERCE_COMPOSE = 'commerce.compose.json'
+COMMERCE_KEY = 'commerce-test-provider.key'
+# Shorter values of the character file are left readable in reports.
+SENSITIVE_LENGTH = 16
 STAFF_ROLES = (
     'platform_admin', 'security_admin', 'content_editor', 'moderator', 'support', 'operations',
     'game_admin', 'game_analyst', 'game_dba', 'game_master_senior', 'game_operator',
@@ -271,6 +355,10 @@ PLAYERS = tuple(f'player-{kind}@staging.invalid' for kind in
                 ('basic', 'mfa', 'premium', 'guild-leader', 'new', 'restricted'))
 TOTP_ACCOUNTS = {*STAFF, 'player-mfa@staging.invalid'}
 SAMPLE_SQL = 'deploy/oracle/staging-sample-data.sql'
+# The catalogue the portal compiles in; read at the deployed SHA.
+ADMIN_CATALOG = 'portal-rs/crates/admin/src/control/catalog.rs'
+CATALOG_MINIMUM_MEMORY_MB = 1024
+CATALOG_SOURCE = 'portal-rs/crates/world/src/catalog/push.rs'
 
 # Staging has no egress, so the breached-password check could never reach the
 # range API and registration and reset would fail closed (503). Every prefix is
@@ -331,7 +419,10 @@ def parse(argv):
     for command in ('status', 'logs'):
         commands.add_parser(command).add_argument('sha', nargs='?')
     commands.add_parser('refresh-fixtures', allow_abbrev=False)
+    commands.add_parser('remove-sample-data', allow_abbrev=False).add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
+    if args.command == 'remove-sample-data':
+        return args.command, None, '--apply' if args.apply else '', []
     if args.command == 'refresh-fixtures':
         return args.command, None, '', []
     sha = args.sha.lower() if args.sha is not None else None
@@ -756,7 +847,7 @@ def character_services_environment():
                 key, separator, value = line.partition('=')
                 if not separator or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
                     raise Refusal(f'{name}: expected KEY=VALUE on line {number}')
-                if key not in CHARACTER_KEYS:
+                if key not in CHARACTER_KEYS and key not in ADMIN_CONTROL_KEYS:
                     raise Refusal(f'{name}: key {key} is not allowed')
                 if key in values:
                     raise Refusal(f'{name}: duplicate key {key}')
@@ -901,9 +992,9 @@ def character_compose(values):
     return {'services': services, 'x-game-lcfa': game_lcfa} if services or game_lcfa else {}
 
 
-def require_test_host(setting):
+def require_test_host(setting, where=HOST_FILE):
     if os.path.lexists(PRODUCTION_STATE):
-        raise Refusal(f'{HOST_FILE}: {setting} is for a test host, this is the production host')
+        raise Refusal(f'{where}: {setting} is for a test host, this is the production host')
 
 
 def edge_attachment(values, listener):
@@ -999,10 +1090,10 @@ def character_identities(values):
                 yield key, identity
 
 
-def require_distinct_identities(values):
+def require_distinct_identities(values, others=()):
     # One wrong or shared identity switches off every internal route.
     seen = {}
-    for key, identity in character_identities(values):
+    for key, identity in (*character_identities(values), *others):
         if not valid_dns_san(identity):
             raise Refusal(f'character-services.env: each identity in {key} must be one DNS name')
         if identity.lower() in seen:
@@ -1014,6 +1105,43 @@ def require_authority(values, key):
     """The portal's `authority_valid` rule; it rejects anything else without a clear error."""
     if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[key]):
         raise Refusal(f'character-services.env: invalid value for {key}')
+
+
+def require_oauth_clients(values):
+    """The portal finishes a game login only for a canonical RFC 4122 UUID client id."""
+    raw = values.get('PORTAL_OAUTH_CONFIG')
+    if raw is None:
+        return
+    try:
+        identifiers = [client['client_id'] for client in json.loads(raw).get('clients', [])]
+        valid = all(canonical_uuid(value) and uuid.UUID(value).version in range(1, 9)
+                    for value in identifiers)
+    except (ValueError, AttributeError, KeyError, TypeError):
+        valid = False
+    if not valid:
+        raise Refusal('character-services.env: PORTAL_OAUTH_CONFIG needs JSON clients whose '
+                      'client_id is a lowercase RFC 4122 UUID, version 1 to 8')
+
+
+def commerce_provider(directory, test_host, staff_host):
+    """Writes a new test payment provider key and its overlay, or removes both."""
+    overlay, path = directory / COMMERCE_COMPOSE, directory / COMMERCE_KEY
+    overlay.unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+    if not test_host:
+        return []
+    key = random_hex_key()
+    write(path, key)
+    # The portal reads it as its own user and refuses a wider mode.
+    path.chmod(0o400)
+    if os.geteuid() == 0:
+        os.chown(path, 10001, 10001)
+    service = {'secrets': [COMMERCE_KEY], 'environment': {
+        'OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE': f'/run/secrets/{COMMERCE_KEY}'}}
+    write(overlay, json.dumps({'secrets': {COMMERCE_KEY: {'file': f'./{COMMERCE_KEY}'}},
+                               'services': {'portal': service,
+                                            **({'portal-public': service} if staff_host else {})}}) + '\n')
+    return [key]
 
 
 def require_character_creation(values):
@@ -1044,6 +1172,356 @@ def require_character_creation(values):
     require_distinct_identities(values)
     if not json.loads(values[COMMAND_IDENTITIES]):
         raise Refusal(f'character-services.env: {COMMAND_IDENTITIES} needs at least one identity')
+
+
+def admin_refusal(key, problem):
+    return Refusal(f'character-services.env: {key} {problem}')
+
+
+def current_window(not_before, not_after):
+    # The portal's half-open validity window: not_before <= now < not_after.
+    return (type(not_before) is int and type(not_after) is int
+            and 0 <= not_before <= time.time() < not_after < 2**63)
+
+
+def closed_object(value, members):
+    return isinstance(value, dict) and set(value) == set(members)
+
+
+def canonical_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def ed25519_public_key(raw):
+    """True for a canonical point of edwards25519 that is not of small order."""
+    p = 2**255 - 19
+    d = -121665 * pow(121666, -1, p) % p
+    encoded = int.from_bytes(raw, 'little')
+    y, sign = encoded & (2**255 - 1), encoded >> 255
+    if len(raw) != 32 or y >= p:
+        return False
+    square = (y * y - 1) * pow(d * y * y + 1, -1, p) % p
+    x = pow(square, (p + 3) // 8, p)
+    if x * x % p != square:
+        x = x * pow(2, (p - 1) // 4, p) % p
+    if x * x % p != square or (x == 0 and sign):
+        return False
+    if x & 1 != sign:
+        x = p - x
+    # A small-order point vanishes when multiplied by the cofactor 8.
+    for _ in range(3):
+        product = d * x * x * y * y % p
+        x, y = (2 * x * y * pow(1 + product, -1, p) % p,
+                (y * y + x * x) * pow(1 - product, -1, p) % p)
+    return (x, y) != (0, 1)
+
+
+def require_admin_agent(agent):
+    """One entry of the agents array, as portal-rs reads it; its identity is a DNS SAN only."""
+    if not closed_object(agent, ('cn', 'identity', 'allowed_worlds', 'allowed_nodes', 'result_key')):
+        raise admin_refusal(ADMIN_AGENTS, 'needs exactly cn, identity, allowed_worlds, allowed_nodes '
+                            'and result_key in each agent')
+    if not isinstance(agent['cn'], str) or not re.fullmatch(
+            r'oteryn-admin-agent/[A-Za-z0-9_.-]{1,128}', agent['cn']):
+        raise admin_refusal(ADMIN_AGENTS, 'needs cn as oteryn-admin-agent/<agent_id>')
+    identity = agent['identity']
+    if (not closed_object(identity, ('san',)) or not isinstance(identity['san'], str)
+            or not valid_dns_san(identity['san'])):
+        raise admin_refusal(ADMIN_AGENTS, 'needs identity as {"san": "<one DNS name>"}')
+    worlds, nodes = agent['allowed_worlds'], agent['allowed_nodes']
+    if not isinstance(worlds, list) or not all(map(canonical_uuid, worlds)):
+        raise admin_refusal(ADMIN_AGENTS, 'needs allowed_worlds as an array of lowercase UUIDs')
+    if not isinstance(nodes, list) or not all(isinstance(node, str) and node for node in nodes):
+        raise admin_refusal(ADMIN_AGENTS, 'needs allowed_nodes as an array of node identifiers')
+    result = agent['result_key']
+    if not closed_object(result, ('public_key', 'not_before', 'not_after')):
+        raise admin_refusal(ADMIN_AGENTS, 'needs result_key with public_key, not_before and not_after')
+    # 32 bytes as unpadded base64url; the last character carries four bits.
+    if not isinstance(result['public_key'], str) or not re.fullmatch(
+            r'[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]', result['public_key']):
+        raise admin_refusal(ADMIN_AGENTS, 'needs a 32-byte unpadded base64url public_key')
+    if not ed25519_public_key(base64.urlsafe_b64decode(result['public_key'] + '=')):
+        raise admin_refusal(ADMIN_AGENTS, 'needs result_key.public_key as an Ed25519 public key; '
+                            'this is not a usable curve point')
+    if not current_window(result['not_before'], result['not_after']):
+        raise admin_refusal(ADMIN_AGENTS, 'needs a current result_key window in Unix seconds')
+
+
+def require_admin_agents(raw):
+    """Returns the SAN of every configured agent."""
+    try:
+        agents = json.loads(raw, object_pairs_hook=distinct_members)
+    except (ValueError, RecursionError):
+        agents = None
+    if not isinstance(agents, list) or not agents:
+        raise admin_refusal(ADMIN_AGENTS, 'must be a nonempty JSON array without duplicate names')
+    for agent in agents:
+        require_admin_agent(agent)
+    if len({agent['cn'] for agent in agents}) != len(agents):
+        raise admin_refusal(ADMIN_AGENTS, 'repeats a cn')
+    return [agent['identity']['san'] for agent in agents]
+
+
+def require_admin_operations(raw):
+    # The shape here; require_known_operations checks the names against the catalogue.
+    try:
+        names = json.loads(raw)
+    except (ValueError, RecursionError):
+        names = None
+    if (not isinstance(names, list)
+            or not all(isinstance(name, str) and re.fullmatch(r'[a-z0-9_]+(\.[a-z0-9_]+)+', name)
+                       for name in names)
+            or len(set(names)) != len(names)):
+        raise admin_refusal(ADMIN_OPERATIONS, 'must be a JSON array of distinct operation names')
+
+
+def admin_operation_names(source):
+    """The names the portal allows, read from its catalogue source (catalog.rs)."""
+    def block(name):
+        found = re.search(rf'pub const {name}: &\[GameOperation\] = game_operations! \{{(.*?)\n\}};',
+                          source, re.S)
+        return re.findall(r'"([a-z0-9_.]+)", ([0-9]),', found[1]) if found else []
+
+    game, gpo = block('GAME_OPERATIONS'), block('GPO_OPERATIONS')
+    staff = re.findall(r'Self::\w+ => "(staff\.[a-z_]+)"', source)
+    if not game or not gpo or not staff:
+        raise Refusal(f'{ADMIN_CATALOG} of this build cannot be read for {ADMIN_OPERATIONS}')
+    return {name for name, phase in game if phase in ('2', '3')} | {name for name, _ in gpo} | set(staff)
+
+
+def require_known_operations(directory, checkout, sha):
+    """Refuses, before the teardown, an operation name the portal would stop on."""
+    overlay = directory / CHARACTER_COMPOSE
+    if not overlay.exists():
+        return
+    environment = json.loads(overlay.read_text())['services'].get('portal-public', {}).get('environment', {})
+    raw = environment.get(ADMIN_OPERATIONS)
+    if raw is None:
+        return
+    known = admin_operation_names(git(checkout, 'show', f'{sha}:{ADMIN_CATALOG}'))
+    unknown = [name for name in json.loads(raw) if name not in known]
+    if unknown:
+        raise admin_refusal(ADMIN_OPERATIONS, f'names operations this build does not have: {", ".join(unknown)}')
+
+
+def require_catalog_build(directory, checkout, sha):
+    """Refuses, before the teardown, a push that the build would not serve."""
+    overlay = directory / CHARACTER_COMPOSE
+    if not overlay.exists():
+        return
+    environment = json.loads(overlay.read_text())['services'].get('portal-public', {}).get('environment', {})
+    if environment.get(CATALOG_PUSH) != 'true':
+        return
+    try:
+        source = git(checkout, 'show', f'{sha}:{CATALOG_SOURCE}')
+    except subprocess.CalledProcessError:
+        source = ''
+    if CATALOG_PUSH not in source:
+        raise Refusal(f'character-services.env: {CATALOG_PUSH} is true, but this build has no world '
+                      'catalogue push; turn it off or deploy a build that has it')
+
+
+def admin_control(control, character, listener):
+    """Adds the admin-agent transport to the staff portal, and only its flag to the worker."""
+    enabled = control.get(ADMIN_CONTROL, 'false')
+    if enabled not in ('true', 'false'):
+        raise admin_refusal(ADMIN_CONTROL, 'must be true or false')
+    if enabled == 'false':
+        return []
+    require_test_host(ADMIN_CONTROL, 'character-services.env')
+    require_character_keys(control, ADMIN_CONTROL_KEYS)
+    require_character_keys(character, (CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES))
+    # The portal mounts the agent routes only where the staff panel is on.
+    if not admin_origin(public_origin()):
+        raise admin_refusal(ADMIN_CONTROL, 'needs the staff panel: the file admin-origin')
+    sans = require_admin_agents(control[ADMIN_AGENTS])
+    require_distinct_identities(character, [(ADMIN_AGENTS, san) for san in sans])
+    if not re.fullmatch(r'platform-admin-signer-[0-9]+', control[ADMIN_SIGNER_ID]):
+        raise admin_refusal(ADMIN_SIGNER_ID, 'must be platform-admin-signer-<number>')
+    window = []
+    for key in (ADMIN_SIGNER_NOT_BEFORE, ADMIN_SIGNER_NOT_AFTER):
+        if not re.fullmatch(r'[0-9]{1,12}', control[key]):
+            raise admin_refusal(key, 'must be Unix seconds')
+        window.append(int(control[key]))
+    if not current_window(*window):
+        raise admin_refusal(ADMIN_SIGNER_NOT_AFTER, 'and _NOT_BEFORE need a current signer window')
+    require_admin_operations(control[ADMIN_OPERATIONS])
+    if control[ADMIN_CATALOG_READS] not in ('true', 'false'):
+        raise admin_refusal(ADMIN_CATALOG_READS, 'must be true or false')
+    if not re.fullmatch(r'[1-9][0-9]{0,8}', control[ADMIN_LOST_AFTER]):
+        raise admin_refusal(ADMIN_LOST_AFTER, 'must be positive whole seconds')
+    mount = character_mount_file(control, ADMIN_SIGNER_FILE, private=True)
+    # The portal reads a raw seed. Its size comes from metadata; it is never opened here.
+    if staging_character_metadata(Path(mount['source']), ADMIN_SIGNER_FILE).st_size != 32:
+        raise admin_refusal(ADMIN_SIGNER_FILE, 'must hold a raw 32-byte Ed25519 seed')
+    services = listener['services']
+    portal = services['portal-public']
+    if mount['target'] in [other['target'] for other in portal['volumes']]:
+        raise Refusal('character-services mount paths must be distinct')
+    portal['volumes'] = [*portal['volumes'], mount]
+    # Compose interpolates "$" in an overlay.
+    portal.setdefault('environment', {}).update(
+        {key: value.replace('$', '$$') for key, value in control.items()})
+    # Account flags from integrity rules need control, so they switch on with it.
+    portal['environment'][INTEGRITY_FLAGS] = 'true'
+    services.setdefault('worker', {}).setdefault('environment', {}).update(
+        {ADMIN_CONTROL: 'true', INTEGRITY_FLAGS: 'true'})
+    return sans
+
+
+def require_flags(values, keys):
+    for key in keys:
+        if values.get(key, 'false') not in ('true', 'false'):
+            raise Refusal(f'character-services.env: {key} must be true or false')
+
+
+def require_public_projections(values, sample):
+    """Refuses a projection setting the portal would ignore or leave unavailable."""
+    present = [key for key in PROJECTION_KEYS if key in values]
+    if not present:
+        return
+    if sample:
+        # The sample feed owns the projections; a second authority would mix with it.
+        raise Refusal(f'character-services.env: {present[0]} needs sample_data false in {HOST_FILE}')
+    flags = (*PROJECTION_INGEST_FLAGS, *PROJECTION_SERVING_FLAGS)
+    require_flags(values, flags)
+    on = [key for key in flags if values.get(key) == 'true']
+    ingest = [key for key in on if key in PROJECTION_INGEST_FLAGS]
+    if on or PROJECTIONS_SAN in values:
+        if PROJECTIONS_AUTHORITY not in values:
+            raise Refusal(f'character-services.env: {(on or [PROJECTIONS_SAN])[0]} needs {PROJECTIONS_AUTHORITY}')
+    if PROJECTIONS_AUTHORITY in values:
+        require_authority(values, PROJECTIONS_AUTHORITY)
+    if ingest:
+        require_character_keys(values, (PROJECTIONS_SAN,))
+        if values.get(PROJECTIONS_ENABLED) == 'false':
+            raise Refusal(f'character-services.env: {ingest[0]} needs {PROJECTIONS_ENABLED}')
+    if PROJECTIONS_SAN in values:
+        require_character_keys(values, (CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES))
+    rate = values.get(PROJECTIONS_RATE)
+    if rate is not None and not (re.fullmatch(r'[1-9][0-9]{0,3}', rate) and int(rate) <= 6000):
+        raise Refusal(f'character-services.env: {PROJECTIONS_RATE} must be from 1 to 6000')
+    worlds = values.get(WORLD_DAILY_WORLDS)
+    if worlds is not None:
+        names = worlds.split(',')
+        if (len(names) > 256 or len(set(names)) != len(names)
+                or not all(canonical_uuid(name) and name[14] == '7' and name[19] in '89ab'
+                           and not name.startswith(SAMPLE_WORLD_PREFIX) for name in names)):
+            raise Refusal(f'character-services.env: {WORLD_DAILY_WORLDS} must list distinct real world '
+                          'UUIDv7 ids, separated by commas')
+    for key in ('PORTAL_WORLD_DAILY_INGEST_ENABLED', 'PORTAL_WORLD_DAILY_PUBLIC_ENABLED'):
+        if key in on and worlds is None:
+            raise Refusal(f'character-services.env: {key} needs {WORLD_DAILY_WORLDS}')
+    for key in ('PORTAL_GUILDS_ENABLED', 'PORTAL_HOUSES_SERVING_ENABLED'):
+        # The portal serves no guild, house or death page without the qualification.
+        if key in on and 'PORTAL_G4_PUBLIC_SERVING_QUALIFIED' not in on:
+            raise Refusal(f'character-services.env: {key} needs PORTAL_G4_PUBLIC_SERVING_QUALIFIED=true')
+    for key in ('PORTAL_STATS_WATCHES_ENABLED', 'PORTAL_STATS_WATCHES_G4_QUALIFIED'):
+        if key not in on:
+            continue
+        if 'PORTAL_DEATHS_V2_INGEST_ENABLED' not in on:
+            raise Refusal(f'character-services.env: {key} needs PORTAL_DEATHS_V2_INGEST_ENABLED=true')
+        if values.get('OTERYN_LCFA_ENABLED', 'true') != 'true':
+            raise Refusal(f'character-services.env: {key} needs OTERYN_LCFA_ENABLED=true')
+        require_character_keys(values, ('OTERYN_LCFA_SOURCE_AUTHORITY',))
+
+
+def require_catalog_publishers(raw, allow_unallocated):
+    """Returns the SAN and the worlds of every configured publisher."""
+    members = ('publisher_id', 'san', 'worlds', 'authority_epoch', 'ruleset_id', 'content_profile_id')
+    try:
+        publishers = json.loads(raw, object_pairs_hook=distinct_members)
+    except (ValueError, RecursionError):
+        publishers = None
+
+    def refuse(problem):
+        raise Refusal(f'character-services.env: {CATALOG_PUBLISHERS} {problem}')
+
+    def matches(value, pattern):
+        return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+    if not isinstance(publishers, list) or not publishers:
+        refuse('must be a nonempty JSON array without duplicate names')
+    # The portal's catalogue rules: ids and epochs, then "name:name" keys.
+    simple = r'[a-z0-9][a-z0-9._-]{0,127}'
+    token = r'[a-z][a-z0-9._-]*'
+    for publisher in publishers:
+        if not closed_object(publisher, members):
+            refuse(f'needs exactly {", ".join(members)} in each entry')
+        if not matches(publisher['publisher_id'], simple):
+            refuse('has an invalid publisher_id')
+        san = publisher['san']
+        if not isinstance(san, str) or not valid_dns_san(san) or san != san.lower():
+            refuse('needs san as one lowercase DNS name')
+        worlds = publisher['worlds']
+        if (not isinstance(worlds, list) or not worlds or not all(map(canonical_uuid, worlds))
+                or str(uuid.UUID(int=0)) in worlds):
+            refuse('needs worlds as a nonempty array of lowercase UUIDs')
+        if not matches(publisher['authority_epoch'], simple):
+            refuse('has an invalid authority_epoch')
+        if publisher['authority_epoch'] == 'preproduction-unallocated' and not allow_unallocated:
+            refuse(f'has the unallocated authority_epoch, which needs {CATALOG_UNALLOCATED}=true')
+        for key in ('ruleset_id', 'content_profile_id'):
+            if not matches(publisher[key], f'{token}:{token}') or len(publisher[key]) > 2048:
+                refuse(f'has an invalid {key}')
+    for key, values in (('publisher_id', [entry['publisher_id'] for entry in publishers]),
+                        ('san', [entry['san'] for entry in publishers]),
+                        ('world', [world for entry in publishers for world in entry['worlds']])):
+        if len(set(values)) != len(values):
+            refuse(f'repeats a {key}')
+    return ([entry['san'] for entry in publishers],
+            {world: entry['authority_epoch'] for entry in publishers for world in entry['worlds']})
+
+
+def require_catalog_push(catalog, character):
+    """Returns (enabled, publisher SANs) of the world catalogue push."""
+    require_flags(catalog, (CATALOG_PUSH, CATALOG_UNALLOCATED))
+    enabled = catalog.get(CATALOG_PUSH) == 'true'
+    if enabled:
+        require_test_host(CATALOG_PUSH, 'character-services.env')
+        require_character_keys(catalog, (CATALOG_PUBLISHERS, CATALOG_PRIMARY))
+        require_character_keys(character, (CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES))
+    sans, worlds = [], {}
+    if CATALOG_PUBLISHERS in catalog:
+        sans, worlds = require_catalog_publishers(
+            catalog[CATALOG_PUBLISHERS], catalog.get(CATALOG_UNALLOCATED) == 'true')
+    if CATALOG_PRIMARY in catalog and catalog[CATALOG_PRIMARY] not in worlds:
+        raise Refusal(f'character-services.env: {CATALOG_PRIMARY} must be a world of one {CATALOG_PUBLISHERS} entry')
+    if enabled and worlds[catalog[CATALOG_PRIMARY]] == 'preproduction-unallocated':
+        # The portal never activates it, so the publication would stay unavailable.
+        raise Refusal(f'character-services.env: the {CATALOG_PRIMARY} publisher has the authority_epoch '
+                      'preproduction-unallocated, which would keep the wiki at 503 for good; '
+                      'set an allocated epoch')
+    size = catalog.get(CATALOG_MAX_BYTES)
+    if size is not None and not (re.fullmatch(r'[1-9][0-9]{0,8}', size) and int(size) <= CATALOG_MAX_LIMIT):
+        raise Refusal(f'character-services.env: {CATALOG_MAX_BYTES} must be from 1 to {CATALOG_MAX_LIMIT}')
+    return enabled, sans
+
+
+def catalog_push(catalog, character, listener, agent_sans):
+    """Adds the push settings to portal-public only, and only when push is on."""
+    enabled, sans = require_catalog_push(catalog, character)
+    others = [(ADMIN_AGENTS, san) for san in agent_sans]
+    if PROJECTIONS_SAN in character:
+        others.append((PROJECTIONS_SAN, character[PROJECTIONS_SAN]))
+    others.extend((CATALOG_PUBLISHERS, san) for san in sans)
+    if PROJECTIONS_SAN in character or sans:
+        require_distinct_identities(character, others)
+    if enabled:
+        # Compose interpolates "$" in an overlay.
+        listener['services']['portal-public'].setdefault('environment', {}).update(
+            {key: value.replace('$', '$$') for key, value in catalog.items()} | {CATALOG_PUBLICATION: 'true'})
+
+
+def require_catalog_memory(limits):
+    """A publication is held in memory; the default limit of portal-public is too small."""
+    size = MEMORY_RE.fullmatch(limits.get('portal-public', {}).get('memory', ''))
+    if not size or int(size[1]) * (1024 if size[2] == 'g' else 1) < CATALOG_MINIMUM_MEMORY_MB:
+        raise Refusal(f'character-services.env: {CATALOG_PUSH} needs at least 1g for portal-public; set '
+                      f'"limits": {{"portal-public": {{"cpus": 0.1, "memory": "1g"}}}} in {HOST_FILE}')
 
 
 def store_kinds(values):
@@ -1166,9 +1644,13 @@ def read_host_file():
     except (ValueError, RecursionError):
         settings = None
     if not isinstance(settings, dict) or settings.keys() - {
-            'keep_database', 'limits', 'edge', 'tunnel', 'portal_image'}:
+            'keep_database', 'limits', 'edge', 'tunnel', 'portal_image', 'sample_data', 'test_host'}:
         raise Refusal(f'{HOST_FILE} must be a JSON object with only keep_database, limits, edge, '
-                      'tunnel and portal_image')
+                      'tunnel, portal_image, sample_data and test_host')
+    if not isinstance(settings.get('sample_data', True), bool):
+        raise Refusal(f'{HOST_FILE}: sample_data must be true or false')
+    if not isinstance(settings.get('test_host', False), bool):
+        raise Refusal(f'{HOST_FILE}: test_host must be true or false')
     if settings.get('portal_image', PORTAL_IMAGE) != PORTAL_IMAGE:
         raise Refusal(f'{HOST_FILE}: portal_image can only be "{PORTAL_IMAGE}"')
     if 'portal_image' in settings:
@@ -1178,6 +1660,14 @@ def read_host_file():
 
 def host_portal_image():
     return read_host_file().get('portal_image')
+
+
+def host_sample_data():
+    return read_host_file().get('sample_data', True)
+
+
+def host_test_host():
+    return read_host_file().get('test_host', False)
 
 
 def host_settings():
@@ -1254,7 +1744,8 @@ def private_json(name, create=None):
 def database_state():
     state = private_json(DATABASE_STATE)
     if state is not None and (
-            not isinstance(state, dict) or state.keys() != {'state', 'sha', 'catalogue'}
+            not isinstance(state, dict) or state.keys() - {'data'} != {'state', 'sha', 'catalogue'}
+            or state.get('data', 'sample') not in ('sample', 'real')
             or state['state'] not in ('pending', 'complete')
             or not isinstance(state['sha'], str) or not SHA_RE.fullmatch(state['sha'])
             or not isinstance(state['catalogue'], (str, type(None)))):
@@ -1262,9 +1753,9 @@ def database_state():
     return state
 
 
-def write_database_state(state, sha, catalogue):
+def write_database_state(state, sha, catalogue, data):
     with tempfile.NamedTemporaryFile(mode='w', dir=ROOT, delete=False) as stream:
-        json.dump({'state': state, 'sha': sha, 'catalogue': catalogue}, stream)
+        json.dump({'state': state, 'sha': sha, 'catalogue': catalogue, 'data': data}, stream)
         stream.write('\n')
         stream.flush()
         os.fsync(stream.fileno())
@@ -1331,12 +1822,32 @@ def configure(directory, sha):
     if state and state['state'] == 'complete' and not (ROOT / 'test-accounts.json').exists():
         raise Refusal('test-accounts.json is missing for the kept database')
     character = character_services_environment()
+    control = {key: character.pop(key) for key in ADMIN_CONTROL_KEYS if key in character}
+    catalog = {key: character.pop(key) for key in CATALOG_KEYS if key in character}
+    sample = host_sample_data()
+    if not sample:
+        for key, value in {**character, **control, **catalog}.items():
+            if SAMPLE_AUTHORITY in value:
+                raise Refusal(f'character-services.env: {key} names the staging sample authority '
+                              f'while {HOST_FILE} sample_data is false')
+    require_public_projections(character, sample)
+    if not sample:
+        # These read the roster; in sample mode its authority falls back to the sample.
+        for key in ('OTERYN_CHARACTER_SERVICES_ENABLED', 'OTERYN_LCFA_ENABLED'):
+            if character.get(key) == 'true' and 'OTERYN_LCFA_SOURCE_AUTHORITY' not in character:
+                raise Refusal(f'character-services.env: {key} needs OTERYN_LCFA_SOURCE_AUTHORITY '
+                              f'while {HOST_FILE} sample_data is false')
     listener = character_compose(character)
     require_character_creation(character)
+    require_oauth_clients(character)
     if edge:
         edge_attachment(character, listener)
     if tunnel:
         host_tunnel(listener)
+    agent_sans = admin_control(control, character, listener)
+    catalog_push(catalog, character, listener, agent_sans)
+    if catalog.get(CATALOG_PUSH) == 'true':
+        require_catalog_memory(limits)
     store, catalogue, store_status = store_profile(character)
     write(directory / STORE_STATUS, store_status + '\n')
     catalogue_path = directory / STORE_CATALOG
@@ -1380,6 +1891,13 @@ def configure(directory, sha):
     portal.update({f'OTERYN_ACCOUNT_{flag}': 'true' for flag in ACCOUNT_FLAGS})
     portal.update({flag: 'true' for flag in PUBLIC_FLAGS + ADMIN_FLAGS})
     portal['OTERYN_ADMIN_HOST'] = ORIGIN.split('://', 1)[1]
+    # Opens staff write access, so it takes the host file's word and no production state.
+    test_host = host_test_host() and not os.path.lexists(PRODUCTION_STATE)
+    portal.update(dict.fromkeys(TEST_HOST_FLAGS + TEST_HOST_ADMIN_FLAGS, str(test_host).lower()))
+    portal[DATA_BROWSER] = 'write' if test_host else 'off'
+    if test_host and sample:
+        portal.update(dict.fromkeys((
+            'OTERYN_ADMIN_ANALYTICS_AUTHORITY', 'OTERYN_ADMIN_ANALYTICS_PRIVACY'), 'staging-sample'))
     portal.update({
         'PORTAL_WORLDS_FRESHNESS_SECONDS': '120',
         'PORTAL_WORLD_ENABLED': '1', 'PORTAL_ATLAS_DELIVERY_ENABLED': '1',
@@ -1403,9 +1921,18 @@ def configure(directory, sha):
         'OTERYN_DATABASE_URL': f'postgres://portal:{db_password}@postgres:5432/{PORTAL_DB}',
     })
     portal.update(sandbox_sales(sha))
+    if not sample:
+        # No invented data: without its own feed and authority a page is unavailable.
+        for key in (WORLD_DAILY_WORLDS, 'OTERYN_ATLAS_DIRECTORY', PROJECTIONS_AUTHORITY,
+                    'OTERYN_LCFA_SOURCE_AUTHORITY', 'OTERYN_ACCOUNT_CHARACTERS_AUTHORITY',
+                    'PORTAL_STAGING_SAMPLE_DATA', 'PORTAL_CALCULATORS_EXPERIENCE_SOURCE',
+                    'PORTAL_CALCULATORS_TRAINING_SOURCE'):
+            del portal[key]
+        # Analytics refuses to start without its Game authority and policy.
+        portal['OTERYN_ADMIN_ANALYTICS_PRESENT'] = 'false'
     portal.update(character)
     portal.update(store)
-    if listener.get('x-game-lcfa'):
+    if listener.get('x-game-lcfa') or (not sample and 'OTERYN_LCFA_SOURCE_AUTHORITY' in character):
         portal['OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'] = character['OTERYN_LCFA_SOURCE_AUTHORITY']
     origin = public_origin()
     portal['OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN'] = origin
@@ -1416,13 +1943,22 @@ def configure(directory, sha):
     # on the admin host, or no staff panel at all.
     staff = dict.fromkeys(ADMIN_FLAGS, 'true' if admin else 'false')
     staff['OTERYN_ADMIN_HOST'] = admin.split('://', 1)[1] if admin else ''
+    staff.update(dict.fromkeys(TEST_HOST_ADMIN_FLAGS, str(bool(admin) and test_host).lower()))
+    staff[DATA_BROWSER] = 'write' if admin and test_host else 'off'
+    if not sample:
+        staff['OTERYN_ADMIN_ANALYTICS_PRESENT'] = 'false'
+        write(directory / REAL_DATA, '')
     env_file(directory, 'public.env', {
         **staff,
         'OTERYN_PUBLIC_ORIGIN': origin,
         'OTERYN_WEBAUTHN_RP_ID': host.split(':', 1)[0],
         'OTERYN_NOTIFY_UNSUBSCRIBE_URL': f'{origin}/en/unsubscribe',
     })
-    env_file(directory, 'worker.env', {'OTERYN_PUBLIC_ORIGIN': origin})
+    # No worker job reads these; its file overrides the inherited portal.env.
+    env_file(directory, 'worker.env', {
+        **dict.fromkeys(TEST_HOST_FLAGS + TEST_HOST_ADMIN_FLAGS, 'false'), DATA_BROWSER: 'off',
+        'OTERYN_PUBLIC_ORIGIN': origin,
+    })
     env_file(directory, 'browser-postgres.env', {
         'POSTGRES_USER': 'portal', 'POSTGRES_DB': 'postgres', 'POSTGRES_PASSWORD': browser_password,
     })
@@ -1439,7 +1975,11 @@ def configure(directory, sha):
                  portal['OTERYN_MFA_KEY'], portal['OTERYN_RESET_DELIVERY_KEY'],
                  portal['OTERYN_NOTIFY_UNSUBSCRIBE_KEY'], portal['OTERYN_SHOP_TEST_PAYMENT_KEY']]
     sensitive.extend(value for entry in accounts.values() for value in entry.values())
-    sensitive.extend(character.values())
+    # Switches and numbers from the host file are no secrets; redacting "true" or
+    # "30" would blank every report.
+    sensitive.extend(value for values in (character, control, catalog)
+                     for value in values.values() if len(value) >= SENSITIVE_LENGTH)
+    sensitive.extend(commerce_provider(directory, test_host, bool(admin)))
     return smtp_password, test_password, accounts, sensitive
 
 
@@ -1449,6 +1989,9 @@ def compose(directory, *args, qualification=False, **kwargs):
     overlay = directory / CHARACTER_COMPOSE
     if not qualification and overlay.is_file():
         files.extend(['-f', str(overlay)])
+    commerce = directory / COMMERCE_COMPOSE
+    if not qualification and commerce.is_file():
+        files.extend(['-f', str(commerce)])
     limits = directory / LIMITS_COMPOSE
     if not qualification and limits.is_file():
         files.extend(['-f', str(limits)])
@@ -1648,6 +2191,246 @@ def seed(directory, entity, args, *, output=False):
                    'seed', entity, '-', data=json.dumps(args).encode(), output=output)
 
 
+def sample_ids(group, numbers):
+    """The fixed ids of staging-sample-data.sql, as a PL/pgSQL array."""
+    ids = ','.join(f"'019a0000-0000-{group}-8000-{number:012}'" for number in numbers)
+    return f'ARRAY[{ids}]::uuid[]'
+
+
+# What staging-sample-data.sql inserts or changes, in an order that keeps foreign
+# keys valid: (table, statement). world_status and the epoch fences come last, in
+# SAMPLE_FINAL. The stats tables also hold what the worker derived from it.
+SAMPLE_REMOVAL = (
+    ('public_snapshots', """DELETE FROM public_snapshots WHERE payload->>'source_authority' = 'staging-sample'
+        OR (family = 'character_profile' AND subject = ANY(v_characters::text[]))
+        OR (family = 'highscores' AND split_part(subject, ':', 1) = ANY(v_worlds::text[]))"""),
+    ('public_deaths_v2', "DELETE FROM public_deaths_v2 WHERE authority = 'staging-sample'"),
+    ('public_deaths_v2_occurrences',
+     'DELETE FROM public_deaths_v2_occurrences WHERE subject = ANY(v_characters::text[])'),
+    ('public_deaths_v2_watermark', "DELETE FROM public_deaths_v2_watermark WHERE authority = 'staging-sample'"),
+    ('public_houses_v2', "DELETE FROM public_houses_v2 WHERE source_authority = 'staging-sample'"),
+    ('public_houses_v2_watermark',
+     "DELETE FROM public_houses_v2_watermark WHERE source_authority = 'staging-sample'"),
+    ('today_snapshots', "DELETE FROM today_snapshots WHERE authority = 'staging-sample'"),
+    ('today_watermarks', "DELETE FROM today_watermarks WHERE authority = 'staging-sample'"),
+    ('stats_world_kills_v2', "DELETE FROM stats_world_kills_v2 WHERE source_authority = 'staging-sample'"),
+    ('league_subjects', "DELETE FROM league_subjects WHERE authority = 'staging-sample'"),
+    ('pd_party_posts', 'DELETE FROM pd_party_posts WHERE id = ANY(v_posts)'),
+    ('stats_character_daily', 'DELETE FROM stats_character_daily WHERE character_ref = ANY(v_characters)'),
+    ('stats_character_events', 'DELETE FROM stats_character_events WHERE character_ref = ANY(v_characters)'),
+    ('stats_world_samples', 'DELETE FROM stats_world_samples WHERE world = ANY(v_worlds)'),
+    ('stats_world_daily', 'DELETE FROM stats_world_daily WHERE world = ANY(v_worlds)'),
+    ('stats_projection_cursors', """DELETE FROM stats_projection_cursors
+        WHERE split_part(subject, ':', 1) = ANY((v_worlds || v_characters || v_guilds)::text[])"""),
+    ('character_profiles', 'DELETE FROM character_profiles WHERE character_id = ANY(v_characters)'),
+    ('account_characters', 'DELETE FROM account_characters WHERE character_id = ANY(v_characters)'),
+    ('account_character_snapshots',
+     "DELETE FROM account_character_snapshots WHERE source_authority = 'staging-sample'"),
+    ('account_character_feed', """UPDATE account_character_feed SET highest_epoch = NULL, watermark_epoch = NULL,
+            source_authority = NULL, complete_through = NULL, observed_at = NULL, updated_at = now()
+        WHERE id = 1 AND (source_authority = 'staging-sample' OR (source_authority IS NULL
+            AND highest_epoch = '1' AND NOT EXISTS (SELECT 1 FROM account_character_snapshots)))"""),
+    ('sanctions', 'DELETE FROM sanctions WHERE id = v_sanction'),
+    ('collection_cards', 'DELETE FROM collection_cards WHERE id = ANY(v_cards)'),
+    # Absence hides an entry. A key that real content also has keeps its row.
+    ('world_visibility', """DELETE FROM world_visibility v WHERE EXISTS (SELECT 1 FROM world_entities e
+            WHERE e.version_id = v_catalogue AND e.kind = v.kind AND e.key = v.key)
+        AND NOT EXISTS (SELECT 1 FROM world_entities e
+            WHERE e.version_id <> v_catalogue AND e.kind = v.kind AND e.key = v.key)"""),
+    ('world_admin_names', """DELETE FROM world_admin_names v WHERE EXISTS (SELECT 1 FROM world_entities e
+            WHERE e.version_id = v_catalogue AND e.kind = v.kind AND e.key = v.key)
+        AND NOT EXISTS (SELECT 1 FROM world_entities e
+            WHERE e.version_id <> v_catalogue AND e.kind = v.kind AND e.key = v.key)"""),
+    ('world_active_version', """UPDATE world_active_version SET version_id = NULLIF(version_id, v_catalogue),
+            previous_version_id = NULLIF(previous_version_id, v_catalogue), updated_at = now()
+        WHERE v_catalogue IN (version_id, previous_version_id)"""),
+)
+# Run only when nothing else refers to a sample world.
+SAMPLE_FINAL = (
+    ('world_status', 'DELETE FROM world_status WHERE id = ANY(v_worlds)'),
+    # No authority is stored with this fence: reset it only when no publication remains.
+    ('public_projection_state', """UPDATE public_projection_state SET highest_epoch = NULL
+        WHERE id = 1 AND highest_epoch = 1
+          AND NOT EXISTS (SELECT 1 FROM public_snapshots)
+          AND NOT EXISTS (SELECT 1 FROM public_deaths_v2)
+          AND NOT EXISTS (SELECT 1 FROM public_deaths_v2_watermark)
+          AND NOT EXISTS (SELECT 1 FROM public_houses_v2)
+          AND NOT EXISTS (SELECT 1 FROM public_houses_v2_watermark)
+          AND NOT EXISTS (SELECT 1 FROM today_snapshots)
+          AND NOT EXISTS (SELECT 1 FROM today_watermarks)
+          AND NOT EXISTS (SELECT 1 FROM stats_world_kills_v2)
+          AND NOT EXISTS (SELECT 1 FROM stats_v2_watermarks)
+          AND NOT EXISTS (SELECT 1 FROM stats_v2_subjects)
+          AND NOT EXISTS (SELECT 1 FROM public_character_families_v2)"""),
+)
+# Removed with its entries unless something people made still needs it, then hidden.
+SAMPLE_VERSIONED = ('world_entities', 'world_versions')
+# Tables the sample SQL writes that the removal leaves as they are.
+SAMPLE_KEPT = {
+    'accounts': 'the test accounts and their settings stay',
+    'premium_authority': 'the immutable premium history refers to it',
+    'premium_ledger': 'immutable history',
+    'premium_audit': 'immutable history',
+}
+# Rows that would be changed or left dangling without a foreign key refusing it.
+SAMPLE_BLOCKERS = (
+    ('player_reports.sanction_id', 'SELECT count(*) FROM player_reports WHERE sanction_id = v_sanction'),
+    ('support_character_enforcement_decisions.sanction_id',
+     'SELECT count(*) FROM support_character_enforcement_decisions WHERE sanction_id = v_sanction'),
+    ('collection_decks.cards', 'SELECT count(*) FROM collection_decks WHERE cards && v_cards'),
+    ('support_appeal_workflows.sanction_id',
+     'SELECT count(*) FROM support_appeal_workflows WHERE sanction_id = v_sanction'),
+    ('stats_watches.target_id',
+     'SELECT count(*) FROM stats_watches WHERE target_id = ANY(v_characters || v_guilds)'),
+    ('pd_scoped_reminders.character_id',
+     'SELECT count(*) FROM pd_scoped_reminders WHERE character_id = ANY(v_characters)'),
+    ('collection_decks.character_id',
+     'SELECT count(*) FROM collection_decks WHERE character_id = ANY(v_characters)'),
+    ('collection_battles.character_id',
+     'SELECT count(*) FROM collection_battles WHERE character_id = ANY(v_characters)'),
+)
+
+
+def sample_removal_sql(apply):
+    """One transaction that reports, per table, what it removes. A dry run rolls it back."""
+    def step(table, statement):
+        return (f"{statement};\nGET DIAGNOSTICS v_total = ROW_COUNT;\n"
+                f"v_done := v_done || jsonb_build_object('{table}', v_total);\n")
+
+    checks = ''.join(
+        f"v_total := ({query});\nIF v_total > 0 THEN v_blockers := array_append(v_blockers, '{name}'); END IF;\n"
+        for name, query in SAMPLE_BLOCKERS)
+    steps = ''.join(step(*entry) for entry in SAMPLE_REMOVAL if entry[0] != 'collection_cards')
+    cards = next(entry for entry in SAMPLE_REMOVAL if entry[0] == 'collection_cards')
+    final = ''.join(step(*entry) for entry in SAMPLE_FINAL)
+    return f"""BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '120s';
+CREATE TEMP TABLE removal_report (action text, item text, total bigint) ON COMMIT DROP;
+DO $removal$
+DECLARE
+v_worlds uuid[] := {sample_ids('7001', range(1, 4))};
+v_characters uuid[] := {sample_ids('7002', range(1, 51))};
+v_guilds uuid[] := {sample_ids('7003', range(1, 4))};
+v_posts uuid[] := {sample_ids('7005', (1, 3, 7, 17))};
+v_cards uuid[] := {sample_ids('7010', (1, 2))};
+v_sanction uuid := '019a0000-0000-7006-8000-000000000001';
+v_premium uuid := '019a0000-0000-7006-8000-000000000002';
+v_catalogue uuid := '019a0000-0000-7007-8000-000000000001';
+v_done jsonb := '{{}}';
+v_blockers text[] := '{{}}';
+v_hidden bigint := 0;
+v_total bigint;
+v_entries bigint;
+v_referrer text;
+v_target record;
+BEGIN
+BEGIN
+{checks}{steps}{step(*cards)}BEGIN
+DELETE FROM world_entities WHERE version_id = v_catalogue;
+GET DIAGNOSTICS v_entries = ROW_COUNT;
+DELETE FROM world_versions WHERE id = v_catalogue;
+GET DIAGNOSTICS v_total = ROW_COUNT;
+v_done := v_done || jsonb_build_object('world_entities', v_entries, 'world_versions', v_total);
+EXCEPTION WHEN foreign_key_violation THEN
+v_hidden := 1;
+END;
+-- Every other column that can name a world, with or without a foreign key.
+FOR v_target IN
+    SELECT n.nspname, c.relname, a.attname
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_type t ON t.oid = a.atttypid
+    WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND a.attnum > 0 AND NOT a.attisdropped
+      AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
+      AND a.attname LIKE '%world%' AND t.typname IN ('uuid', '_uuid', 'text', '_text')
+      AND c.relname <> 'world_status'
+LOOP
+    EXECUTE format('SELECT count(*) FROM %I.%I WHERE %I::text LIKE ANY ($1)',
+                   v_target.nspname, v_target.relname, v_target.attname)
+        INTO v_total USING ARRAY(SELECT '%' || id::text || '%' FROM unnest(v_worlds) AS id);
+    IF v_total > 0 THEN
+        v_blockers := array_append(v_blockers, v_target.relname || '.' || v_target.attname);
+    END IF;
+END LOOP;
+IF cardinality(v_blockers) > 0 THEN
+    RAISE EXCEPTION USING ERRCODE = 'SB001', MESSAGE = 'sample data is still referenced';
+END IF;
+{final}DROP FUNCTION IF EXISTS staging_refresh_sample_feed();
+EXCEPTION
+WHEN SQLSTATE 'SB001' THEN NULL;
+WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS v_referrer = TABLE_NAME;
+    v_blockers := array_append(v_blockers, v_referrer);
+END;
+INSERT INTO removal_report SELECT 'remove', key, value::bigint FROM jsonb_each_text(v_done);
+INSERT INTO removal_report SELECT 'blocked', unnest(v_blockers), 0;
+INSERT INTO removal_report SELECT 'hidden', 'world_versions', v_hidden WHERE v_hidden > 0;
+INSERT INTO removal_report SELECT 'kept', 'premium_ledger', count(*) FROM premium_ledger
+    WHERE request_id = v_premium;
+INSERT INTO removal_report SELECT 'kept', 'premium_audit', count(*) FROM premium_audit
+    WHERE request_id = v_premium;
+END $removal$;
+SELECT action || ' ' || item || ' ' || total FROM removal_report ORDER BY action, item;
+{'COMMIT' if apply else 'ROLLBACK'};
+""".encode()
+
+
+def run_sample_removal(directory, apply):
+    try:
+        report = compose(directory, *STAGING_PSQL, '-q', '-At', data=sample_removal_sql(apply),
+                         output=True, timeout=600).splitlines()
+    except subprocess.SubprocessError:
+        raise Refusal('the sample data removal failed, possibly on a lock; its transaction changed nothing') from None
+    for line in report:
+        print(line)
+    blocked = [line.split()[1] for line in report if line.startswith('blocked ')]
+    if blocked:
+        raise Refusal(f'sample data is still referenced by {", ".join(blocked)}; nothing was removed')
+
+
+def remove_sample_data(apply):
+    """Takes a kept database from sample to real data. A dry run unless apply."""
+    require_test_host('remove-sample-data', 'staging-deploy.py')
+    with deploy_lock():
+        production_idle()
+        if not host_settings()[0]:
+            raise Refusal(f'{HOST_FILE}: remove-sample-data needs keep_database; a database that is '
+                          'not kept starts empty at every deploy')
+        if apply and host_sample_data():
+            raise Refusal(f'set "sample_data": false in {HOST_FILE} before --apply; '
+                          'otherwise the next deploy still expects the sample data')
+        state = database_state()
+        sha = pointer('current')
+        if sha is None or state is None or state['state'] != 'complete' or not database_volume_exists():
+            raise Refusal('remove-sample-data needs a serving stack with a completely installed kept database')
+        if (ROOT / MIGRATION_UNFINISHED).exists():
+            raise Refusal('a migration of the kept database is unfinished; deploy successfully first')
+        directory = ROOT / 'run' / sha
+        run_sample_removal(directory, False)
+        if not apply:
+            print('Dry run: nothing changed. Run again with --apply to remove these rows.')
+            return 0
+        # Checks the free space for the dump.
+        installed_database(True, False)
+        # A stack deployed for real data has no sample feed to stop.
+        stopped = ('worker',) if (directory / REAL_DATA).exists() else ('sample-feed', 'worker')
+        restart = stopped
+        try:
+            try:
+                # Both write rows that come from the sample data.
+                compose(directory, 'stop', *stopped)
+                dump_database(directory, state['sha'])
+                run_sample_removal(directory, True)
+                restart = ('worker',)
+                write_database_state('complete', state['sha'], state['catalogue'], 'real')
+            finally:
+                compose(directory, 'start', *restart)
+        except subprocess.SubprocessError:
+            raise Refusal('the staging services could not be stopped or started; deploy again') from None
+        print(f'Sample data removed. The dump taken before it is in {DUMPS}/.')
+        return 0
+
+
 def replace_stack(directory, sha, smtp_password, accounts, sample_sql, *, prepared):
     tunnel = tunnel_environment()
     if os.path.lexists(ROOT / HOST_FILE):
@@ -1673,7 +2456,7 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql, *, prepar
         replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared)
 
 
-def installed_database(keep):
+def installed_database(keep, sample):
     """Returns the state of a finished kept database, or None for a fresh one.
     Runs before the teardown and refuses whatever could lose or orphan rows."""
     state = database_state()
@@ -1690,6 +2473,9 @@ def installed_database(keep):
     if state['state'] == 'pending':
         # That installation never served, so nobody wrote to it.
         return None
+    if sample and state.get('data') == 'real':
+        raise Refusal(f'{HOST_FILE}: sample_data is true, but the kept database holds real data '
+                      f'(installed or cleaned without samples); keep "sample_data": false')
     source = Path(run(['docker', 'volume', 'inspect', '--format', '{{.Mountpoint}}', DATABASE_VOLUME],
                       output=True).strip())
     if not source.is_absolute() or not source.is_dir():
@@ -1760,14 +2546,18 @@ def migrate_kept_database(directory):
 
 def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared):
     keep = (prepared / KEEP_DATABASE).exists()
-    installed = installed_database(keep)
+    sample = not (prepared / REAL_DATA).exists()
+    installed = installed_database(keep, sample)
+    # A property of the database: only a fresh install or the removal changes it.
+    data = installed.get('data', 'sample') if installed else ('sample' if sample else 'real')
     current = ROOT / 'run' / 'current'
     current.unlink(missing_ok=True)
     # Tear down optional services even when their host configuration was removed.
     compose(prepared, 'down', '--remove-orphans', '--timeout', '15',
             env={'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
     # Optional files that the new configuration omits must not survive a replay.
-    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV, STORE_CATALOG, LIMITS_COMPOSE, KEEP_DATABASE):
+    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV, STORE_CATALOG, LIMITS_COMPOSE, KEEP_DATABASE,
+                 COMMERCE_COMPOSE, COMMERCE_KEY, REAL_DATA):
         if not (prepared / name).exists():
             (directory / name).unlink(missing_ok=True)
     for path in prepared.iterdir():
@@ -1775,7 +2565,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     write(directory / 'tunnel-profile', 'enabled\n' if tunnel else 'disabled\n')
     if keep and not installed:
         # Until this says complete, a later deploy starts over with a new volume.
-        write_database_state('pending', sha, None)
+        write_database_state('pending', sha, None, data)
     for suffix in ('data', 'trust', 'mail_tls', 'browser_tls'):
         if suffix == 'data' and installed:
             continue
@@ -1792,7 +2582,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
         write(unfinished, f'{sha}\n')
         sync_directory(ROOT)
         migrate_kept_database(directory)
-        write_database_state('complete', sha, installed['catalogue'])
+        write_database_state('complete', sha, installed['catalogue'], data)
     # A fresh volume has nothing left over from an earlier migration.
     unfinished.unlink(missing_ok=True)
     oneoff = ('run', '--rm', '--no-deps', '-T', 'portal')
@@ -1811,16 +2601,17 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
         refresh_password_ranges(directory)
     else:
         compose(directory, *STAGING_PSQL, data=REGISTRATION_POLICY, timeout=600)
-        try:
-            compose(directory, *STAGING_PSQL, data=sample_sql)
-        except subprocess.SubprocessError:
-            raise Refusal('staging sample data could not be applied') from None
+        if sample:
+            try:
+                compose(directory, *STAGING_PSQL, data=sample_sql)
+            except subprocess.SubprocessError:
+                raise Refusal('staging sample data could not be applied') from None
     profile = character_profile(directory)
     if profile.get('x-game-lcfa'):
         compose(directory, *STAGING_PSQL, data=GAME_LCFA_HANDOFF)
     if keep:
-        write_database_state('complete', sha, digest or (installed or {}).get('catalogue'))
-    services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
+        write_database_state('complete', sha, digest or (installed or {}).get('catalogue'), data)
+    services = ['portal', 'portal-public', 'worker', 'ingress', *(['sample-feed'] if sample else [])]
     profiles = tunnel.copy()
     listeners = [name for name in ('character-services', 'staging-gateway')
                  if name in profile.get('services', {})]
@@ -2249,6 +3040,8 @@ def deploy(directory, sha, spec, crates, lock, attempt=None):
         with tempfile.TemporaryDirectory(prefix='.prepare-', dir=directory) as temporary:
             prepared = Path(temporary)
             smtp_password, test_password, accounts, sensitive = configure(prepared, sha)
+            require_known_operations(prepared, checkout, sha)
+            require_catalog_build(prepared, checkout, sha)
             summary.extend(optional_text(prepared / STORE_STATUS).splitlines())
             replace_stack(directory, sha, smtp_password, accounts, sample_sql, prepared=prepared)
         outcome = 'passed'
@@ -2427,6 +3220,8 @@ def main(argv=None):
     try:
         if command == 'refresh-fixtures':
             return refresh_fixtures()
+        if command == 'remove-sample-data':
+            return remove_sample_data(spec == '--apply')
         return launch(sha, spec, crates) if command == 'deploy' else observe(command, sha)
     except Refusal as error:
         print(str(error), file=sys.stderr)
