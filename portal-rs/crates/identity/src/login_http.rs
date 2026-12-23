@@ -509,7 +509,8 @@ pub(crate) async fn record_failure(pool: &PgPool) {
     }
 }
 
-/// The proof remains immutable while credential mutations may commit before rotation.
+/// The proof remains immutable while credential mutations may commit before rotation;
+/// the sign-in rechecks it under the account lock.
 async fn establish(
     pool: &PgPool,
     language: Language,
@@ -518,29 +519,18 @@ async fn establish(
     staff: Option<&StaffHost>,
     (target, checkout, report): (Option<String>, CheckoutAvailability, Option<&ReportReturn>),
 ) -> Result<Response, StatusCode> {
-    let id = proof.account;
-    rotate_password_session(
+    let data = serde_json::Map::from_iter([(LOGIN_FAILED.name().to_owned(), false.into())]);
+    let returns = staff.is_none().then_some((target, checkout));
+    let signed_in = sign_in(
+        pool,
         session,
-        id,
-        proof.generation,
-        session.set(LOGIN_FAILED, &false),
+        PasswordProof::Account(&proof),
+        &data,
+        returns,
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    // The rotation is durable and its cookie is not sent yet: read the proof
-    // again when a closed connection gave no answer.
-    let valid = match proof.current(pool).await {
-        Err(error) if oteryn_db::reconnected(pool, &error).await => proof.current(pool).await,
-        valid => valid,
-    };
-    if !matches!(valid, Ok(true)) {
-        if valid.is_err() {
-            session
-                .retire(None)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
+    let SignIn::Completed(target) = signed_in else {
         session
             .retire_with(LOGIN_FAILED, true)
             .await
@@ -551,34 +541,118 @@ async fn establish(
             form_query(LoginAttempt::default(), staff),
             report_query(report)
         )));
-    }
-    crate::sessions_http::complete_login(pool, session, id).await?;
-    if let Some(staff) = staff {
-        return Ok(staff_host::login_destination(staff.destination()));
-    }
-    complete_return(pool, language, session, target, checkout).await
+    };
+    Ok(recorded_response(match staff {
+        Some(staff) => staff_host::login_destination(staff.destination()),
+        None => login_destination(language, target),
+    }))
 }
 
-/// Complete rotation from the guest session admitted by CSRF. Verification
-/// may delete it before either the local state write or the rotation.
-pub(super) async fn rotate_password_session(
-    session: &BrowserSession,
-    account: uuid::Uuid,
-    generation: i64,
-    clear: impl Future<Output = Result<(), sqlx::Error>>,
-) -> Result<(), sqlx::Error> {
-    let change = PrivilegeChange::AuthorizedLogin(account, generation);
-    let result = match clear.await {
-        Ok(()) => session::rotate(session, change).await,
-        Err(error) => Err(error),
-    };
-    if !matches!(result, Err(sqlx::Error::RowNotFound)) {
-        return result;
+/// The sign-in record committed with the session, so the observer adds none.
+pub(super) fn recorded_response(mut response: Response) -> Response {
+    response
+        .extensions_mut()
+        .insert(crate::sessions_http::LoginRecorded);
+    response
+}
+
+/// The password check that a sign-in repeats under the account lock.
+#[derive(Clone, Copy)]
+pub(super) enum PasswordProof<'a> {
+    Account(&'a login::Authorization),
+    MfaAware(&'a oteryn_identity::mfa::SessionAuthorization),
+}
+
+impl PasswordProof<'_> {
+    fn subject(self) -> (uuid::Uuid, i64) {
+        match self {
+            Self::Account(proof) => (proof.account, proof.generation),
+            Self::MfaAware(proof) => (proof.account, proof.generation()),
+        }
     }
-    // ResetAnonymous starts fresh only when the old guest was deleted.
-    // A surviving rotated or expired row fails that check.
-    session::rotate(session, PrivilegeChange::ResetAnonymous).await?;
-    session::rotate(session, change).await
+
+    async fn current_in(self, connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
+        match self {
+            Self::Account(proof) => proof.current(connection).await,
+            Self::MfaAware(proof) => proof.password_current_in(connection).await,
+        }
+    }
+}
+
+pub(super) enum SignIn {
+    /// Session, sign-in record and consumed destination are durable.
+    Completed(Option<String>),
+    /// The account changed since the password check; nothing was written.
+    Stale,
+}
+
+/// Where a public sign-in continues. A staff sign-in keeps its stored slots.
+pub(super) type Returns = Option<(Option<String>, CheckoutAvailability)>;
+
+/// Issue the session of a verified password. One transaction rotates the guest
+/// session, rechecks the proof under the account lock, consumes the stored
+/// destination and writes the sign-in record: a failure of any part signs
+/// nobody in. A lost connection repeats it once.
+pub(super) async fn sign_in(
+    pool: &PgPool,
+    session: &BrowserSession,
+    proof: PasswordProof<'_>,
+    data: &serde_json::Map<String, serde_json::Value>,
+    returns: Returns,
+) -> Result<SignIn, sqlx::Error> {
+    match try_sign_in(pool, session, proof, data, returns.clone()).await {
+        Err(error) if oteryn_db::reconnected(pool, &error).await => {
+            try_sign_in(pool, session, proof, data, returns).await
+        }
+        result => result,
+    }
+}
+
+async fn try_sign_in(
+    pool: &PgPool,
+    session: &BrowserSession,
+    proof: PasswordProof<'_>,
+    data: &serde_json::Map<String, serde_json::Value>,
+    returns: Returns,
+) -> Result<SignIn, sqlx::Error> {
+    let (account, generation) = proof.subject();
+    let (mut tx, rotation) = match session::begin_sign_in(session, account, generation, data).await
+    {
+        Err(sqlx::Error::RowNotFound) => {
+            // Verification may delete the guest session that CSRF admitted.
+            // ResetAnonymous starts fresh only when the old guest was deleted.
+            // A surviving rotated or expired row fails that check.
+            session::rotate(session, PrivilegeChange::ResetAnonymous).await?;
+            session::begin_sign_in(session, account, generation, data).await?
+        }
+        started => started?,
+    };
+    // The transaction holds the account row, so the answer stays true until it ends.
+    if !proof.current_in(&mut tx).await? {
+        tx.rollback().await?;
+        return Ok(SignIn::Stale);
+    }
+    let hash = rotation.identity_hash();
+    let target = match returns {
+        Some((target, checkout)) => selected_return(&mut tx, &hash, target, checkout).await?,
+        None => None,
+    };
+    oteryn_identity::sessions::Sessions { pool: pool.clone() }
+        .record_login_in(&mut tx, &oteryn_identity::sessions::Actor { account, hash })
+        .await
+        .map_err(|error| match error.downcast::<sqlx::Error>() {
+            Ok(error) => *error,
+            Err(_) => sqlx::Error::Protocol("sign-in record refused".into()),
+        })?;
+    if let Err(error) = tx.commit().await {
+        // The commit may have succeeded without an answer. Its session is then
+        // the one to deliver; otherwise the caller may repeat the sign-in.
+        if !oteryn_db::reconnected(pool, &error).await || !rotation.committed(pool).await? {
+            return Err(error);
+        }
+    }
+    session::apply_rotation(session, rotation).await;
+    Ok(SignIn::Completed(target))
 }
 #[derive(Clone, Copy)]
 struct LoginAvailability(bool);
@@ -628,19 +702,18 @@ const NATIVE_RETURN: SessionKey<Option<String>> = SessionKey::new(login::NATIVE_
 
 /// Consume the first eligible fallback for a plain sign-in.
 async fn take_return(
-    session: &BrowserSession,
+    connection: &mut sqlx::PgConnection,
+    session_hash: &[u8],
     checkout: CheckoutAvailability,
 ) -> Result<Option<String>, sqlx::Error> {
-    if let Some(target) = session
-        .take(RETURN)
+    if let Some(target) = session::take_data(&mut *connection, session_hash, RETURN)
         .await?
         .flatten()
         .filter(|t| accepted_return(t, checkout))
     {
         return Ok(Some(target));
     }
-    Ok(session
-        .take(NATIVE_RETURN)
+    Ok(session::take_data(connection, session_hash, NATIVE_RETURN)
         .await?
         .flatten()
         .filter(|t| login::authorize_return(t)))
@@ -809,37 +882,30 @@ impl LoginAttempt {
 }
 
 /// Resolve the native selection before considering a separate pending checkout.
-pub(crate) async fn selected_return(
-    session: &BrowserSession,
+async fn selected_return(
+    connection: &mut sqlx::PgConnection,
+    session_hash: &[u8],
     target: Option<String>,
     checkout: CheckoutAvailability,
 ) -> Result<Option<String>, sqlx::Error> {
     match target {
         Some(target) => {
-            session.clear_native_login_return(&target).await?;
+            session::clear_native_login_return(connection, session_hash, &target).await?;
             Ok(Some(target))
         }
-        None => take_return(session, checkout).await,
+        None => take_return(connection, session_hash, checkout).await,
     }
 }
 
-/// The last step of a recorded sign-in. Clearing the stored destination is safe
-/// to repeat, so a closed connection does not cost the browser its new session.
-pub(crate) async fn complete_return(
+/// [`selected_return`] for a sign-in that is already committed.
+pub(crate) async fn committed_return(
     pool: &PgPool,
-    language: Language,
-    session: &BrowserSession,
+    session_hash: &[u8],
     target: Option<String>,
     checkout: CheckoutAvailability,
-) -> Result<Response, StatusCode> {
-    let selected = match selected_return(session, target.clone(), checkout).await {
-        Err(error) if oteryn_db::reconnected(pool, &error).await => {
-            selected_return(session, target, checkout).await
-        }
-        selected => selected,
-    };
-    let target = selected.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(login_destination(language, target))
+) -> Result<Option<String>, sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    selected_return(&mut connection, session_hash, target, checkout).await
 }
 
 pub(crate) async fn signed_in_return(

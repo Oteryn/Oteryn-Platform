@@ -1,8 +1,8 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
 use crate::coin_purchases::CheckoutAvailability;
 use crate::login_http::{
-    AdmittedTurnstileForm, LoginAttempt, LoginSurface, RecoveryLinks, TurnstileForm,
-    record_password_submission, submission_source,
+    AdmittedTurnstileForm, LoginAttempt, LoginSurface, PasswordProof, RecoveryLinks, SignIn,
+    TurnstileForm, record_password_submission, submission_source,
 };
 use crate::staff_host::{self, SharedStaffHost, SharedStaffReturn, StaffHost};
 use askama::Template;
@@ -1061,29 +1061,6 @@ fn device_cookie(headers: &HeaderMap) -> Option<String> {
         Some(first)
     }
 }
-async fn validate_rotated_session(
-    context: &Context,
-    session: &BrowserSession,
-    authorization: &oteryn_identity::mfa::SessionAuthorization,
-) -> Result<(), StatusCode> {
-    // The rotation is durable and its cookie is not sent yet: read the proof
-    // again when a closed connection gave no answer.
-    let valid = match authorization.current(&context.mfa).await {
-        Err(error) if oteryn_db::reconnected(&context.mfa.pool(), &error).await => {
-            authorization.current(&context.mfa).await
-        }
-        valid => valid,
-    };
-    if matches!(valid, Ok(true)) {
-        return Ok(());
-    }
-    session.retire(None).await.map_err(unavailable)?;
-    Err(if valid.is_err() {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::UNAUTHORIZED
-    })
-}
 async fn establish(
     context: &Context,
     language: Language,
@@ -1397,33 +1374,32 @@ async fn login(
             return Ok(error.response(language, false));
         }
         recorded?;
-        let account = authorization.account;
-        crate::login_http::rotate_password_session(
+        let data = serde_json::Map::from_iter(
+            [GRANT.name(), PENDING.name()].map(|key| (key.to_owned(), "".into())),
+        );
+        let returns = staff.is_none().then(|| {
+            let target = native_target
+                .or_else(|| shared_target.map(str::to_owned))
+                .or_else(|| report.map(|report| report.path().to_owned()));
+            (target, checkout)
+        });
+        let signed_in = crate::login_http::sign_in(
+            &pool,
             &session,
-            account,
-            authorization.generation(),
-            async {
-                session.set(GRANT, &String::new()).await?;
-                session.set(PENDING, &String::new()).await
-            },
+            PasswordProof::MfaAware(&authorization),
+            &data,
+            returns,
         )
         .await
         .map_err(unavailable)?;
-        validate_rotated_session(&context, &session, &authorization).await?;
-        crate::sessions_http::complete_login(&context.mfa.pool(), &session, account).await?;
-        if let Some(staff) = &staff {
-            return Ok(staff_host::login_destination(staff.destination()));
-        }
-        return crate::login_http::complete_return(
-            &context.mfa.pool(),
-            language,
-            &session,
-            native_target
-                .or_else(|| shared_target.map(str::to_owned))
-                .or_else(|| report.map(|report| report.path().to_owned())),
-            checkout,
-        )
-        .await;
+        let SignIn::Completed(target) = signed_in else {
+            session.retire(None).await.map_err(unavailable)?;
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        return Ok(crate::login_http::recorded_response(match &staff {
+            Some(staff) => staff_host::login_destination(staff.destination()),
+            None => crate::login_http::login_destination(language, target),
+        }));
     }
     refusal(language, &session, &retry).await
 }

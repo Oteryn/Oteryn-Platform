@@ -1119,6 +1119,24 @@ async fn native_login_attempts_child() -> TestResult {
     ))
     .layer(Extension(oteryn_web::register::SignupAvailable(true)))
     .layer(Extension(CheckoutAvailability(true)));
+    // A refused first visit starts no session.
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/oauth/authorize?response_type=code&client_id=unknown",
+            "",
+            "",
+        )?)
+        .await?;
+    assert!(refused.status().is_client_error());
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
     let first_page = app
         .clone()
         .oneshot(request("GET", "/en/login", "", "")?)
@@ -2685,6 +2703,18 @@ async fn active_account(pool: &PgPool, email: &str) -> TestResult {
 pub(crate) async fn closed_connection_is_no_attempt(pool: &PgPool, app: Router) -> TestResult {
     let email = "closed-connection@example.test";
     active_account(pool, email).await?;
+    // A due hash upgrade makes the confirmation write the account row.
+    let outdated = oteryn_identity::password::PasswordConfig {
+        memory_kib: 8192,
+        iterations: 1,
+        parallelism: 1,
+    }
+    .hash("test password")?;
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE email=$1")
+        .bind(email)
+        .bind(outdated)
+        .execute(pool)
+        .await?;
     let response = app
         .clone()
         .oneshot(request("GET", "/en/login", "", "")?)
@@ -2802,13 +2832,14 @@ async fn postgres_login_after_database_restart_is_retryable() -> TestResult {
     db.close().await
 }
 
-/// The server closes connections after the session rotation committed. The
-/// browser must receive that session, and only with its durable sign-in record.
+/// The server closes connections while a sign-in writes its session, its record
+/// or its consumed destination. The browser must still receive one session, and
+/// only with its durable sign-in record.
 pub(crate) async fn rotated_session_reaches_the_browser(pool: &PgPool, app: Router) -> TestResult {
     use oteryn_db::test_support::{ConnectionLoss, connections_lost, lose_connections};
     let target = "/en/account/journal/reports";
     let losses = [
-        // Every waiting connection, before the new session's proof is read.
+        // Every waiting connection, while the new session is written.
         (
             ConnectionLoss::Waiting,
             "AFTER UPDATE ON web_sessions FOR EACH ROW
@@ -2887,5 +2918,63 @@ async fn postgres_closed_connection_keeps_the_rotated_session() -> TestResult {
     let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
     rotated_session_reaches_the_browser(&pool, app).await?;
     pool.close().await;
+    db.close().await
+}
+
+/// A sign-in whose record cannot be written signs nobody in, and the same
+/// browser can sign in once the record can be written again.
+pub(crate) async fn refused_record_leaves_no_session(pool: &PgPool, app: Router) -> TestResult {
+    let email = "refused-record@example.test";
+    active_account(pool, email).await?;
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let form = format!(
+        "_csrf={}&email={email}&password=test+password",
+        csrf(&body(response).await?)?
+    );
+    let target = "/en/account/journal/reports";
+    sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)")
+        .bind(target)
+        .execute(pool)
+        .await?;
+    let sessions = "SELECT session_id,encode(id_hash,'hex'),account_id,data FROM web_sessions";
+    type Row = (Uuid, String, Option<Uuid>, serde_json::Value);
+    let before: Vec<Row> = sqlx::query_as(sessions).fetch_all(pool).await?;
+    sqlx::query(
+        "ALTER TABLE security_events ADD CONSTRAINT refuse_sign_in_record
+         CHECK (kind <> 'login_succeeded') NOT VALID",
+    )
+    .execute(pool)
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(request("POST", "/en/login", &guest, &form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let after: Vec<Row> = sqlx::query_as(sessions).fetch_all(pool).await?;
+    assert_eq!(after, before, "the guest session must be unchanged");
+    sqlx::query("ALTER TABLE security_events DROP CONSTRAINT refuse_sign_in_record")
+        .execute(pool)
+        .await?;
+    let response = app
+        .oneshot(request("POST", "/en/login", &guest, &form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(location(&response)?, target);
+    assert_eq!(login_attempts(pool).await?, (0, 0, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_refused_sign_in_record_leaves_no_session() -> TestResult {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let app = router(db.pool.clone(), true, SessionLayer::new(db.pool.clone()));
+    refused_record_leaves_no_session(&db.pool, app).await?;
     db.close().await
 }

@@ -2278,3 +2278,65 @@ async fn account_changes_and_a_shared_sign_in_agree_in_both_orders() -> TestResu
     }
     db.close().await
 }
+
+/// The sign-in request of a first visit starts its guest session complete: the
+/// same session data as before, without a second write.
+#[tokio::test]
+async fn first_native_login_starts_its_guest_session_in_one_write() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (id, target) = (Uuid::now_v7(), "/oauth/authorize?state=first");
+    let mut stored = Vec::new();
+    for one_write in [false, true] {
+        // An earlier session of this browser hands its data to the new one.
+        let earlier = guest_session(&db.pool).await?;
+        let presented = hash(&session_token(&earlier).await?);
+        earlier
+            .retire(Some(serde_json::json!({"notice": true})))
+            .await?;
+        let mut session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "");
+        session.presented_hash = Some(presented.clone());
+        if one_write {
+            sqlx::raw_sql(
+                "CREATE FUNCTION refuse_second_write() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'second write'; END $$;
+                 CREATE TRIGGER refuse_second_write BEFORE UPDATE ON web_sessions
+                 FOR EACH ROW EXECUTE FUNCTION refuse_second_write()",
+            )
+            .execute(&db.pool)
+            .await?;
+            session.start_native_login(id, target).await?;
+        } else {
+            session.csrf_token().await?;
+            session.store_native_login(id, target, None).await?;
+        }
+        let token = session_token(&session).await?;
+        let row: (serde_json::Value, serde_json::Value, bool, bool) = sqlx::query_as(
+            "SELECT data-'native_login_attempts',
+                    data->'native_login_attempts'->0 - 'proof' - 'proof_expires',
+                    jsonb_array_length(data->'native_login_attempts')=1,
+                    data->'native_login_attempts'->0->>'proof' IS NOT NULL
+             FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(hash(&token))
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(row.2 && row.3);
+        assert_eq!(row.0["notice"], true);
+        assert_eq!(row.0["native_oauth_return"], target);
+        stored.push((row.0, row.1));
+        let carried: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM web_session_cookie_history WHERE id_hash=$1)",
+        )
+        .bind(presented)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(!carried, "handed-over data is used once");
+        let inner = session.inner.lock().await;
+        assert_eq!(inner.cookie, Some(cookie(&token)));
+        assert!(inner.native_cookie.is_some());
+    }
+    assert_eq!(stored[0], stored[1]);
+    db.close().await
+}

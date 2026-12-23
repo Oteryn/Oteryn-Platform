@@ -245,7 +245,9 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 let account = session.account_id().await;
                 let authorize_get = request.method() == axum::http::Method::GET
                     && request.uri().path() == "/oauth/authorize";
-                let csrf = if account.is_some() || authorize_get {
+                // A guest page uses no token here. Its session starts below, only
+                // for a request that continues to sign-in.
+                let csrf = if account.is_some() {
                     match session.csrf_token().await {
                         Ok(v) => v,
                         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -286,12 +288,19 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 if let Some(pending) = response
                     .extensions_mut()
                     .remove::<oteryn_gameauth::oauth::PendingLogin>()
-                    && session
-                        .store_native_login(pending.id, &pending.target, pending.step_up)
-                        .await
-                        .is_err()
                 {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    let stored = if authorize_get && pending.step_up.is_none() {
+                        session
+                            .start_native_login(pending.id, &pending.target)
+                            .await
+                    } else {
+                        session
+                            .store_native_login(pending.id, &pending.target, pending.step_up)
+                            .await
+                    };
+                    if stored.is_err() {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                 }
                 response
             }

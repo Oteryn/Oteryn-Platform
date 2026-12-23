@@ -231,3 +231,36 @@ async fn postgres_login_upgrade_returns_the_replacement_hash()
     assert_ne!(proven, old);
     database.close().await
 }
+
+/// A hash that is current is only read: the account keeps its row version, so
+/// the check leaves nothing to make durable.
+#[tokio::test]
+async fn postgres_login_with_a_current_hash_writes_no_account_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(database) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let current = password::hash("test password")?;
+    assert!(!password::needs_rehash(&current));
+    sqlx::query("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('current@example.test',$1,'active','en',now())")
+        .bind(&current)
+        .execute(&database.pool)
+        .await?;
+    let version = || {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT xmin::text,ctid::text,password_hash FROM accounts",
+        )
+        .fetch_one(&database.pool)
+    };
+    let before = version().await?;
+    let input = Credentials {
+        email: "current@example.test".into(),
+        password: "test password".into(),
+    };
+    let (_, proven) = authenticate_with_hash(&database.pool, input)
+        .await?
+        .ok_or("sign-in refused")?;
+    assert_eq!(proven, current);
+    assert_eq!(version().await?, before);
+    database.close().await
+}

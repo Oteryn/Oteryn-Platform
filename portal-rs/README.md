@@ -35,8 +35,8 @@ A pooled connection used within the last 5 seconds is not tested again before re
 After a database restart the first requests can therefore answer 503 once per
 connection; a sign-in refused this way does not use up the attempts for its email and
 address together, but still counts toward the higher per-email and per-address limits.
-After a new session is stored, the rest of a password sign-in is repeated once on a live
-connection. MFA codes, recovery keys and email changes test the connection after the
+A password sign-in stores its session, its record and its used destination in one
+transaction, which is repeated once on a live connection. MFA codes, recovery keys and email changes test the connection after the
 attempt is counted and before the proof is checked. The worker tests every connection.
 
 `OTERYN_NATIVE_TLS_MAX_CONNECTIONS` (optional, a whole number from 1 to 4096, default

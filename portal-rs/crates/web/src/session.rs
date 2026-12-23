@@ -157,6 +157,34 @@ impl std::fmt::Debug for BrowserSession {
         f.debug_struct("BrowserSession").finish_non_exhaustive()
     }
 }
+/// A guest row's `data` with a login attempt added: `$2` is its target, `$3` the
+/// attempt and `$4` the account of a step-up.
+macro_rules! with_login_attempt {
+    () => {
+        "data || jsonb_build_object(
+                'native_login_attempts', jsonb_path_query_array(
+                    jsonb_build_array($3::jsonb || jsonb_build_object(
+                        'proof_expires', clock_timestamp() + interval '5 minutes'))
+                    || COALESCE(data->'native_login_attempts', '[]'::jsonb), '$[0 to 7]'
+                ),
+                'native_oauth_return', CASE
+                    WHEN $4::uuid IS NULL AND NOT data ? 'native_login_attempts'
+                        THEN COALESCE(data->>'native_oauth_return', $2)
+                    ELSE data->>'native_oauth_return'
+                END,
+                'oauth_return', CASE
+                    WHEN data->>'oauth_return' IS NOT NULL
+                         AND NOT starts_with(data->>'oauth_return', '/oauth/authorize?')
+                         AND NOT starts_with(data->>'oauth_return', '/oauth/challenge?')
+                        THEN data->'oauth_return'
+                    WHEN $4::uuid IS NULL AND NOT data ? 'native_login_attempts'
+                         AND (data->>'oauth_return' IS NULL OR data->>'oauth_return'=$2)
+                        THEN to_jsonb($2::text)
+                    ELSE NULL
+                END
+             )"
+    };
+}
 impl BrowserSession {
     fn new(pool: PgPool, config: SessionConfig, ip: Option<IpAddr>, agent: &str) -> Self {
         Self {
@@ -398,36 +426,14 @@ impl BrowserSession {
         self.ensure(pending).await?;
         let record = pending.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
         let proof = pending.cookie.is_some().then(random_token).transpose()?;
-        let attempt = serde_json::json!({
-            "id": id, "target": target, "step_up": step_up,
-            "proof": proof.as_ref().map(|raw| proof_digest(raw)),
-        });
-        let changed = sqlx::query(
-            "UPDATE web_sessions SET data=data || jsonb_build_object(
-                'native_login_attempts', jsonb_path_query_array(
-                    jsonb_build_array($3::jsonb || jsonb_build_object(
-                        'proof_expires', clock_timestamp() + interval '5 minutes'))
-                    || COALESCE(data->'native_login_attempts', '[]'::jsonb), '$[0 to 7]'
-                ),
-                'native_oauth_return', CASE
-                    WHEN $4::uuid IS NULL AND NOT data ? 'native_login_attempts'
-                        THEN COALESCE(data->>'native_oauth_return', $2)
-                    ELSE data->>'native_oauth_return'
-                END,
-                'oauth_return', CASE
-                    WHEN data->>'oauth_return' IS NOT NULL
-                         AND NOT starts_with(data->>'oauth_return', '/oauth/authorize?')
-                         AND NOT starts_with(data->>'oauth_return', '/oauth/challenge?')
-                        THEN data->'oauth_return'
-                    WHEN $4::uuid IS NULL AND NOT data ? 'native_login_attempts'
-                         AND (data->>'oauth_return' IS NULL OR data->>'oauth_return'=$2)
-                        THEN to_jsonb($2::text)
-                    ELSE NULL
-                END
-             ), updated_at=clock_timestamp()
+        let attempt = login_attempt(id, target, step_up, proof.as_deref());
+        let changed = sqlx::query(concat!(
+            "UPDATE web_sessions SET data=",
+            with_login_attempt!(),
+            ", updated_at=clock_timestamp()
              WHERE id_hash=$1 AND account_id IS NULL
                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
-        )
+        ))
         .bind(hash(&record.id))
         .bind(target)
         .bind(attempt)
@@ -439,13 +445,62 @@ impl BrowserSession {
         }
         if let Some(proof) = proof {
             let session_id = record.session_id;
-            inner.native_cookie = Some(format!(
-                "{}={}.{}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300",
-                native_cookie_name(id),
-                session_id,
-                proof
-            ));
+            inner.native_cookie = Some(native_cookie(id, session_id, &proof));
         }
+        Ok(())
+    }
+
+    /// [`Self::store_native_login`] for the browser's own sign-in request. A
+    /// first visit gets its guest session with the request already in it, so a
+    /// refused request leaves no session behind.
+    pub(crate) async fn start_native_login(
+        &self,
+        id: Uuid,
+        target: &str,
+    ) -> Result<(), sqlx::Error> {
+        let mut inner = self.inner.lock().await;
+        if inner.record.is_some() {
+            drop(inner);
+            return self.store_native_login(id, target, None).await;
+        }
+        let token = random_token()?;
+        let csrf = random_token()?;
+        let proof = random_token()?;
+        let session_id = sqlx::query_scalar(concat!(
+            "WITH carried AS (
+                DELETE FROM web_session_cookie_history
+                WHERE id_hash=$10 AND data IS NOT NULL AND expires_at>clock_timestamp()
+                RETURNING data
+             ), guest AS (
+                SELECT COALESCE((SELECT data FROM carried),'{}'::jsonb) AS data
+             )
+             INSERT INTO web_sessions
+                (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+             SELECT $1,$5,$6::text::inet,$7,now()+make_interval(secs=>$8),
+                    now()+make_interval(secs=>$9),",
+            with_login_attempt!(),
+            " FROM guest RETURNING session_id",
+        ))
+        .bind(hash(&token))
+        .bind(target)
+        .bind(login_attempt(id, target, None, Some(&proof)))
+        .bind(None::<Uuid>)
+        .bind(&csrf)
+        .bind(self.ip.map(|ip| ip.to_string()))
+        .bind(&self.agent)
+        .bind(f64::from(self.config.idle_seconds))
+        .bind(f64::from(self.config.absolute_seconds))
+        .bind(&self.presented_hash)
+        .fetch_one(&self.pool)
+        .await?;
+        inner.cookie = Some(cookie(&token));
+        inner.native_cookie = Some(native_cookie(id, session_id, &proof));
+        inner.record = Some(Record {
+            session_id,
+            id: token,
+            csrf,
+            account_id: None,
+        });
         Ok(())
     }
 
@@ -578,17 +633,7 @@ impl BrowserSession {
         let id_hash = hash(&record.id);
         let authority_write =
             record.account_id.is_some() && key.name == oteryn_identity::mfa::SESSION_GRANT_KEY;
-        let take = sqlx::query_scalar(
-            "WITH previous AS (
-                 SELECT data->$2 AS value FROM web_sessions WHERE id_hash=$1
-                   AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
-                   AND jsonb_exists(data,$2) FOR UPDATE
-             )
-             UPDATE web_sessions SET data=data-$2,updated_at=clock_timestamp()
-             FROM previous WHERE id_hash=$1 RETURNING previous.value::text",
-        )
-        .bind(id_hash)
-        .bind(key.name);
+        let take = sqlx::query_scalar(TAKE_DATA).bind(id_hash).bind(key.name);
         let value: Option<String> = if authority_write {
             drop(inner);
             let mut tx = self.pool.begin().await?;
@@ -599,29 +644,7 @@ impl BrowserSession {
         } else {
             take.fetch_optional(&self.pool).await?
         };
-        value
-            .map(|v| serde_json::from_str(&v).map_err(|e| sqlx::Error::Decode(Box::new(e))))
-            .transpose()
-    }
-
-    /// Clear only compatibility slots that refer to the completed attempt.
-    pub async fn clear_native_login_return(&self, target: &str) -> Result<(), sqlx::Error> {
-        let inner = self.inner.lock().await;
-        let Some(record) = &inner.record else {
-            return Ok(());
-        };
-        sqlx::query(
-            "UPDATE web_sessions SET data=data - array_remove(ARRAY[
-                CASE WHEN data->>'oauth_return'=$2 THEN 'oauth_return' END,
-                CASE WHEN data->>'native_oauth_return'=$2 THEN 'native_oauth_return' END
-             ], NULL)
-             WHERE id_hash=$1 AND (data->>'oauth_return'=$2 OR data->>'native_oauth_return'=$2)",
-        )
-        .bind(hash(&record.id))
-        .bind(target)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        decoded(value)
     }
 
     pub async fn set<T: Serialize>(
@@ -671,6 +694,25 @@ impl std::fmt::Debug for NativeLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NativeLogin([redacted])")
     }
+}
+
+fn login_attempt(
+    id: Uuid,
+    target: &str,
+    step_up: Option<Uuid>,
+    proof: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "target": target, "step_up": step_up,
+        "proof": proof.map(proof_digest),
+    })
+}
+
+fn native_cookie(id: Uuid, session_id: Uuid, proof: &str) -> String {
+    format!(
+        "{}={session_id}.{proof}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300",
+        native_cookie_name(id)
+    )
 }
 
 fn proof_digest(raw: &str) -> String {
@@ -812,6 +854,15 @@ impl CommittedRotation {
 
     pub fn identity_hash(&self) -> Vec<u8> {
         hash(&self.id)
+    }
+
+    /// Whether the transaction that prepared this rotation committed, for a
+    /// commit whose answer was lost with its connection.
+    pub async fn committed(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)")
+            .bind(self.identity_hash())
+            .fetch_one(pool)
+            .await
     }
 
     pub async fn remove_data(
@@ -1002,14 +1053,68 @@ pub async fn reissue_in_transaction(
 }
 
 pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotation) {
-    let mut inner = session.inner.lock().await;
-    inner.cookie = Some(cookie(&rotation.id));
-    inner.record = Some(Record {
-        session_id: rotation.session_id,
-        id: rotation.id,
-        csrf: rotation.csrf,
-        account_id: rotation.account,
-    });
+    session.inner.lock().await.apply(rotation);
+}
+impl Inner {
+    fn apply(&mut self, rotation: CommittedRotation) {
+        self.cookie = Some(cookie(&rotation.id));
+        self.record = Some(Record {
+            session_id: rotation.session_id,
+            id: rotation.id,
+            csrf: rotation.csrf,
+            account_id: rotation.account,
+        });
+    }
+}
+
+/// Atomically read and remove a continuation of the session `id_hash`, so only
+/// one request can use it.
+pub async fn take_data<T: DeserializeOwned>(
+    connection: &mut sqlx::PgConnection,
+    id_hash: &[u8],
+    key: SessionKey<T>,
+) -> Result<Option<T>, sqlx::Error> {
+    let value: Option<String> = sqlx::query_scalar(TAKE_DATA)
+        .bind(id_hash)
+        .bind(key.name)
+        .fetch_optional(connection)
+        .await?;
+    decoded(value)
+}
+
+const TAKE_DATA: &str = "WITH previous AS (
+         SELECT data->$2 AS value FROM web_sessions WHERE id_hash=$1
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+           AND jsonb_exists(data,$2) FOR UPDATE
+     )
+     UPDATE web_sessions SET data=data-$2,updated_at=clock_timestamp()
+     FROM previous WHERE id_hash=$1 RETURNING previous.value::text";
+
+fn decoded<T: DeserializeOwned>(value: Option<String>) -> Result<Option<T>, sqlx::Error> {
+    value
+        .map(|v| serde_json::from_str(&v).map_err(|e| sqlx::Error::Decode(Box::new(e))))
+        .transpose()
+}
+
+/// Clear only the compatibility slots of the session `id_hash` that refer to
+/// the completed attempt.
+pub async fn clear_native_login_return(
+    connection: &mut sqlx::PgConnection,
+    id_hash: &[u8],
+    target: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE web_sessions SET data=data - array_remove(ARRAY[
+            CASE WHEN data->>'oauth_return'=$2 THEN 'oauth_return' END,
+            CASE WHEN data->>'native_oauth_return'=$2 THEN 'native_oauth_return' END
+         ], NULL)
+         WHERE id_hash=$1 AND (data->>'oauth_return'=$2 OR data->>'native_oauth_return'=$2)",
+    )
+    .bind(id_hash)
+    .bind(target)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 impl BrowserSession {
     /// Hash of the current server-issued identity, for transactional security recording.
@@ -1239,11 +1344,11 @@ pub(crate) async fn logout_for_verification(
 }
 
 pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result<(), sqlx::Error> {
-    let mut inner = session.inner.lock().await;
     if matches!(
         change,
         PrivilegeChange::Logout | PrivilegeChange::LogoutUnlessRotated
     ) {
+        let mut inner = session.inner.lock().await;
         // Revoke the token this request resolved. Keep its cookie on a storage
         // error so the browser can retry the same revocation.
         if let Some(previous) = &inner.record {
@@ -1292,6 +1397,46 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         ));
         return Ok(());
     }
+    let (tx, mut inner, rotation) =
+        prepare_rotation(session, change, &serde_json::Map::new()).await?;
+    tx.commit().await?;
+    inner.apply(rotation);
+    Ok(())
+}
+
+type OpenTransaction = sqlx::Transaction<'static, sqlx::Postgres>;
+
+/// Sign the session in as [`rotate`] does for [`PrivilegeChange::AuthorizedLogin`]
+/// and merge `data` into its session data. The returned transaction still holds
+/// the account and session rows. Commit it with the rest of the sign-in, then
+/// call [`apply_rotation`]; a rollback leaves the browser's session as it was.
+pub async fn begin_sign_in(
+    session: &BrowserSession,
+    account: Uuid,
+    generation: i64,
+    data: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(OpenTransaction, CommittedRotation), sqlx::Error> {
+    let change = PrivilegeChange::AuthorizedLogin(account, generation);
+    let (tx, request_memory, rotation) = prepare_rotation(session, change, data).await?;
+    drop(request_memory);
+    Ok((tx, rotation))
+}
+
+/// Every [`rotate`] except sign-out, up to its commit. `data` is merged into the
+/// session data of an authorized sign-in.
+async fn prepare_rotation<'a>(
+    session: &'a BrowserSession,
+    change: PrivilegeChange,
+    data: &serde_json::Map<String, serde_json::Value>,
+) -> Result<
+    (
+        OpenTransaction,
+        tokio::sync::MutexGuard<'a, Inner>,
+        CommittedRotation,
+    ),
+    sqlx::Error,
+> {
+    let mut inner = session.inner.lock().await;
     session.ensure(&mut inner).await?;
     let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
     if matches!(change, PrivilegeChange::ResetAnonymous) && record.account_id.is_some() {
@@ -1319,7 +1464,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     let mut shared =
         matches!(change, PrivilegeChange::AuthorizedLogin(..)) && previous_account.is_none();
     let mut replaced = previous_account;
-    let (mut tx, mut inner) = loop {
+    let (mut tx, inner) = loop {
         let mut tx = session.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let accounts: Vec<Uuid> = replaced.into_iter().chain(account).collect();
@@ -1380,7 +1525,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
              )
              UPDATE web_sessions AS s
              SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5,
-                 authorization_generation=$6, updated_at=rotation.rotated_at,
+                 data=s.data||$11, authorization_generation=$6, updated_at=rotation.rotated_at,
                  ip=$7::text::inet, user_agent_summary=$8,
                  idle_expires_at=rotation.rotated_at+make_interval(secs=>$9),
                  absolute_expires_at=rotation.rotated_at+make_interval(secs=>$10)
@@ -1403,6 +1548,7 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
                 .min(session.config.absolute_seconds),
         ))
         .bind(f64::from(session.config.absolute_seconds))
+        .bind(sqlx::types::Json(data))
         .execute(&mut *tx)
         .await?
     } else if matches!(change, PrivilegeChange::ResetAnonymous) {
@@ -1446,15 +1592,16 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     } else {
         return Err(sqlx::Error::RowNotFound);
     };
-    tx.commit().await?;
-    inner.cookie = Some(cookie(&id));
-    inner.record = Some(Record {
-        session_id,
-        id,
-        csrf,
-        account_id: account,
-    });
-    Ok(())
+    Ok((
+        tx,
+        inner,
+        CommittedRotation {
+            session_id,
+            id,
+            csrf,
+            account,
+        },
+    ))
 }
 fn expire_cookie(inner: &mut Inner) {
     inner.record = None;
