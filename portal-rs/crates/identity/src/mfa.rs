@@ -36,6 +36,10 @@ impl SessionAuthorization {
         self.security_generation
     }
     pub async fn current(&self, mfa: &Mfa) -> Result<bool, sqlx::Error> {
+        let Some(grant) = &self.grant else {
+            let mut connection = mfa.pool.acquire().await?;
+            return self.password_current_in(&mut connection).await;
+        };
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND native_security_generation=$2)",
         )
@@ -43,14 +47,21 @@ impl SessionAuthorization {
         .bind(self.security_generation)
         .fetch_one(&mfa.pool)
         .await?;
-        if !current {
+        Ok(current && mfa.satisfied(self.account, grant).await?)
+    }
+
+    /// Whether the account still allows this password sign-in. On a transaction
+    /// that holds the account row, the answer stays true until that transaction
+    /// ends. A proof with a second factor needs [`Self::current`] and is refused.
+    pub async fn password_current_in(
+        &self,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<bool, sqlx::Error> {
+        if self.grant.is_some() {
             return Ok(false);
         }
-        if let Some(grant) = &self.grant {
-            return mfa.satisfied(self.account, grant).await;
-        }
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND password_hash=$2 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false)")
-            .bind(self.account).bind(&self.password_hash).fetch_one(&mfa.pool).await
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND native_security_generation=$2 AND password_hash=$3 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false)")
+            .bind(self.account).bind(self.security_generation).bind(&self.password_hash).fetch_one(connection).await
     }
 }
 

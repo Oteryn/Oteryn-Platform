@@ -35,9 +35,19 @@ A pooled connection used within the last 5 seconds is not tested again before re
 After a database restart the first requests can therefore answer 503 once per
 connection; a sign-in refused this way does not use up the attempts for its email and
 address together, but still counts toward the higher per-email and per-address limits.
-After a new session is stored, the rest of a password sign-in is repeated once on a live
-connection. MFA codes, recovery keys and email changes test the connection after the
-attempt is counted and before the proof is checked. The worker tests every connection.
+A password sign-in stores its session, its record and its used destination in one
+transaction, which is repeated once on a live connection. After a passkey sign-in only the
+read of its stored destination is repeated; if just the answer was lost, the browser goes
+to the next stored destination or the start page. MFA codes, recovery keys and email
+changes test one connection after the attempt is counted, for the first read of the proof.
+Later reads of the same request use an ordinary pooled connection and can still answer
+503. A repeat waits at most 3 seconds for the database. The worker tests every connection.
+
+Three kinds of commit do not wait for the disk: checks that only lock rows, the last-seen
+stamp of a session, and the returned attempt of a correct password. After a crash of the
+database server a session can therefore end its idle time slightly earlier, and a correct
+password can stay counted until its window ends. Set this only per transaction, as
+`begin_lock_only` in `crates/db/src/transaction.rs` does, never for a connection or role.
 
 `OTERYN_TEST_SERVER_NOTICE` (optional, `true` or `false`, absent means off; any other
 value stops the start). With `true`, every response of the public and native listeners

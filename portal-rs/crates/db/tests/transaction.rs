@@ -2,7 +2,7 @@
 //! owns commit and rollback.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use oteryn_db::transaction::{arm_commit, run_transaction};
+use oteryn_db::transaction::{arm_commit, begin_lock_only, run_transaction};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::{Duration, Instant};
 
@@ -351,4 +351,39 @@ async fn deferred_commit_check_is_the_authorization_point() {
         .await
         .unwrap();
     check.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn lock_only_setting_ends_with_its_transaction() {
+    // One connection, so every statement below runs on the one that was relaxed.
+    let Some(pool) = pool(1).await else { return };
+    sqlx::query("SET synchronous_commit = on")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for end in ["commit", "rollback", "drop"] {
+        let mut tx = begin_lock_only(&pool).await.unwrap();
+        let inside: String = sqlx::query_scalar("SHOW synchronous_commit")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(inside, "off");
+        match end {
+            "commit" => tx.commit().await.unwrap(),
+            "rollback" => tx.rollback().await.unwrap(),
+            _ => drop(tx),
+        }
+        let after: String = sqlx::query_scalar("SHOW synchronous_commit")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(after, "on", "after {end}");
+        let mut next = pool.begin().await.unwrap();
+        let next_setting: String = sqlx::query_scalar("SHOW synchronous_commit")
+            .fetch_one(&mut *next)
+            .await
+            .unwrap();
+        assert_eq!(next_setting, "on", "after {end}");
+        next.rollback().await.unwrap();
+    }
 }

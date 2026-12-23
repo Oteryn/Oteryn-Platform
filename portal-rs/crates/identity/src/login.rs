@@ -102,9 +102,11 @@ pub struct Authorization {
     pub generation: i64,
 }
 impl Authorization {
-    pub async fn current(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
+    /// Whether the account still allows this sign-in. On a transaction that holds
+    /// the account row, the answer stays true until that transaction ends.
+    pub async fn current(&self, executor: impl sqlx::PgExecutor<'_>) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND native_security_generation=$2 AND status='active' AND email_verified_at IS NOT NULL AND NOT login_mfa_required)")
-            .bind(self.account).bind(self.generation).fetch_one(pool).await
+            .bind(self.account).bind(self.generation).fetch_one(executor).await
     }
 }
 pub async fn authenticate_authorized(
@@ -173,12 +175,12 @@ async fn verify_authorized(
     let current_hash = replacement.clone().unwrap_or_else(|| original.clone());
     // Compare-and-swap prevents a concurrent password change from being overwritten.
     // Recheck authorization after hashing, including the explicit MFA import guard.
-    let row: Option<(AccountId, i64)> = if upgrade_hash {
+    // Only a due upgrade writes: a hash that is current needs no account version
+    // and no durable commit.
+    let row: Option<(AccountId, i64)> = if let Some(replacement) = replacement {
         let mut tx = pool.begin().await?;
-        if replacement.is_some() {
-            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
-        }
-        let updated = sqlx::query_as("UPDATE accounts SET password_hash=COALESCE($3,password_hash), updated_at=CASE WHEN $3::text IS NULL THEN updated_at ELSE now() END WHERE id=$1 AND password_hash=$2 AND native_security_generation=$4 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false RETURNING id,native_security_generation")
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        let updated = sqlx::query_as("UPDATE accounts SET password_hash=$3, updated_at=now() WHERE id=$1 AND password_hash=$2 AND native_security_generation=$4 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false RETURNING id,native_security_generation")
         .bind(account.id).bind(original).bind(replacement).bind(account.native_security_generation).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
         updated

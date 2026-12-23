@@ -488,10 +488,13 @@ async fn end_authenticate(
     .map_err(|_| Error::Refused)?;
     // The account and credential locks are held until the session is issued.
     tx.commit().await?;
+    let session_hash = rotation.identity_hash();
     session::apply_rotation(session, rotation).await;
     let mut result = serde_json::json!({"ok":true});
     let target = target.or_else(|| report.as_deref().map(|report| report.path().to_owned()));
-    if let Some(target) = crate::login_http::selected_return(session, target, checkout).await? {
+    let target =
+        crate::login_http::committed_return(&service.pool, &session_hash, target, checkout).await?;
+    if let Some(target) = target {
         result["location"] = target.into();
     }
     Ok(result)

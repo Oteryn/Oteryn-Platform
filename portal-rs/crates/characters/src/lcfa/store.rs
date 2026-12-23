@@ -279,7 +279,7 @@ impl Projection {
         if self.accounts.state(account).await != AccountState::Active {
             return Ok(AccountView::empty(ReadState::Denied));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_lock_only(&self.pool).await?;
         // A shared feed lock spans metadata and rows, excluding epoch changes,
         // snapshot replacement and watermark updates until the read completes.
         let Some(feed) = locked_feed(&mut tx).await? else {

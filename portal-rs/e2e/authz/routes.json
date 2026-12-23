@@ -2933,7 +2933,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:422",
+          "source": "crates/web/src/lib.rs:431",
           "guard": {
             "kind": "anonymous"
           }
@@ -2946,7 +2946,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:422",
+          "source": "crates/web/src/lib.rs:431",
           "guard": {
             "kind": "anonymous"
           },
@@ -2977,7 +2977,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:551",
+          "source": "crates/web/src/lib.rs:560",
           "guard": {
             "kind": "logged-in"
           }
@@ -2990,7 +2990,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:551",
+          "source": "crates/web/src/lib.rs:560",
           "guard": {
             "kind": "logged-in"
           },
@@ -3004,7 +3004,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:575",
+          "source": "crates/web/src/lib.rs:584",
           "guard": {
             "kind": "logged-in"
           }
@@ -3017,7 +3017,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:575",
+          "source": "crates/web/src/lib.rs:584",
           "guard": {
             "kind": "logged-in"
           },
@@ -3031,7 +3031,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:575",
+          "source": "crates/web/src/lib.rs:584",
           "guard": {
             "kind": "logged-in"
           }
@@ -3125,7 +3125,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:578",
+          "source": "crates/web/src/lib.rs:587",
           "guard": {
             "kind": "logged-in"
           }
@@ -3138,7 +3138,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:578",
+          "source": "crates/web/src/lib.rs:587",
           "guard": {
             "kind": "logged-in"
           },
@@ -10564,7 +10564,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10577,7 +10577,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10590,7 +10590,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10603,7 +10603,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10616,7 +10616,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10629,7 +10629,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10642,7 +10642,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10655,7 +10655,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10668,7 +10668,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10681,7 +10681,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10694,7 +10694,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10707,7 +10707,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10720,7 +10720,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10733,7 +10733,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10746,7 +10746,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10759,7 +10759,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10772,7 +10772,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -10785,7 +10785,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12171,7 +12171,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12184,7 +12184,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12197,7 +12197,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12210,7 +12210,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12223,7 +12223,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12236,7 +12236,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12249,7 +12249,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12262,7 +12262,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12275,7 +12275,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12288,7 +12288,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12301,7 +12301,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12314,7 +12314,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12327,7 +12327,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12340,7 +12340,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12353,7 +12353,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12366,7 +12366,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12379,7 +12379,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12392,7 +12392,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12405,7 +12405,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12418,7 +12418,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12437,7 +12437,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12457,7 +12457,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12470,7 +12470,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12483,7 +12483,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12502,7 +12502,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12515,7 +12515,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12528,7 +12528,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12581,7 +12581,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12594,7 +12594,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12607,7 +12607,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12620,7 +12620,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12633,7 +12633,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12646,7 +12646,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12659,7 +12659,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12672,7 +12672,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12685,7 +12685,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12698,7 +12698,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12711,7 +12711,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12730,7 +12730,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12750,7 +12750,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12763,7 +12763,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12776,7 +12776,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12795,7 +12795,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12808,7 +12808,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12821,7 +12821,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -12888,7 +12888,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:576",
+          "source": "crates/web/src/lib.rs:585",
           "guard": {
             "kind": "logged-in"
           }
@@ -12901,7 +12901,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:576",
+          "source": "crates/web/src/lib.rs:585",
           "guard": {
             "kind": "logged-in"
           },
@@ -12915,7 +12915,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:576",
+          "source": "crates/web/src/lib.rs:585",
           "guard": {
             "kind": "logged-in"
           }
@@ -13009,7 +13009,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:583",
+          "source": "crates/web/src/lib.rs:592",
           "guard": {
             "kind": "logged-in"
           }
@@ -13022,7 +13022,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:583",
+          "source": "crates/web/src/lib.rs:592",
           "guard": {
             "kind": "logged-in"
           },
@@ -13816,7 +13816,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13829,7 +13829,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13848,7 +13848,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13868,7 +13868,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13881,7 +13881,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13894,7 +13894,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13913,7 +13913,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13926,7 +13926,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13939,7 +13939,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -13992,7 +13992,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -14005,7 +14005,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -14024,7 +14024,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -14044,7 +14044,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -14057,7 +14057,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -14070,7 +14070,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -14089,7 +14089,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -14102,7 +14102,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -14115,7 +14115,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15683,7 +15683,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15696,7 +15696,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15709,7 +15709,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15722,7 +15722,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15735,7 +15735,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15748,7 +15748,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15761,7 +15761,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15774,7 +15774,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15787,7 +15787,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15854,7 +15854,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:423",
+          "source": "crates/web/src/lib.rs:432",
           "guard": {
             "kind": "anonymous"
           }
@@ -15867,7 +15867,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:423",
+          "source": "crates/web/src/lib.rs:432",
           "guard": {
             "kind": "anonymous"
           },
@@ -15881,7 +15881,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15894,7 +15894,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15907,7 +15907,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15920,7 +15920,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15933,7 +15933,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15946,7 +15946,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15959,7 +15959,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15972,7 +15972,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -15985,7 +15985,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16106,7 +16106,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16119,7 +16119,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16132,7 +16132,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16145,7 +16145,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16158,7 +16158,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16171,7 +16171,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16184,7 +16184,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16197,7 +16197,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16210,7 +16210,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16223,7 +16223,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16236,7 +16236,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16249,7 +16249,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16262,7 +16262,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16275,7 +16275,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16288,7 +16288,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16301,7 +16301,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16314,7 +16314,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16327,7 +16327,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16340,7 +16340,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16353,7 +16353,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16366,7 +16366,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16379,7 +16379,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16392,7 +16392,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16405,7 +16405,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16418,7 +16418,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16431,7 +16431,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -16444,7 +16444,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17153,7 +17153,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17166,7 +17166,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17179,7 +17179,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17192,7 +17192,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17205,7 +17205,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17218,7 +17218,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17231,7 +17231,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17244,7 +17244,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17257,7 +17257,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -17377,7 +17377,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:577",
+          "source": "crates/web/src/lib.rs:586",
           "guard": {
             "kind": "logged-in"
           }
@@ -17390,7 +17390,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:577",
+          "source": "crates/web/src/lib.rs:586",
           "guard": {
             "kind": "logged-in"
           },
@@ -17404,7 +17404,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:577",
+          "source": "crates/web/src/lib.rs:586",
           "guard": {
             "kind": "logged-in"
           }
@@ -17498,7 +17498,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:579",
+          "source": "crates/web/src/lib.rs:588",
           "guard": {
             "kind": "logged-in"
           }
@@ -17511,7 +17511,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:579",
+          "source": "crates/web/src/lib.rs:588",
           "guard": {
             "kind": "logged-in"
           },
@@ -18305,7 +18305,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18318,7 +18318,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18337,7 +18337,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18357,7 +18357,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18370,7 +18370,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18383,7 +18383,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18402,7 +18402,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18415,7 +18415,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18428,7 +18428,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18481,7 +18481,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18494,7 +18494,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18513,7 +18513,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18533,7 +18533,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18546,7 +18546,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18559,7 +18559,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18578,7 +18578,7 @@
           }
         },
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18591,7 +18591,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -18604,7 +18604,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -19970,7 +19970,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:424",
+          "source": "crates/web/src/lib.rs:433",
           "guard": {
             "kind": "anonymous"
           }
@@ -19983,7 +19983,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:424",
+          "source": "crates/web/src/lib.rs:433",
           "guard": {
             "kind": "anonymous"
           },
@@ -20211,7 +20211,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20224,7 +20224,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20237,7 +20237,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20250,7 +20250,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20263,7 +20263,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20276,7 +20276,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20289,7 +20289,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20302,7 +20302,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20315,7 +20315,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20355,7 +20355,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20368,7 +20368,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20381,7 +20381,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20394,7 +20394,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20407,7 +20407,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20420,7 +20420,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20433,7 +20433,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20446,7 +20446,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20459,7 +20459,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20499,7 +20499,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20512,7 +20512,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20525,7 +20525,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20538,7 +20538,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20551,7 +20551,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20564,7 +20564,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20577,7 +20577,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20590,7 +20590,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20603,7 +20603,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20616,7 +20616,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20629,7 +20629,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20642,7 +20642,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20655,7 +20655,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20668,7 +20668,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20681,7 +20681,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20694,7 +20694,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20707,7 +20707,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20720,7 +20720,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20787,7 +20787,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20800,7 +20800,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20813,7 +20813,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20826,7 +20826,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20839,7 +20839,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20852,7 +20852,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20865,7 +20865,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20878,7 +20878,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -20891,7 +20891,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21039,7 +21039,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:628",
+          "source": "crates/web/src/lib.rs:637",
           "guard": {
             "kind": "anonymous"
           }
@@ -21052,7 +21052,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:628",
+          "source": "crates/web/src/lib.rs:637",
           "guard": {
             "kind": "anonymous"
           }
@@ -21119,7 +21119,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21132,7 +21132,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21145,7 +21145,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21158,7 +21158,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21171,7 +21171,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21184,7 +21184,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21197,7 +21197,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21210,7 +21210,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21223,7 +21223,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21236,7 +21236,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21249,7 +21249,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21262,7 +21262,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21275,7 +21275,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21288,7 +21288,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21301,7 +21301,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21314,7 +21314,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21327,7 +21327,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -21340,7 +21340,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:630",
+          "source": "crates/web/src/lib.rs:639",
           "guard": {
             "kind": "anonymous"
           }
@@ -22307,7 +22307,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:584",
+          "source": "crates/web/src/lib.rs:593",
           "guard": {
             "kind": "logged-in"
           }
@@ -22320,7 +22320,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:584",
+          "source": "crates/web/src/lib.rs:593",
           "guard": {
             "kind": "logged-in"
           },
@@ -22334,7 +22334,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:584",
+          "source": "crates/web/src/lib.rs:593",
           "guard": {
             "kind": "logged-in"
           }
@@ -22347,7 +22347,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:429",
+          "source": "crates/web/src/lib.rs:438",
           "guard": {
             "kind": "logged-in"
           }
@@ -22360,7 +22360,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:429",
+          "source": "crates/web/src/lib.rs:438",
           "guard": {
             "kind": "logged-in"
           },
@@ -22374,7 +22374,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/web/src/lib.rs:429",
+          "source": "crates/web/src/lib.rs:438",
           "guard": {
             "kind": "logged-in"
           }
