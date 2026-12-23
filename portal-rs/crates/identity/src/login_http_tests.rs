@@ -2978,3 +2978,40 @@ async fn postgres_refused_sign_in_record_leaves_no_session() -> TestResult {
     refused_record_leaves_no_session(&db.pool, app).await?;
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_closed_connection_keeps_a_committed_sign_in_destination() -> TestResult {
+    use oteryn_db::test_support::{ConnectionLoss, connections_lost, lose_connections};
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = oteryn_db::test_support::untested_pool(&db.pool).await?;
+    let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let response = app.oneshot(request("GET", "/en/login", "", "")?).await?;
+    assert!(response.headers().contains_key(header::SET_COOKIE));
+    let target = "/en/account/journal/reports";
+    let session: Vec<u8> = sqlx::query_scalar(
+        "UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)
+         RETURNING id_hash",
+    )
+    .bind(target)
+    .fetch_one(&pool)
+    .await?;
+    lose_connections(
+        &pool,
+        ConnectionLoss::Own,
+        1,
+        "BEFORE UPDATE ON web_sessions FOR EACH ROW",
+    )
+    .await?;
+    let selected = committed_return(&pool, &session, None, CheckoutAvailability(true)).await?;
+    assert!(connections_lost(&pool, 1).await?);
+    assert_eq!(selected.as_deref(), Some(target));
+    // Used up: a second read finds nothing.
+    assert_eq!(
+        committed_return(&pool, &session, None, CheckoutAvailability(true)).await?,
+        None
+    );
+    pool.close().await;
+    db.close().await
+}

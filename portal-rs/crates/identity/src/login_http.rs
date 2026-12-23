@@ -897,8 +897,24 @@ async fn selected_return(
     }
 }
 
-/// [`selected_return`] for a sign-in that is already committed.
+/// [`selected_return`] for a sign-in that is already committed. A lost
+/// connection repeats it once. If only the answer was lost, the destination is
+/// already used up and the repeat continues with the next stored one, or none.
 pub(crate) async fn committed_return(
+    pool: &PgPool,
+    session_hash: &[u8],
+    target: Option<String>,
+    checkout: CheckoutAvailability,
+) -> Result<Option<String>, sqlx::Error> {
+    match pooled_return(pool, session_hash, target.clone(), checkout).await {
+        Err(error) if oteryn_db::reconnected(pool, &error).await => {
+            pooled_return(pool, session_hash, target, checkout).await
+        }
+        selected => selected,
+    }
+}
+
+async fn pooled_return(
     pool: &PgPool,
     session_hash: &[u8],
     target: Option<String>,

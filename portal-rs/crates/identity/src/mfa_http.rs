@@ -1326,7 +1326,12 @@ async fn login(
         if replace_account.is_none()
             && let Some(device) = device_cookie(&headers)
         {
-            let mut tx = pool.begin().await.map_err(unavailable)?;
+            // Nothing has run in this transaction yet, so it can start again.
+            let begun = match pool.begin().await {
+                Err(error) if oteryn_db::reconnected(&pool, &error).await => pool.begin().await,
+                begun => begun,
+            };
+            let mut tx = begun.map_err(unavailable)?;
             oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
                 .await
                 .map_err(unavailable)?;

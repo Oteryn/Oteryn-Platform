@@ -4152,3 +4152,76 @@ async fn postgres_closed_connection_does_not_lose_a_counted_mfa_recovery()
     pool.close().await;
     db.close().await
 }
+
+/// The waiting connections close when a trusted device's sign-in stores its
+/// challenge. The device still signs in without a code.
+#[tokio::test]
+async fn postgres_closed_connection_does_not_lose_a_trusted_device()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{body, cookie, csrf, request};
+    use oteryn_db::test_support::{
+        ConnectionLoss, connections_lost, lose_connections, untested_pool,
+    };
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = untested_pool(&db.pool).await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let (id, codes) = enroll_browser_account(&db, &mfa).await?;
+    let challenge = mfa
+        .begin_login(&Credentials {
+            email: "browser@example.test".into(),
+            password: "test password".into(),
+        })
+        .await?
+        .ok_or("device challenge")?;
+    let trusted = mfa
+        .complete(&challenge.token, &codes[0], true)
+        .await?
+        .ok_or("device grant")?
+        .trusted
+        .ok_or("trusted device")?;
+    let app = compose(
+        Router::new(),
+        pool.clone(),
+        mfa,
+        SessionLayer::new(pool.clone()),
+        false,
+    );
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let form = format!(
+        "_csrf={}&email=browser%40example.test&password=test+password",
+        csrf(&body(response).await?)?
+    );
+    lose_connections(
+        &pool,
+        ConnectionLoss::Waiting,
+        1,
+        "AFTER UPDATE ON web_sessions FOR EACH ROW
+         WHEN (NEW.id_hash<>OLD.id_hash AND NEW.account_id IS NULL)",
+    )
+    .await?;
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/en/login",
+            &format!("{guest}; {TRUSTED}={trusted}"),
+            &form,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(connections_lost(&pool, 1).await?);
+    browser_cookie(&response, TRUSTED)?;
+    let signed_in: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(signed_in, 1);
+    pool.close().await;
+    db.close().await
+}
