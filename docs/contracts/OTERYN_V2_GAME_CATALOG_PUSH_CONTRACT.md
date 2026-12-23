@@ -75,7 +75,7 @@ No declaration or wiki change is stored for a `503`, but the verified inactive c
 
 ## Retention
 
-After a stored publication the portal drops candidates, with their record cache, that have no wiki version, were never selected, are not the selected or configured snapshot, are not the latest declaration of any world and are not among the 5 received last. A rollback target always has a wiki version, so it is never dropped. An operator authority recovery can therefore only name a retained candidate.
+After a stored publication the portal drops at most two candidates, oldest first, with their record cache, that have no wiki version, were never selected, are not the selected or configured snapshot, are not the latest declaration of any world and are not among the 5 received last. A rollback target always has a wiki version, so it is never dropped. An operator authority recovery can therefore only name a retained candidate.
 
 Open point: snapshots with a wiki version are never dropped, so storage still grows with each primary-world build. Their world versions are referenced by other features (active world version, daily puzzles, atlas markers and reports), and removing them needs its own decision. The staff World page shows, per world, the published revision, the wiki revision, the build the connected node reports, and a warning on a mismatch or a missing publication.
 

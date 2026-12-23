@@ -35,6 +35,9 @@ const DEFAULT_MAX_BYTES: usize = 67_108_864;
 const MAX_FUTURE_SECONDS: i64 = 300;
 /// Candidates received last are kept even when nothing refers to them.
 const KEPT_CANDIDATES: i64 = 5;
+/// Dropped per publication, more than one arrives: a backlog shrinks without one
+/// long transaction.
+const PRUNED_PER_RUN: i64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 #[error("world catalogue push configuration: {0}")]
@@ -332,9 +335,11 @@ async fn prune_candidates(db: &PgPool) -> Result<()> {
            AND NOT EXISTS(SELECT 1 FROM world_catalog_publication p
                           WHERE c.snapshot_id IN (p.snapshot_id,p.configured_snapshot_id))
            AND c.snapshot_id NOT IN (SELECT snapshot_id FROM world_catalog_candidates
-                                     ORDER BY received_at DESC, snapshot_id LIMIT $1)",
+                                     ORDER BY received_at DESC, snapshot_id LIMIT $1)
+         ORDER BY c.received_at, c.snapshot_id LIMIT $2",
     )
     .bind(KEPT_CANDIDATES)
+    .bind(PRUNED_PER_RUN)
     .fetch_all(&mut *tx)
     .await
     .map_err(|_| Error::Unavailable)?;
