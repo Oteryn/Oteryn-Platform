@@ -50,6 +50,7 @@ jobs:
           python tests/ci/test_heavy_evidence_reuse.py
           python tests/ci/test_workflow_trigger_economy.py
           python tests/ci/test_dependency_update_contract.py
+          python tests/ci/test_merge_game_pin.py
 
       - name: Validate Oracle deployment authority and recovery
         run: |
