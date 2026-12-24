@@ -358,6 +358,8 @@ TEST_HOST_ADMIN_FLAGS = (
     # Analytics shows its unavailable state while ingest is off.
     'OTERYN_ADMIN_ANALYTICS_PRESENT', 'OTERYN_ADMIN_COMMERCE',
     'OTERYN_PANEL_PAYMENTS_ENABLED', 'OTERYN_PANEL_STORE_CATALOG_ENABLED',
+    # Staff approve wiki records here before the wiki shows them.
+    'OTERYN_WORLD_ADMIN',
 )
 # A mode, not a boolean: any value other than read or write is off.
 DATA_BROWSER = 'OTERYN_ADMIN_DATA_BROWSER'
