@@ -60,23 +60,61 @@ test('getting started links to an accessible localized sign-in form', async ({ p
   await quality(page, lang);
 });
 
-test('each linked FAQ article and the password recovery destination pass axe', async ({ page }, info) => {
+const links = (page, start) => page.locator(`main a[href^="${start}"]`).evaluateAll(found =>
+  found.map(link => ({ title: link.textContent.trim(), path: link.getAttribute('href') })),
+);
+
+test('every FAQ topic and search page passes axe', async ({ page }, info) => {
+  test.setTimeout(240_000);
+  const lang = info.project.metadata.locale;
+  const faq = `/${lang}/faq`;
+  const words = messages('templates/pages', lang);
+  await openPage(page, lang, faq);
+  const topics = await links(page, `${faq}?topic=`);
+  expect(topics.length).toBeGreaterThan(30);
+  for (const { title, path } of topics) {
+    await openPage(page, lang, path);
+    await heading(page, title);
+    expect((await links(page, faq)).length, path).toBeGreaterThan(1);
+  }
+  await openPage(page, lang, faq);
+  await page.getByRole('main').getByRole('searchbox').fill(lang === 'pl' ? 'hasla' : 'password');
+  await page.getByRole('main').getByRole('button', { name: words['faq-search-submit'], exact: true }).click();
+  await heading(page, words['faq-results']);
+  await expect(page.locator(`main a[href="${faq}/password-email"]`)).toBeVisible();
+  await quality(page, lang);
+});
+
+test('FAQ articles of every topic and the password recovery destination pass axe', async ({ page }, info) => {
+  test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
   const faq = `/${lang}/faq`;
   const words = messages('templates/pages', lang);
   await openPage(page, lang, faq);
   await heading(page, words['faq-title']);
-  const entries = await page.locator(`main a[href^="${faq}/"]`).evaluateAll(links =>
-    links.map(link => ({ title: link.textContent.trim(), path: link.pathname })),
-  );
-  expect(entries.map(({ path }) => path)).toEqual(expect.arrayContaining([
+  const articles = new Map((await links(page, `${faq}/`)).map(({ title, path }) => [path, title]));
+  const topics = (await links(page, `${faq}?topic=`)).map(({ path }) => path);
+  const opened = new Set();
+  // Every article is reached through its topic; the first two of each topic are opened.
+  const linked = new Set();
+  for (let topic = topics.shift(); topic; topic = topics.shift()) {
+    if (opened.has(topic)) continue;
+    opened.add(topic);
+    await page.goto(topic);
+    topics.push(...(await links(page, `${faq}?topic=`)).map(({ path }) => path));
+    const found = await links(page, `${faq}/`);
+    found.forEach(({ path }) => linked.add(path));
+    found.slice(0, 2).forEach(({ title, path }) => articles.set(path, title));
+  }
+  expect([...linked]).toEqual(expect.arrayContaining([
     `${faq}/account-access`, `${faq}/client-download`, `${faq}/ticket-replies`,
   ]));
-  for (const { title, path } of entries) {
+  expect(articles.size).toBeGreaterThan(42);
+  for (const [path, title] of articles) {
     await openPage(page, lang, path);
     await heading(page, title);
     await expect(page.locator('main article')).toContainText(/\S+/);
-    await expect(page.getByRole('main').getByRole('link', { name: words['faq-back'], exact: true }))
+    await expect(page.getByRole('main').getByRole('link', { name: words['faq-overview'], exact: true }))
       .toHaveAttribute('href', faq);
   }
 

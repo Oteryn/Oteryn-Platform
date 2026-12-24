@@ -6506,6 +6506,20 @@
     ]
   },
   {
+    "template": "templates/pages/faq.html",
+    "line": 23,
+    "action": "/{lang}/faq",
+    "method": "GET",
+    "route_pattern": "/{lang}/faq",
+    "crate": "content",
+    "fields": [
+      "q"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/pages/online.html",
     "line": 12,
     "action": "/online",

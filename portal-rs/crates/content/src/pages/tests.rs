@@ -96,7 +96,7 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
     )
     .fetch_all(&pool)
     .await?;
-    assert_eq!(seeded.len(), 42);
+    assert_eq!(seeded.len(), 171);
     // Every edition keeps its first version, so staff can restore it after an edit.
     let without_history: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM editorial_pages e JOIN pages p ON p.id = e.page_id
@@ -118,39 +118,112 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
     assert_eq!(without_history, 0);
     for lang in ["en", "pl"] {
         let index = visit(format!("/{lang}/faq"), StatusCode::OK).await?;
-        for slug in ["account-access", "client-download", "ticket-replies"] {
-            assert!(index.contains(&format!("href=\"/{lang}/faq/{slug}\"")));
-        }
-        let headings: Vec<_> = [
+        // The overview leads to every main topic, its subtopics and two short lists.
+        let topics = [
             "account",
-            "characters",
-            "bazaar",
             "payments",
-            "game",
+            "coins",
+            "gameplay",
             "technical",
-            "help",
-        ]
-        .into_iter()
-        .map(|topic| {
-            index.find(&format!(
-                "<h2>{}</h2>",
-                text(lang, &format!("faq-topic-{topic}"))
-            ))
-        })
-        .collect();
+            "rules",
+        ];
+        let headings: Vec<_> = topics
+            .into_iter()
+            .map(|topic| {
+                index.find(&format!(
+                    "<h3><a href=\"/{lang}/faq?topic={topic}\">{}</a></h3>",
+                    text(lang, &format!("faq-topic-{topic}"))
+                ))
+            })
+            .collect();
         assert!(headings.iter().all(Option::is_some) && headings.is_sorted());
+        for shown in [
+            "/faq?topic=account-lost",
+            "/faq?topic=houses",
+            "/faq/account-access",
+            "/faq/account-create",
+            "/support/tickets/create",
+        ] {
+            assert!(
+                index.contains(&format!("href=\"/{lang}{shown}\"")),
+                "{shown}"
+            );
+        }
+        assert!(index.contains(&format!("<h2>{}</h2>", text(lang, "faq-hot"))));
+        assert!(!index.contains(&text(lang, "faq-trail")));
+        // Following the topic links from the overview reaches every seeded question.
+        let mut waiting: Vec<String> = topics.into_iter().map(str::to_owned).collect();
+        let mut reached = std::collections::HashSet::new();
+        let mut listed = std::collections::HashSet::new();
+        while let Some(topic) = waiting.pop() {
+            if !reached.insert(topic.clone()) {
+                continue;
+            }
+            let page = visit(format!("/{lang}/faq?topic={topic}"), StatusCode::OK).await?;
+            assert!(page.contains(&format!(
+                "<h1>{}</h1>",
+                text(lang, &format!("faq-topic-{topic}"))
+            )));
+            assert!(page.contains(&format!("href=\"/{lang}/faq\"")));
+            assert!(!page.contains(&text(lang, "faq-other")), "{topic}");
+            for link in page.split(&format!("href=\"/{lang}/faq?topic=")).skip(1) {
+                let (key, _) = link.split_once('"').ok_or("open link")?;
+                waiting.push(key.to_owned());
+            }
+            for link in page.split(&format!("href=\"/{lang}/faq/")).skip(1) {
+                let (slug, _) = link.split_once('"').ok_or("open link")?;
+                listed.insert(slug.to_owned());
+            }
+        }
+        assert_eq!(listed.len(), seeded.len());
+        assert!(seeded.iter().all(|slug| listed.contains(slug)));
+        // The words may be in the title or the answer, in any case, without Polish marks.
+        let (words, answer) = if lang == "en" {
+            ("PASSWORD%20mailbox", "password-email")
+        } else {
+            ("HASLA%20skrzynki", "password-email")
+        };
+        let results = visit(format!("/{lang}/faq?q={words}"), StatusCode::OK).await?;
+        assert!(results.contains(&format!("href=\"/{lang}/faq/{answer}\"")));
+        assert!(!results.contains(&format!("href=\"/{lang}/faq/game-prey\"")));
+        let nothing = visit(format!("/{lang}/faq?q=%22%3Cb%3Eqqqq"), StatusCode::OK).await?;
+        assert!(nothing.contains(&text(lang, "faq-no-results")));
+        assert!(!nothing.contains("<b>qqqq"));
+        visit(
+            format!("/{lang}/faq?q={}", "a".repeat(101)),
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+        visit(format!("/{lang}/faq?topic=nothing"), StatusCode::NOT_FOUND).await?;
+        visit(
+            format!("/{lang}/faq?topic=houses&page=1"),
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
         for slug in &seeded {
-            assert!(index.contains(&format!("href=\"/{lang}/faq/{slug}\"")));
             let answer = visit(format!("/{lang}/faq/{slug}"), StatusCode::OK).await?;
             // Links stay in the language of the page.
             let other = if lang == "en" { "pl" } else { "en" };
             let (_, article) = answer.split_once("<article").ok_or("missing answer")?;
             let (article, _) = article.split_once("</article>").ok_or("open answer")?;
             assert!(!article.contains(&format!("href=\"/{other}/")), "{slug}");
+            // A link to another answer leads to one that exists.
+            for link in article.split(&format!("href=\"/{lang}/faq/")).skip(1) {
+                let (target, _) = link.split_once('"').ok_or("open link")?;
+                assert!(seeded.iter().any(|known| known == target), "{slug}");
+            }
+            // The trail leads back to the subtopic, which names its other questions.
+            assert!(answer.contains(&format!("href=\"/{lang}/faq\"")), "{slug}");
+            assert!(answer.contains(&format!("href=\"/{lang}/faq?topic=")));
+            assert!(answer.contains(&text(lang, "faq-not-helpful")));
         }
         let detail = visit(format!("/{lang}/faq/account-access"), StatusCode::OK).await?;
         assert!(detail.contains(&format!("href=\"/{lang}/forgot-password\"")));
         assert!(!detail.contains("<p> </p>"));
+        for above in ["account", "account-lost", "password-lost"] {
+            assert!(detail.contains(&format!("href=\"/{lang}/faq?topic={above}\"")));
+        }
+        assert!(detail.contains(&format!("href=\"/{lang}/faq/password-email\"")));
         let start = visit(format!("/{lang}/start"), StatusCode::OK).await?;
         assert!(start.contains(&format!("href=\"/{lang}/faq\"")));
         for invalid in ["Bad--Slug".to_owned(), "a".repeat(157)] {
@@ -171,7 +244,8 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
         .await?;
     visit("/en/faq/account-access".into(), StatusCode::OK).await?;
     visit("/pl/faq/account-access".into(), StatusCode::NOT_FOUND).await?;
-    let polish = visit("/pl/faq".into(), StatusCode::OK).await?;
+    let polish = visit("/pl/faq?topic=password-lost".into(), StatusCode::OK).await?;
+    assert!(polish.contains("/pl/faq/password-email"));
     assert!(!polish.contains("/pl/faq/account-access"));
     for scheduled in [Some("2099-01-01T00:00:00Z"), None] {
         sqlx::query("UPDATE editorial_pages SET published_at = $2::text::timestamptz WHERE page_id = $1 AND locale = 'en'")
@@ -181,7 +255,7 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
             .await?;
         visit("/en/faq/account-access".into(), StatusCode::NOT_FOUND).await?;
         assert!(
-            !visit("/en/faq".into(), StatusCode::OK)
+            !visit("/en/faq?topic=password-lost".into(), StatusCode::OK)
                 .await?
                 .contains("/en/faq/account-access")
         );
@@ -190,8 +264,8 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
     sqlx::query(
         "WITH added AS (
             INSERT INTO pages(id,slug)
-            SELECT uuidv7(), 'faq-test-' || lpad(n::text, 2, '0')
-            FROM generate_series(1, 63) n
+            SELECT uuidv7(), 'faq-test-' || lpad(n::text, 3, '0')
+            FROM generate_series(1, 101) n
             RETURNING id, slug
         )
         INSERT INTO editorial_pages(page_id,locale,title,body,published_at)
@@ -199,17 +273,31 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
     )
     .execute(&pool)
     .await?;
-    let first = visit("/en/faq".into(), StatusCode::OK).await?;
-    assert!(first.contains("href=\"?page=1\" rel=\"next\""));
-    assert!(first.contains("href=\"/en/faq/test-62\""));
-    assert!(!first.contains("href=\"/en/faq/test-63\""));
-    let second = visit("/en/faq?page=1".into(), StatusCode::OK).await?;
-    assert!(second.contains("href=\"?page=0\" rel=\"prev\""));
-    assert!(second.contains("href=\"/en/faq/test-63\""));
-    assert!(second.contains("href=\"/en/faq/ticket-replies\""));
-    assert!(!second.contains("href=\"/en/faq/test-62\""));
+    // Questions that no subtopic lists stay reachable, one page at a time.
+    let first = visit("/en/faq?topic=rules".into(), StatusCode::OK).await?;
+    assert!(first.contains(&text("en", "faq-other")));
+    assert!(first.contains("href=\"/en/faq?topic=reporting\""));
+    assert!(first.contains("?topic=rules&#38;page=1\" rel=\"next\""));
+    assert!(first.contains("href=\"/en/faq/test-100\""));
+    assert!(!first.contains("href=\"/en/faq/test-101\""));
+    let second = visit("/en/faq?topic=rules&page=1".into(), StatusCode::OK).await?;
+    assert!(second.contains("?topic=rules&#38;page=0\" rel=\"prev\""));
+    assert!(second.contains("href=\"/en/faq/test-101\""));
+    assert!(!second.contains("href=\"/en/faq/test-100\""));
     assert!(!second.contains("rel=\"next\""));
-    visit("/en/faq?page=2".into(), StatusCode::NOT_FOUND).await?;
+    visit("/en/faq?topic=rules&page=2".into(), StatusCode::NOT_FOUND).await?;
+    assert!(
+        !visit("/en/faq?topic=account".into(), StatusCode::OK)
+            .await?
+            .contains("/en/faq/test-")
+    );
+    let unlisted = visit("/en/faq/test-001".into(), StatusCode::OK).await?;
+    assert!(unlisted.contains("href=\"/en/faq?topic=rules\""));
+    let found = visit("/en/faq?q=test%20answer".into(), StatusCode::OK).await?;
+    assert!(found.contains("?q=test+answer&#38;page=1\" rel=\"next\""));
+    let rest = visit("/en/faq?q=test+answer&page=1".into(), StatusCode::OK).await?;
+    assert!(rest.contains("?q=test+answer&#38;page=0\" rel=\"prev\""));
+    visit("/en/faq?q=test+answer&page=9".into(), StatusCode::NOT_FOUND).await?;
 
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
@@ -1431,7 +1519,7 @@ async fn operator_publishes_bilingual_signup_editions() -> Result<(), Box<dyn st
             )
             .await?;
         assert_eq!(response.status(), status);
-        let body = to_bytes(response.into_body(), 100_000).await?;
+        let body = to_bytes(response.into_body(), 300_000).await?;
         let body = std::str::from_utf8(&body)?;
         let ready = "All four editions are ready for live signup.";
         assert_eq!(body.contains(ready), status == StatusCode::OK);

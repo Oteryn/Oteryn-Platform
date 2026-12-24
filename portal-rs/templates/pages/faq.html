@@ -8,28 +8,63 @@
   <link rel="stylesheet" href="/static/css/components.css">
 </head>
 <body class="op-theme">
-  <main class="op-panel op-stack">
-    <h1>{{ title }}</h1>
-    {% if groups.is_empty() %}
-    <p>{{ empty }}</p>
-    {% else %}
-    {% for group in groups %}
-    <section>
-      <h2>{{ group.heading }}</h2>
-      <ul>
-        {% for (slug, question) in group.entries %}
-        <li><a href="/{{ lang }}/faq/{{ slug }}">{{ question }}</a></li>
-        {% endfor %}
-      </ul>
+  <main class="op-stack">
+    {% if !trail.is_empty() %}
+    <nav aria-label="{{ self.t("faq-trail") }}">
+      <ol class="op-breadcrumbs">
+        {% for link in trail %}<li><a href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}
+        <li><span aria-current="page">{{ title }}</span></li>
+      </ol>
+    </nav>
+    {% endif %}
+    <section class="op-panel op-stack">
+      <h1>{{ title }}</h1>
+      {% if trail.is_empty() %}<p class="op-muted">{{ self.t("faq-intro") }}</p>{% endif %}
+      <form method="get" action="/{{ lang }}/faq" role="search" class="op-field">
+        <label for="faq-search">{{ self.t("faq-search") }}</label>
+        <input class="op-input" id="faq-search" type="search" name="q" value="{{ query }}" maxlength="100">
+        <div><button class="op-button op-button--secondary" type="submit">{{ self.t("faq-search-submit") }}</button></div>
+      </form>
     </section>
-    {% endfor %}
+    {% if !sections.is_empty() %}
+    <section class="op-panel op-stack">
+      <h2>{{ self.t("faq-specify") }}</h2>
+      <div class="op-steps">
+        {% for section in sections %}
+        <section>
+          <h3><a href="{{ section.link.url }}">{{ section.link.label }}</a></h3>
+          <ul>{% for link in section.subtopics %}<li><a href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}</ul>
+        </section>
+        {% endfor %}
+      </div>
+    </section>
+    <div class="op-steps">
+      {% for list in boxes %}
+      <section class="op-panel">
+        <h2>{{ list.heading }}</h2>
+        <ul>{% for link in list.links %}<li><a href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}</ul>
+      </section>
+      {% endfor %}
+    </div>
+    {% else %}
+    <section class="op-panel op-stack">
+      {% if !empty.is_empty() %}<p role="status">{{ empty }}</p>{% endif %}
+      {% if !subtopics.is_empty() || !questions.is_empty() %}
+      {% if query.is_empty() %}<h2>{{ self.t("faq-specify") }}</h2>{% endif %}
+      <ul>
+        {% for link in subtopics %}<li><a href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}
+        {% for link in questions %}<li><a href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}
+      </ul>
+      {% endif %}
+      {% if !more_questions.is_empty() %}
+      <h2>{{ self.t("faq-other") }}</h2>
+      <ul>{% for link in more_questions %}<li><a href="{{ link.url }}">{{ link.label }}</a></li>{% endfor %}</ul>
+      {% endif %}
+      {% if let Some(url) = previous %}<a href="{{ url }}" rel="prev">{{ self.t("faq-previous") }}</a>{% endif %}
+      {% if let Some(url) = next %}<a href="{{ url }}" rel="next">{{ self.t("faq-next") }}</a>{% endif %}
+    </section>
     {% endif %}
-    {% if let Some(page) = previous %}
-    <a href="?page={{ page }}" rel="prev">{{ previous_label }}</a>
-    {% endif %}
-    {% if let Some(page) = next %}
-    <a href="?page={{ page }}" rel="next">{{ next_label }}</a>
-    {% endif %}
+    <p>{{ self.t("faq-not-found") }} <a href="{{ contact }}">{{ self.t("faq-write") }}</a></p>
   </main>
 </body>
 </html>
