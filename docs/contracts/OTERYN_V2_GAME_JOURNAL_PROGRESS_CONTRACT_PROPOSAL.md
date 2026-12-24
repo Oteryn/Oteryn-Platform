@@ -1,4 +1,4 @@
-Status: ACCEPTED revision 4 by the game owner (coordinator), 2026-11-12; revision 3 accepted 2026-11-07. Revision 3 proposed by Platform; the game owner accepted it through the coordinator with the clarifications in the acceptance record (revision 3), which this text applies. Acceptance covers the wire and semantics only; open questions stay open for the Game producer lanes, and producer delivery, consumer qualification and production activation remain separate gates.
+Status: ACCEPTED revision 5 by the coordinator, 2026-12-24; revision 4 accepted 2026-11-12; revision 3 accepted 2026-11-07. Revision 3 proposed by Platform; the game owner accepted it through the coordinator with the clarifications in the acceptance record (revision 3), which this text applies. Acceptance covers the wire and semantics only; open questions stay open for the Game producer lanes, and producer delivery, consumer qualification and production activation remain separate gates.
 
 # G-11 private game journal: progress and events
 
@@ -12,7 +12,7 @@ Coordinator verdict on 2026-11-07: **ACCEPT**, with three clarifications:
 
 Open questions are resolved in the Game producer lanes and do not block this acceptance. Acceptance does not start Game producers.
 
-## Revision 5: revision of a lost item (2026-12-24, awaiting the coordinator's acceptance)
+## Revision 5: revision of a lost item (coordinator decision, 2026-12-24)
 
 Proposed by Game after its verification of mapping question 10, agreed by Platform. A loss in `death_recap` (§5.6) carries the required member `item_definition_revision` after `item_key`, because a definition resolves only by key and revision. No Game producer exists and Platform refuses the family (503), so no stored or sent record changes. Every other byte of revision 4 is unchanged.
 

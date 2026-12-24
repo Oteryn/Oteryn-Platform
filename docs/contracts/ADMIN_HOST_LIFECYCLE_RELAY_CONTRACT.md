@@ -119,4 +119,7 @@ withdrawn command the host did execute is reconciled as described under
   conflict, a refusal before or at the signature check or by policy, local trust
   or target, and any refusal while it holds 256 unexpired ones. Such a command
   stays open until staff withdraw it.
+- The consumed number never goes back. A host that lost its own state, for example
+  after a reinstall, refuses every later command as `out-of-order` until an
+  operator restores its state or resets the Platform's number for that host.
 - Game has not built the relay process that calls these routes.
