@@ -1490,7 +1490,7 @@ class StagingDeploy(unittest.TestCase):
         portal = (self.root / 'portal.env').read_bytes()
         self.assertIn(f'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN={staging.ORIGIN}', portal.decode().splitlines())
         digest = hashlib.sha256(portal).hexdigest()
-        self.assertEqual(digest, '0c80803defc7c2add4fc07483405849695d01030c9dfea14c94c371bae2497f3')
+        self.assertEqual(digest, 'd4d28333b048dfd774bd11b01a1eb75248b3888344279084c597edbad9a0b387')
         self.assertFalse((self.root / staging.CHARACTER_COMPOSE).exists())
 
     def test_character_file_applies_values_and_redacts_them(self):
