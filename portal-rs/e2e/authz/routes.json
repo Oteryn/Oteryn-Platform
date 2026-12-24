@@ -14207,7 +14207,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:216",
+          "source": "crates/content/src/pages.rs:223",
           "guard": {
             "kind": "anonymous"
           }
@@ -14220,7 +14220,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:216",
+          "source": "crates/content/src/pages.rs:223",
           "guard": {
             "kind": "anonymous"
           },
@@ -14234,7 +14234,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:224",
+          "source": "crates/content/src/pages.rs:231",
           "guard": {
             "kind": "anonymous"
           }
@@ -14247,7 +14247,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:224",
+          "source": "crates/content/src/pages.rs:231",
           "guard": {
             "kind": "anonymous"
           },
@@ -14355,7 +14355,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -14368,7 +14368,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -14436,7 +14436,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -14449,7 +14449,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -14463,7 +14463,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -14476,7 +14476,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -14490,7 +14490,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -14503,7 +14503,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -14862,7 +14862,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:214",
+          "source": "crates/content/src/pages.rs:221",
           "guard": {
             "kind": "anonymous"
           }
@@ -14875,7 +14875,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:214",
+          "source": "crates/content/src/pages.rs:221",
           "guard": {
             "kind": "anonymous"
           },
@@ -15155,7 +15155,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -15168,7 +15168,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -15209,7 +15209,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -15222,7 +15222,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -15236,7 +15236,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:238",
+          "source": "crates/content/src/pages.rs:245",
           "guard": {
             "kind": "anonymous"
           }
@@ -15256,7 +15256,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:238",
+          "source": "crates/content/src/pages.rs:245",
           "guard": {
             "kind": "anonymous"
           },
@@ -15332,7 +15332,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -15345,7 +15345,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -15359,7 +15359,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -15372,7 +15372,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -18696,7 +18696,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:216",
+          "source": "crates/content/src/pages.rs:223",
           "guard": {
             "kind": "anonymous"
           }
@@ -18709,7 +18709,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:216",
+          "source": "crates/content/src/pages.rs:223",
           "guard": {
             "kind": "anonymous"
           },
@@ -18723,7 +18723,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:224",
+          "source": "crates/content/src/pages.rs:231",
           "guard": {
             "kind": "anonymous"
           }
@@ -18736,7 +18736,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:224",
+          "source": "crates/content/src/pages.rs:231",
           "guard": {
             "kind": "anonymous"
           },
@@ -18844,7 +18844,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -18857,7 +18857,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -18925,7 +18925,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -18938,7 +18938,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -18952,7 +18952,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -18965,7 +18965,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -18979,7 +18979,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -18992,7 +18992,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -19351,7 +19351,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:214",
+          "source": "crates/content/src/pages.rs:221",
           "guard": {
             "kind": "anonymous"
           }
@@ -19364,7 +19364,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:214",
+          "source": "crates/content/src/pages.rs:221",
           "guard": {
             "kind": "anonymous"
           },
@@ -19644,7 +19644,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -19657,7 +19657,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -19698,7 +19698,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -19711,7 +19711,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -19725,7 +19725,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:238",
+          "source": "crates/content/src/pages.rs:245",
           "guard": {
             "kind": "anonymous"
           }
@@ -19745,7 +19745,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:238",
+          "source": "crates/content/src/pages.rs:245",
           "guard": {
             "kind": "anonymous"
           },
@@ -19821,7 +19821,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -19834,7 +19834,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },
@@ -19848,7 +19848,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           }
@@ -19861,7 +19861,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:258",
+          "source": "crates/content/src/pages.rs:265",
           "guard": {
             "kind": "anonymous"
           },

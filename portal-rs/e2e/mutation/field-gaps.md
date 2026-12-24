@@ -9,7 +9,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
 | admin | 678 | 665 |
-| content | 149 | 149 |
+| content | 150 | 150 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
 | web | 91 | 91 |
@@ -242,6 +242,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/content/revisions.html:64` · `POST /admin/pages/{slug}/{lang}/revisions/{source}/restore` · `expected_revision`, `reason`, `reviewed_source_revision`
 - `templates/events/calendar.html:19` · `GET /{lang}/events/calendar/month` · `month`
 - `templates/events/calendar.html:26` · `POST /{lang}/events/calendar/month` · `zone`
+- `templates/pages/faq.html:23` · `GET /{lang}/faq` · `q`
 - `templates/today/section.html:4` · `GET /{lang}/today` · `date`, `world`
 
 ## identity
