@@ -1519,7 +1519,7 @@ async fn operator_publishes_bilingual_signup_editions() -> Result<(), Box<dyn st
             )
             .await?;
         assert_eq!(response.status(), status);
-        let body = to_bytes(response.into_body(), 100_000).await?;
+        let body = to_bytes(response.into_body(), 300_000).await?;
         let body = std::str::from_utf8(&body)?;
         let ready = "All four editions are ready for live signup.";
         assert_eq!(body.contains(ready), status == StatusCode::OK);
