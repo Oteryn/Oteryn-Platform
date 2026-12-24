@@ -544,6 +544,22 @@ pub(crate) async fn view<B: Backend>(
     }
     Ok(page)
 }
+/// The route guard also admits support staff to the landing page. A permission
+/// refusal made behind it is audited here, once, as the guard audits its own.
+async fn audit_refusal<B: Backend, T>(
+    state: &Console<B>,
+    actor: CheckContext,
+    path: &str,
+    result: Result<T, Error>,
+) -> Result<T, Error> {
+    if matches!(result, Err(Error::Denied)) {
+        crate::web::refusal(&state.pool, actor.account, path, None)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+    }
+    result
+}
+
 pub(crate) async fn page<B: Backend>(
     State(state): State<Arc<Console<B>>>,
     Extension(actor): Extension<CheckContext>,
@@ -575,7 +591,8 @@ pub(crate) async fn page<B: Backend>(
         .lang
         .get_or_insert_with(|| oteryn_web::negotiate(&headers).code().to_owned());
     let character = input.character.clone();
-    let mut page = view(&scoped, actor, input).await?;
+    let result = view(&scoped, actor, input).await;
+    let mut page = audit_refusal(&state, actor, "/admin/console/players", result).await?;
     if let Some(character) = character {
         page.watchlisted =
             super::integrity::watch_badge(&state.pool, actor, &format!("character:{character}"))
@@ -665,7 +682,8 @@ pub(super) async fn search<B: Backend>(
     };
     let query = serde_urlencoded::to_string(&input).map_err(|_| Error::BadInput)?;
     input.validate()?;
-    state.check(actor, "game.player.read").await?;
+    let allowed = state.check(actor, "game.player.read").await;
+    audit_refusal(&state, actor, "/admin/console/players", allowed).await?;
     let backend = state.backend.for_session(session);
     if backend.advertised("player.search").await {
         match backend.players(actor, &input, "player.search").await {
@@ -720,13 +738,15 @@ pub(super) async fn retry<B: Backend>(
         sanctions_after,
     };
     input.validate()?;
-    state.check(actor, "game.player.read").await?;
+    let allowed = state.check(actor, "game.player.read").await;
+    audit_refusal(&state, actor, "/admin/console/players/retry", allowed).await?;
     let query = serde_urlencoded::to_string(&input).map_err(|_| Error::BadInput)?;
-    state
+    let result = state
         .backend
         .for_session(session)
         .retry_player_query(actor, &input, operation, request)
-        .await?;
+        .await;
+    audit_refusal(&state, actor, "/admin/console/players/retry", result).await?;
     Ok(axum::response::Redirect::to(&format!(
         "/admin/console/players?{query}"
     )))

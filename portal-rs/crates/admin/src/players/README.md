@@ -30,6 +30,12 @@ target, reason and the hold's order in the same transaction. It settles nothing:
 the held reversal and the order's review flag stay recorded. Releasing an absent
 hold is a no-op without an audit row (`?coin_hold=absent`).
 
+The `clear-comment` action removes one public character profile comment. It
+needs `support.enforcement.manage` besides support access, staff MFA and a
+reason, refuses staff accounts and a comment changed since the page was shown,
+and audits `players.profile_comment.cleared` without the text. Clearing an
+already empty comment is a no-op without an audit row.
+
 `OTERYN_ADMIN_PLAYERS=true` enables account features; the default is off.
 `OTERYN_ADMIN_PLAYER_CHARACTERS=true` separately enables character reads.
 Both use the T10b staff host/session/CSRF/MFA guard. The existing

@@ -82,3 +82,8 @@ save-status = Zapisz status konta
 support-reason = Sprawa zgłoszona do pomocy
 
 edit-delivery-paused = Wysyłka wiadomości weryfikacyjnych jest chwilowo niedostępna. Ponów zmianę po wznowieniu wysyłki.
+comments-title = Komentarze w profilach postaci
+comments-help = Usunięcie kasuje publiczny komentarz. Jego treść nie jest przechowywana.
+comment-clear = Usuń komentarz
+comment-cleared = Usunięto komentarz.
+comment-changed = Komentarz zmienił się po otwarciu tej strony. Otwórz konto ponownie i sprawdź go jeszcze raz.

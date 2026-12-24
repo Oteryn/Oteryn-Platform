@@ -25,7 +25,11 @@ impl From<staff_account::Error> for Error {
     }
 }
 
-async fn player_only(conn: &mut PgConnection, actor: Uuid, id: Uuid) -> Result<bool, Error> {
+pub(super) async fn player_only(
+    conn: &mut PgConnection,
+    actor: Uuid,
+    id: Uuid,
+) -> Result<bool, Error> {
     if actor == id {
         return Ok(false);
     }

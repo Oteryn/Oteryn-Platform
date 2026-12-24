@@ -588,6 +588,53 @@ fn name(entity: &Entity, lang: &str) -> String {
     }
     entity.key.clone()
 }
+/// Facts of a catalogue spell (`carrier` marks the payload). An absent or
+/// unexpected value is left out, never shown as zero or "no".
+fn spell_facts(data: &serde_json::Value, lang: &str) -> Vec<(String, String)> {
+    let carrier = match scalar(data, "carrier") {
+        "instant" => "carrier-instant",
+        "rune" => "carrier-rune",
+        _ => return Vec::new(),
+    };
+    let mut facts = vec![(t(lang, "carrier"), t(lang, carrier))];
+    let mut push = |field: &str, value: String| {
+        if !value.is_empty() {
+            facts.push((t(lang, field), value));
+        }
+    };
+    push("words", scalar(data, "words").into());
+    let vocations: Vec<_> = data
+        .get("vocations")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    push("vocations", vocations.join(", "));
+    for field in ["level", "magic_level", "mana", "soul"] {
+        if let Some(value) = data.get(field).filter(|v| v.is_number()) {
+            push(field, value.to_string());
+        }
+    }
+    for field in ["premium", "wheel_unlock"] {
+        if let Some(value) = data.get(field).and_then(|v| v.as_bool()) {
+            push(field, t(lang, if value { "yes" } else { "no" }));
+        }
+    }
+    let groups: Vec<_> = data
+        .get("groups")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|group| {
+            let name = scalar(group, "group");
+            let cooldown = group.get("cooldown_ms").filter(|v| v.is_number())?;
+            (!name.is_empty()).then(|| format!("{name} ({cooldown} ms)"))
+        })
+        .collect();
+    push("groups", groups.join(", "));
+    facts
+}
 struct Row {
     kind: String,
     key: String,
@@ -1141,6 +1188,9 @@ async fn detail(
         if let Some(value) = value.filter(|v| v.is_number() && !hidden_health) {
             facts.push((t(lang, field), value.to_string()));
         }
+    }
+    if entity.kind == "Spell" {
+        facts.extend(spell_facts(body(&entity), lang));
     }
     // A publication-pinned link requires a resolvable editorial binding.
     let markdown = entity_editorials(&state.pool, &[format!("{kind}:{key}")], lang, true).await;

@@ -215,6 +215,143 @@ fn malformed_worldproject_payloads_fail_with_matching_digests()
     Ok(())
 }
 
+/// Platform-owned vector (not a Game export): the sample plus one spell of each
+/// carrier. Entities stay sorted by type then key.
+fn spell_sample() -> Result<Value, serde_json::Error> {
+    let mut input = sample()?;
+    input["capability_manifest"][7]["support"] = "supported".into();
+    input["completeness_manifest"][7]["state"] = "complete".into();
+    let spells = [
+        json!({"type":"spell","capability_id":"spell","content_key":"oteryn:spell.light_healing",
+            "data":{"payload_revision":1,"definition_revision":"definition-r1","name":"Light Healing",
+                "carrier":"instant","words":"exura","vocations":["druid","paladin"],"level":8,
+                "mana":20,"soul":0,"cooldown_ms":1000,"premium":false,"wheel_unlock":false,
+                "groups":[{"group":"healing","cooldown_ms":1000},{"group":"focus","cooldown_ms":0}]}}),
+        json!({"type":"spell","capability_id":"spell","content_key":"oteryn:spell.rune.sudden_death",
+            "data":{"payload_revision":1,"definition_revision":"definition-r1","name":"Sudden Death",
+                "carrier":"rune","magic_level":15,"vocations":["sorcerer"],"level":45,"soul":5,
+                "cooldown_ms":4_294_967_295_i64,"premium":true,"wheel_unlock":false,
+                "groups":[{"group":"attack","cooldown_ms":2000}]}}),
+    ];
+    if let Some(entities) = input["entities"].as_array_mut() {
+        entities.extend(spells);
+    }
+    Ok(input)
+}
+
+#[test]
+fn spell_payload_accepts_instant_and_rune() -> Result<(), Box<dyn std::error::Error>> {
+    let artifact = emit(spell_sample()?);
+    let candidate = verify(&artifact.bytes, &artifact.sidecar, &fence(&artifact))?;
+    assert_eq!(candidate.require_complete(&["spell"]), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn spell_payload_refusals() -> Result<(), Box<dyn std::error::Error>> {
+    let sample = spell_sample()?;
+    // Entity 6 is the instant spell, 7 the rune. None removes the field.
+    let cases = [
+        ("/entities/6/data/price", Some(json!(100))),
+        ("/entities/6/data/formula", Some(json!("x"))),
+        ("/entities/6/data/power", Some(json!(1))),
+        ("/entities/6/data/payload_revision", Some(json!(2))),
+        ("/entities/6/data/definition_revision", None),
+        ("/entities/6/data/name", None),
+        ("/entities/6/data/name", Some(json!(""))),
+        ("/entities/6/data/name", Some(json!("n".repeat(257)))),
+        ("/entities/6/data/carrier", None),
+        ("/entities/6/data/carrier", Some(json!("conjure"))),
+        ("/entities/6/data/carrier", Some(json!("rune"))),
+        ("/entities/7/data/carrier", Some(json!("instant"))),
+        (
+            "/entities/6/content_key",
+            Some(json!("oteryn:spell.rune.light")),
+        ),
+        ("/entities/6/content_key", Some(json!("oteryn:spell."))),
+        (
+            "/entities/7/content_key",
+            Some(json!("oteryn:spell.sudden_death")),
+        ),
+        ("/entities/6/data/words", None),
+        ("/entities/6/data/words", Some(json!(" exura"))),
+        ("/entities/6/data/magic_level", Some(json!(1))),
+        ("/entities/7/data/magic_level", None),
+        (
+            "/entities/7/data/magic_level",
+            Some(json!(4_294_967_296_i64)),
+        ),
+        ("/entities/6/data/groups", Some(json!(["healing"]))),
+        ("/entities/7/data/words", Some(json!("adori"))),
+        ("/entities/6/data/vocations", None),
+        ("/entities/6/data/vocations", Some(json!([]))),
+        (
+            "/entities/6/data/vocations",
+            Some(json!(["paladin", "druid"])),
+        ),
+        (
+            "/entities/6/data/vocations",
+            Some(json!(["druid", "druid"])),
+        ),
+        ("/entities/6/data/vocations", Some(json!([1]))),
+        ("/entities/6/data/level", None),
+        ("/entities/6/data/level", Some(json!(-1))),
+        ("/entities/6/data/level", Some(json!("8"))),
+        ("/entities/6/data/soul", None),
+        ("/entities/6/data/soul", Some(json!(4_294_967_296_i64))),
+        ("/entities/6/data/mana", Some(Value::Null)),
+        ("/entities/6/data/mana", Some(json!(-1))),
+        ("/entities/6/data/cooldown_ms", None),
+        (
+            "/entities/6/data/cooldown_ms",
+            Some(json!(4_294_967_296_i64)),
+        ),
+        ("/entities/6/data/premium", None),
+        ("/entities/6/data/premium", Some(json!(0))),
+        ("/entities/6/data/wheel_unlock", Some(json!("no"))),
+        ("/entities/6/data/groups", None),
+        ("/entities/6/data/groups", Some(json!([]))),
+        (
+            "/entities/6/data/groups",
+            Some(json!([{"group":"healing","cooldown_ms":1},{"group":"healing","cooldown_ms":2}])),
+        ),
+        ("/entities/6/data/groups/0/cooldown_ms", None),
+        ("/entities/6/data/groups/0/cooldown_ms", Some(json!(-1))),
+        ("/entities/6/data/groups/0/extra", Some(json!(true))),
+    ];
+    let mut accepted = Vec::new();
+    for (path, replacement) in cases {
+        let mut input = sample.clone();
+        let (parent, field) = path.rsplit_once('/').ok_or("invalid test path")?;
+        let fields = input
+            .pointer_mut(parent)
+            .and_then(Value::as_object_mut)
+            .ok_or("test path must name an object")?;
+        match &replacement {
+            Some(value) => {
+                fields.insert(field.into(), value.clone());
+            }
+            None => {
+                assert!(fields.remove(field).is_some());
+            }
+        }
+        // A renamed key must keep the envelope order, so only the payload refuses it.
+        if let Some(entities) = input["entities"].as_array_mut() {
+            entities.sort_by_key(|e| (e["type"].to_string(), e["content_key"].to_string()));
+        }
+        let artifact = emit(input);
+        let result = verify(&artifact.bytes, &artifact.sidecar, &fence(&artifact));
+        if !matches!(result, Err(Error::InvalidInput)) {
+            accepted.push((path, replacement, result.err()));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "expected invalid input for {accepted:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn matching_retained_publication_must_pass_current_payload_validation()
 -> Result<(), Box<dyn std::error::Error>> {

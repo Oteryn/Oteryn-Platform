@@ -1093,7 +1093,7 @@ pub(crate) async fn read_request<T>(
     }
 }
 
-async fn refusal(
+pub(crate) async fn refusal(
     pool: &PgPool,
     actor: Uuid,
     target: &str,

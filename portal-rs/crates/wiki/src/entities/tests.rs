@@ -1313,6 +1313,170 @@ async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200()
     db.close().await;
 }
 
+/// Platform-owned public-view vector with one spell of each carrier.
+fn spell_snapshot(spells: bool) -> catalog_fixture::Fixture {
+    let capabilities = [
+        "achievement",
+        "creature",
+        "creature_loot",
+        "item",
+        "npc",
+        "npc_shop",
+        "quest",
+        "spell",
+    ];
+    let mut value = catalog_fixture::supported_source();
+    value["authority_epoch"] = "preproduction-unallocated".into();
+    value["content_profile_id"] = "oteryn:profile.public-content-view-v1".into();
+    value["required_capabilities"] = json!([]);
+    let used = |c: &str| c == "item" || (spells && c == "spell");
+    value["capability_manifest"] = capabilities
+        .iter()
+        .map(|c| json!({"capability_id":c,"support":if used(c) {"supported"} else {"unsupported"}}))
+        .collect();
+    value["completeness_manifest"] = capabilities
+        .iter()
+        .map(|c| json!({"capability_id":c,"state":if used(c) {"complete"} else {"unknown"}}))
+        .collect();
+    let mut entities = vec![
+        json!({"type":"item","capability_id":"item","content_key":"oteryn:item.vector",
+        "data":{"payload_revision":1,"definition_revision":"definition-r1",
+            "materializable":false,"stack_class":"Unknown","name":"Vector item"}}),
+    ];
+    if spells {
+        entities.push(json!({"type":"spell","capability_id":"spell",
+            "content_key":"oteryn:spell.light_healing",
+            "data":{"payload_revision":1,"definition_revision":"definition-r1",
+                "name":"Light Healing","carrier":"instant","words":"exura",
+                "vocations":["druid","paladin"],"level":8,"mana":20,"soul":0,
+                "cooldown_ms":1000,"premium":false,"wheel_unlock":true,
+                "groups":[{"group":"healing","cooldown_ms":1000}]}}));
+        entities.push(json!({"type":"spell","capability_id":"spell",
+            "content_key":"oteryn:spell.rune.sudden_death",
+            "data":{"payload_revision":1,"definition_revision":"definition-r1",
+                "name":"Sudden Death","carrier":"rune","magic_level":15,
+                "vocations":["sorcerer"],"level":45,"soul":5,"cooldown_ms":2000,
+                "premium":true,"wheel_unlock":false,
+                "groups":[{"group":"attack","cooldown_ms":2000}]}}));
+    }
+    value["entities"] = entities.into();
+    catalog_fixture::emit(value)
+}
+
+#[tokio::test]
+async fn published_spells_show_on_list_and_detail_only_when_allowed() {
+    use oteryn_world::catalog::CatalogStore;
+    let Some(mut db) = Database::open().await else {
+        return;
+    };
+    let candidate = |fixture: &catalog_fixture::Fixture| {
+        oteryn_world::catalog::verify(
+            &fixture.bytes,
+            &fixture.sidecar,
+            &fixture_source(fixture).fence,
+        )
+        .unwrap()
+    };
+    let without = spell_snapshot(false);
+    let first = candidate(&without);
+    first.persist_inactive(&db.pool).await.unwrap();
+    first.publish(&db.pool).await.unwrap();
+    db.catalog = Some(CatalogStore::new(
+        db.pool.clone(),
+        Some(fixture_source(&without)),
+    ));
+    for lang in ["pl", "en"] {
+        assert_eq!(
+            db.get(&format!("/{lang}/wiki/spells"), true).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    let with = spell_snapshot(true);
+    let next = candidate(&with);
+    next.persist_inactive(&db.pool).await.unwrap();
+    next.publish(&db.pool).await.unwrap();
+    db.catalog = Some(CatalogStore::new(
+        db.pool.clone(),
+        Some(fixture_source(&with)),
+    ));
+    let instant = "oteryn:spell.light_healing";
+    let rune = "oteryn:spell.rune.sudden_death";
+    for lang in ["pl", "en"] {
+        let (status, list) = db.get(&format!("/{lang}/wiki/spells"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!list.contains("Light Healing") && !list.contains("Sudden Death"));
+        let detail = format!("/{lang}/wiki/spells/{}", segment(instant));
+        assert_eq!(db.get(&detail, true).await.0, StatusCode::NOT_FOUND);
+    }
+    for key in [instant, rune] {
+        db.world().allow("Spell", key).await.unwrap();
+    }
+    for lang in ["pl", "en"] {
+        let (status, list) = db.get(&format!("/{lang}/wiki/spells"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains("Light Healing") && list.contains("Sudden Death"));
+        let row = |label: &str, value: &str| {
+            let label = t(lang, label);
+            assert!(!label.is_empty());
+            format!("<dt>{label}</dt><dd>{value}</dd>")
+        };
+        let (carrier_instant, carrier_rune) = (t(lang, "carrier-instant"), t(lang, "carrier-rune"));
+        let (yes, no) = (t(lang, "yes"), t(lang, "no"));
+        assert!(!carrier_instant.is_empty() && !carrier_rune.is_empty());
+        assert!(!yes.is_empty() && !no.is_empty());
+        for (key, rows, absent) in [
+            (
+                instant,
+                vec![
+                    row("carrier", &carrier_instant),
+                    row("words", "exura"),
+                    row("vocations", "druid, paladin"),
+                    row("level", "8"),
+                    row("mana", "20"),
+                    row("soul", "0"),
+                    row("cooldown_ms", "1000"),
+                    row("premium", &no),
+                    row("wheel_unlock", &yes),
+                    row("groups", "healing (1000 ms)"),
+                ],
+                vec!["magic_level"],
+            ),
+            (
+                rune,
+                vec![
+                    row("carrier", &carrier_rune),
+                    row("magic_level", "15"),
+                    row("soul", "5"),
+                    row("premium", &yes),
+                ],
+                vec!["words", "mana"],
+            ),
+        ] {
+            let (status, html) = db
+                .get(&format!("/{lang}/wiki/spells/{}", segment(key)), true)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            for expected in rows {
+                assert!(html.contains(&expected), "{lang} {key} {expected}");
+            }
+            for label in absent {
+                assert!(!html.contains(&format!("<dt>{}</dt>", t(lang, label))));
+            }
+        }
+    }
+    db.world().deny("Spell", rune).await.unwrap();
+    let detail = format!("/en/wiki/spells/{}", segment(rune));
+    assert_eq!(db.get(&detail, true).await.0, StatusCode::NOT_FOUND);
+    assert!(
+        !db.get("/en/wiki/spells", true)
+            .await
+            .1
+            .contains("Sudden Death")
+    );
+    db.close().await;
+}
+
 #[path = "../../../world/tests/support/catalog.rs"]
 mod catalog_fixture;
 

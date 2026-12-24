@@ -11,6 +11,7 @@ use sqlx::{PgConnection, PgPool};
 use std::future::Future;
 use uuid::Uuid;
 
+mod comment;
 mod edit;
 mod edits;
 pub mod http;

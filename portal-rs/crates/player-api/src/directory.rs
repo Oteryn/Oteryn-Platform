@@ -1,7 +1,7 @@
 //! Client directory v1. Only explicit public labels and the current owner's roster reach the wire.
 use super::{
     Api, MAX_DIRECTORY_CHANNELS, MAX_DIRECTORY_WORLDS, MAX_OWNER_CHARACTERS, bearer, failure,
-    no_store, projected_characters, recheck_owner,
+    no_store, projected_characters, recheck_owner, refused,
 };
 use axum::{
     Router,
@@ -11,7 +11,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use oteryn_gameauth::tickets::{Error, Principal};
+use oteryn_gameauth::{
+    refusal_log,
+    tickets::{Error, Principal},
+};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, types::Json};
 
@@ -93,6 +96,7 @@ async fn get_directory(
     body: Bytes,
 ) -> Response {
     if !directory.api.tickets.available() {
+        refusal_log::warn("directory", "native_login_disabled", None);
         return StatusCode::NOT_FOUND.into_response();
     }
     if uri.query().is_some() || !body.is_empty() {
@@ -118,10 +122,17 @@ async fn get_directory(
 
 impl Directory {
     async fn response(&self, headers: &HeaderMap) -> Result<Vec<u8>, DirectoryError> {
+        let log = |error: &Error| refused("directory", *error);
+        let unreadable = || refusal_log::warn("directory", "directory_read_unavailable", None);
+        let rejected = || refusal_log::warn("directory", "directory_snapshot_rejected", None);
         let owner = if headers.contains_key(header::AUTHORIZATION) {
-            let token = bearer(headers)?;
-            let principal = self.api.tickets.account(token).await?;
-            self.api.tickets.directory_budget(token).await?;
+            let token = bearer(headers).inspect_err(log)?;
+            let principal = self.api.tickets.account(token).await.inspect_err(log)?;
+            self.api
+                .tickets
+                .directory_budget(token)
+                .await
+                .inspect_err(log)?;
             Some((token, principal))
         } else {
             None
@@ -130,8 +141,10 @@ impl Directory {
         let (public_revision, owner_revision, roster_size, mut worlds) = self
             .read_public(principal)
             .await
+            .inspect_err(|_| unreadable())
             .map_err(|_| DirectoryError::ReadUnavailable)?;
         if worlds.len() > usize::from(MAX_DIRECTORY_WORLDS) {
+            rejected();
             return Err(Error::Unavailable.into());
         }
         for world in &worlds {
@@ -141,21 +154,24 @@ impl Directory {
                     !display_text(&channel.name, 96) || !display_text(&channel.region, 32)
                 })
             {
+                rejected();
                 return Err(Error::Unavailable.into());
             }
         }
 
         if let Some((_, principal)) = owner {
-            let characters = projected_characters(&self.api, principal).await?;
+            let characters = projected_characters(&self.api, principal, "directory").await?;
             // A committed transfer can hide rows before the snapshot revision advances.
             // Wait for republication instead of serving a smaller roster at the old epoch.
             if usize::try_from(roster_size).ok() != Some(characters.len()) {
+                refusal_log::warn("directory", "directory_roster_mismatch", None);
                 return Err(DirectoryError::ReadUnavailable);
             }
             for character in characters {
                 let world_id = character.world_id.to_string();
                 if let Some(world) = worlds.iter_mut().find(|world| world.id == world_id) {
                     if !display_text(&character.name, MAX_CHARACTER_NAME) {
+                        rejected();
                         return Err(Error::Unavailable.into());
                     }
                     world.characters.push(Character {
@@ -167,11 +183,17 @@ impl Directory {
         }
 
         // Both revisions are nonnegative signed bigints, so their sum fits u64.
-        let epoch = u64::try_from(public_revision).map_err(|_| Error::Unavailable)?
-            + u64::try_from(owner_revision).map_err(|_| Error::Unavailable)?;
-        let body =
-            serde_json::to_vec(&Snapshot { epoch, worlds }).map_err(|_| Error::Unavailable)?;
+        let epoch = u64::try_from(public_revision)
+            .map_err(|_| Error::Unavailable)
+            .inspect_err(|_| rejected())?
+            + u64::try_from(owner_revision)
+                .map_err(|_| Error::Unavailable)
+                .inspect_err(|_| rejected())?;
+        let body = serde_json::to_vec(&Snapshot { epoch, worlds })
+            .map_err(|_| Error::Unavailable)
+            .inspect_err(|_| rejected())?;
         if body.len() > MAX_BODY {
+            rejected();
             return Err(Error::Unavailable.into());
         }
 
@@ -184,12 +206,16 @@ impl Directory {
             .bind(principal.account_id)
             .fetch_optional(&self.pool)
             .await
+            .inspect_err(|_| unreadable())
             .map_err(|_| DirectoryError::ReadUnavailable)?
             .unwrap_or_default();
             if revision != owner_revision {
+                refusal_log::warn("directory", "directory_snapshot_changed", None);
                 return Err(Error::Unavailable.into());
             }
-            recheck_owner(&self.api, token, principal).await?;
+            recheck_owner(&self.api, token, principal)
+                .await
+                .inspect_err(log)?;
         }
         Ok(body)
     }

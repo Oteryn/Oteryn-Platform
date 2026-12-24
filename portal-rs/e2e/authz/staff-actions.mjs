@@ -1,6 +1,6 @@
 import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
 import { withEmailChangeWorker } from './email-change-worker.mjs';
@@ -108,6 +108,11 @@ async function playerCommands({ request, token, definition, path, guard, source,
   const [{ kick, submission }] = await query('SELECT uuidv7() AS kick, uuidv7() AS submission');
   const newEmail = `matrix-staff-${submission}@example.invalid`;
   const security = { reason: 'support_case' };
+  const comment = 'Authorization fixture comment';
+  const character = randomUUID();
+  await query('INSERT INTO character_profiles(account_id,character_id,comment) VALUES($1,$2,$3)',
+    [target, character, comment]);
+  const seen = createHash('sha256').update(comment).digest('hex');
   const field = (value, column) => [{ value }, 'players.account.edited', edited, [column, value]];
   const cases = {
     note: [{ body: reason }, 'players.note.added'],
@@ -117,6 +122,7 @@ async function playerCommands({ request, token, definition, path, guard, source,
     'verify-identity': [{ ticket }, 'players.mfa_reset.identity_verified'],
     'request-reset': [{ evidence }, 'players.mfa_reset.requested'],
     'approve-reset': [{ request: reset }, 'players.mfa_reset.completed'],
+    'clear-comment': [{ ...security, character, seen }, 'players.profile_comment.cleared'],
     'review-flag': [{ ...security, body: 'yes' }, 'players.flags.changed'],
     'account-email': [{ ...security, body: newEmail, submission }, 'players.email.change_requested'],
     // A suspension needs a verified, active account, so it follows the other commands.
@@ -159,6 +165,10 @@ async function playerCommands({ request, token, definition, path, guard, source,
           if (stored) {
             const [account] = await query('SELECT to_jsonb(a) AS row FROM accounts a WHERE id=$1', [subject]);
             expect(String(account.row[stored[0]]), `${action} stored its value`).toBe(stored[1]);
+          }
+          if (action === 'clear-comment') {
+            expect(await query('SELECT comment FROM character_profiles WHERE account_id=$1 AND character_id=$2',
+              [target, character])).toEqual([{ comment: '' }]);
           }
           if (action === 'review-flag') {
             expect(await query('SELECT 1 FROM staff_account_flags WHERE account_id=$1 AND needs_review', [target]))

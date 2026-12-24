@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 674 | 661 |
+| admin | 678 | 665 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
@@ -77,16 +77,17 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `crates/admin/src/players/page.html:11` · `POST /admin/players/{id}` · `action`, `reason`, `request`
 - `crates/admin/src/players/page.html:25` · `GET /admin/players` · `field`, `match`, `q`
 - `crates/admin/src/players/page.html:61` · `POST /admin/players/{id}` · `action`, `reason`, `value`
-- `crates/admin/src/players/page.html:97` · `POST /admin/players/{id}` · `action`, `body`
-- `crates/admin/src/players/page.html:111` · `POST /admin/players/{id}` · `action`, `body`, `submission`
-- `crates/admin/src/players/page.html:122` · `POST /admin/players/{id}` · `action`, `body`
-- `crates/admin/src/players/page.html:135` · `POST /admin/players/{id}` · `action`, `body`, `submission`
-- `crates/admin/src/players/page.html:136` · `POST /admin/players/{id}` · `action`, `reason`
-- `crates/admin/src/players/page.html:146` · `POST /admin/players/{id}` · `action`, `reason`, `request`
-- `crates/admin/src/players/page.html:149` · `POST /admin/players/{id}` · `action`, `ticket`
-- `crates/admin/src/players/page.html:150` · `POST /admin/players/{id}` · `action`, `evidence`, `reason`
-- `crates/admin/src/players/page.html:151` · `POST /admin/players/{id}` · `action`, `hold`, `reason`
-- `crates/admin/src/players/page.html:153` · `POST /admin/players/{id}` · `action`, `request`
+- `crates/admin/src/players/page.html:101` · `POST /admin/players/{id}` · `action`, `character`, `reason`, `seen`
+- `crates/admin/src/players/page.html:117` · `POST /admin/players/{id}` · `action`, `body`
+- `crates/admin/src/players/page.html:131` · `POST /admin/players/{id}` · `action`, `body`, `submission`
+- `crates/admin/src/players/page.html:142` · `POST /admin/players/{id}` · `action`, `body`
+- `crates/admin/src/players/page.html:155` · `POST /admin/players/{id}` · `action`, `body`, `submission`
+- `crates/admin/src/players/page.html:156` · `POST /admin/players/{id}` · `action`, `reason`
+- `crates/admin/src/players/page.html:166` · `POST /admin/players/{id}` · `action`, `reason`, `request`
+- `crates/admin/src/players/page.html:169` · `POST /admin/players/{id}` · `action`, `ticket`
+- `crates/admin/src/players/page.html:170` · `POST /admin/players/{id}` · `action`, `evidence`, `reason`
+- `crates/admin/src/players/page.html:171` · `POST /admin/players/{id}` · `action`, `hold`, `reason`
+- `crates/admin/src/players/page.html:173` · `POST /admin/players/{id}` · `action`, `request`
 - `crates/admin/templates/support_queue.html:6` · `GET /admin/support/tickets` · `category`, `status`
 - `templates/admin/alert_triage.html:21` · `POST /console/monitoring/alerts` · `lang`, `scope`
 - `templates/admin/alert_triage.html:69` · `POST /console/monitoring/alerts/ack` · `alert_id`, `lang`, `request`

@@ -38,6 +38,9 @@ World updates never rewrite prose.
 The projection recognizes the pinned native source's definition/declaration,
 spell bundle, known item presentation and creature authoring profile shapes.
 Only selected numeric facts, names, category and classification are rendered.
+Catalogue spells (marked by `carrier`) also show their published type, words,
+vocations, requirements, costs, premium and wheel flags and cooldown groups; an
+absent value is left out, never shown as zero.
 Unknown item presentation states remain unknown; hidden creature health is
 omitted. Source metadata, raw payloads, dialogue and unapproved related entities
 are never rendered. Tests use synthetic data rather than copied game fixtures.

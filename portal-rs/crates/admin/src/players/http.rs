@@ -140,6 +140,8 @@ struct Action {
     hold: Option<Uuid>,
     ticket: Option<Uuid>,
     value: Option<String>,
+    character: Option<Uuid>,
+    seen: Option<String>,
 }
 #[derive(Template)]
 #[template(path = "page.html", config = "src/players/askama.toml")]
@@ -158,6 +160,7 @@ struct Page {
     characters_search: bool,
     feedback: String,
     edit_fields: Vec<EditField>,
+    comments: Vec<comment::ProfileComment>,
     edit_target: Option<Uuid>,
     accounts: Vec<Account>,
     account: Option<Account>,
@@ -283,6 +286,7 @@ impl Page {
             characters_search: false,
             feedback: String::new(),
             edit_fields: Vec::new(),
+            comments: Vec::new(),
             edit_target: None,
             accounts: vec![],
             account: None,
@@ -397,6 +401,7 @@ struct ResultQuery {
     request: Option<Uuid>,
     coin_hold: Option<String>,
     edited: Option<bool>,
+    comment_cleared: Option<bool>,
     evidence: Option<Uuid>,
 }
 async fn detail<A: AccountStateReader, I: Accounts>(
@@ -439,6 +444,10 @@ async fn detail<A: AccountStateReader, I: Accounts>(
             value,
         })
         .collect();
+    page.comments = s.profile_comments(context, id).await?;
+    if query.comment_cleared == Some(true) {
+        page.feedback = page.t("comment-cleared");
+    }
     if let Some(changed) = query.edited {
         page.feedback = page.t(if changed {
             "edit-saved"
@@ -591,6 +600,60 @@ async fn change<A: AccountStateReader, I: Accounts>(
             Err(error) => return Err(error),
         }
         return Ok(Redirect::to(&location).into_response());
+    }
+    if form.action == "clear-comment" {
+        let view_authority = authority.clone();
+        let result = staff_actions::run(
+            &s.pool,
+            staff_actions::Guard {
+                actor: context,
+                authority: &authority,
+                csrf: csrf.map(|Extension(proof)| proof),
+            },
+            staff_actions::Action {
+                permission: Permission::ManageSupportEnforcement,
+                reason: &form.reason,
+                reason_codes: &[staff_actions::ACCOUNT_REASON],
+                step_up: staff_actions::StepUp::SessionMfa,
+            },
+            || {
+                let digest = form.seen.clone().filter(|seen| seen.len() == 64);
+                match (form.character, digest) {
+                    (Some(character), Some(seen)) if !id.is_nil() => {
+                        Ok((vec![id], (character, seen)))
+                    }
+                    _ => Err(staff_actions::Error::Invalid),
+                }
+            },
+            move |db, (character, seen)| {
+                Box::pin(async move {
+                    use crate::rbac::MutationCheck;
+                    view_authority
+                        .check(db, context, Permission::ManageSupportTickets)
+                        .await?;
+                    comment::clear(db, context.account, id, character, &seen).await
+                })
+            },
+        )
+        .await;
+        let response = match result {
+            Ok(()) => Redirect::to(&format!("{location}?comment_cleared=true")).into_response(),
+            Err(staff_actions::Error::Conflict) => {
+                let mut page = Page::new(language(&headers));
+                page.feedback = page.t("comment-changed");
+                page.edit_target = Some(id);
+                render_status(&page, StatusCode::CONFLICT)
+            }
+            Err(error) => {
+                let fallback = oteryn_ui::Registry::default().chrome(
+                    language(&headers),
+                    &location,
+                    oteryn_ui::Account::Anonymous,
+                );
+                error.response(chrome.as_ref().map_or(&fallback, |Extension(value)| value))
+            }
+        };
+        return Ok(response);
     }
     if let Some(field) = edits::Field::parse(&form.action) {
         let view_authority = authority.clone();

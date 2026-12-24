@@ -109,8 +109,7 @@ export async function exerciseConsole(request, locale, token, definition, accoun
         expect(location.searchParams.get('q')).toBe('Local Fixture');
       }
       if (before) {
-        const outerDenial = definition.role && !definition.permissions.includes('admin.access');
-        await verifyRefusal(before, outerDenial ? ['admin.access.denied'] : []);
+        await verifyRefusal(before, definition.role ? ['admin.access.denied'] : []);
       }
     } finally {
       await response.dispose();

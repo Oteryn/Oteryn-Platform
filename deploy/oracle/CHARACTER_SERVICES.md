@@ -184,8 +184,10 @@ the client such a UUID first.
 The client ID must be a lowercase UUID, for example
 `019a0000-0000-7000-8000-0000000c11e7`, and the database must hold an enabled row for
 it. Any other ID signs the player in, but the portal then refuses the character list
-and the game ticket with `401`. Register it once after the first deploy, and again
-after a deploy that discarded the database:
+and the game ticket with `401`. On a host without production state, a deploy registers every `client_id`
+of a configuration with `"enabled": true`, after the migration. It also enables such a
+row again, so remove a client from the file to keep it disabled. To register one
+without a deploy:
 
 ```sh
 docker exec oteryn-staging-portal-1 /app/oteryn-portal seed oauth-native-client \
@@ -359,6 +361,58 @@ docker run --rm --network oteryn-staging_net --env-file "run/$(cat run/current)/
 
 The file is `admission-custody.bin` in `custody`; the wrapping key stays in
 `character-services-tls/`. Use the evidence purpose that the Game coordinator gives.
+
+#### Lifetime and rotation of the signing key
+
+The signing key on a test host has no expiry date and nothing rotates it: it stays the
+active key for as long as its custody and the database that trusts it are kept. The
+90-day rotation in the gateway login contract is a production proposal. Rotate here
+after any suspicion that the custody and wrapping key were copied, or to rehearse the
+rotation with the Game coordinator. Each step is one run of the block below, with
+`action` and `kid` set: a `kid` never used before for `stage`, the same one for
+`activate`, the old key for `retire`, the leaked key for `revoke`. The issuer holds the custody lock, so the block stops `portal-public`
+(players see the portal as down) and starts it again, also after a failure. The gateway
+shares the network of `portal-public`, so the block restarts it too.
+
+1. `stage` publishes the new key as next.
+2. `activate` a few minutes later switches signing to it. It refuses while the
+   publication overlap has not passed; run it again later.
+3. `retire` the old key id at least 70 seconds after its last grant.
+
+`revoke` removes a key from trust at once, for a key that leaked. After revoking the
+active key, game logins fail until a new key is staged and activated.
+
+```sh
+(
+set -euo pipefail
+cd /opt/oteryn-staging
+action=stage
+kid=<key id>
+state=$PWD/character-services-state
+test -s character-services-tls/admission-wrapping.key || { echo 'wrapping key is missing or empty' >&2; exit 1; }
+test ! -e "$state/custody/admission-wrapping.key" || { echo 'custody already holds a wrapping key' >&2; exit 1; }
+restore() {
+  rm -f "$state/custody/admission-wrapping.key"
+  docker start oteryn-staging-portal-public-1
+  if [ -n "$(docker ps -aq --filter 'name=^oteryn-staging-staging-gateway-1$')" ]; then
+    docker restart oteryn-staging-staging-gateway-1
+  fi
+}
+trap restore EXIT
+docker stop oteryn-staging-portal-public-1
+install -m 0600 -o 10001 -g 10001 character-services-tls/admission-wrapping.key "$state/custody/"
+docker run --rm --network oteryn-staging_net --env-file "run/$(cat run/current)/portal.env" \
+  -e GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE=fresh_admission \
+  -e GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY=/run/character-services-state/witness \
+  -v "$state/custody:/run/character-services-state/custody" \
+  -v "$state/witness:/run/character-services-state/witness" \
+  "$(docker inspect -f '{{.Config.Image}}' oteryn-staging-portal-1)" \
+  seed signing-key "{\"action\":\"$action\",\"directory\":\"/run/character-services-state/custody\",\"keyId\":\"$kid\"}"
+)
+```
+
+The command needs `PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED=true` in the deployed
+settings. Retry an interrupted step with the same `action` and `kid`.
 
 The opt-in `character-services` Compose profile publishes the configured
 listener ports on host IPv4 loopback. The relay passes TCP bytes to

@@ -707,6 +707,86 @@ async fn postgres_http_four_pages_filters_host_and_read_only()
 }
 
 #[tokio::test]
+async fn postgres_a_refused_players_or_audit_open_is_audited_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED: PORTAL_TEST_DATABASE_URL unset");
+        return Ok(());
+    };
+    let db = Database::open(&url).await?;
+    let (ok, no) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    for (role, landing, search, audit) in [
+        ("content_editor", no, no, no),
+        ("security_admin", no, no, ok),
+        ("support", ok, no, no),
+        ("game_support", ok, ok, ok),
+    ] {
+        let actor = actor();
+        sqlx::query(
+            "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=$2",
+        )
+        .bind(actor.account)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+        let app = super::super::access::router(
+            db.pool.clone(),
+            Flags { console: true },
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Browser(actor.account),
+            Accounts,
+            super::super::access::StoredMetadata::new(
+                db.pool.clone(),
+                Flags { console: true },
+                Accounts,
+                crate::control::Config { enabled: false },
+            ),
+        );
+        for (path, expected) in [
+            ("/admin/console/players", landing),
+            ("/admin/console/players?q=Knight", search),
+            ("/admin/console/audit", audit),
+        ] {
+            let count = || {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM audit_log
+                     WHERE actor=$1 AND action='admin.access.denied'",
+                )
+                .bind(actor.account)
+                .fetch_one(&db.pool)
+            };
+            let before = count().await?;
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("host", "staff.test")
+                        .header("sec-fetch-site", "same-origin")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected, "{role} {path}");
+            assert_eq!(
+                count().await? - before,
+                i64::from(expected == no),
+                "{role} {path}"
+            );
+        }
+    }
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a2_inventory_and_sanctions_audit_distinct_requests_and_fail_closed()
 -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
