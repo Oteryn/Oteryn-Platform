@@ -98,13 +98,17 @@ async fn db_only_a_higher_revision_replaces_the_world_rule() {
             ),
         )
     };
+    let conflict = |revision| {
+        let (_, body) = accepted(revision);
+        (StatusCode::CONFLICT, body.replace("accepted", "conflict"))
+    };
     for _ in 0..2 {
         assert_eq!(send(POLICY.into()).await, accepted(2));
         assert!(held().await);
     }
     let required = POLICY.replace("FORBIDDEN", "REQUIRED");
     for stale in [required.clone(), required.replace("\"2\"", "\"1\"")] {
-        assert_eq!(send(stale).await.0, StatusCode::CONFLICT);
+        assert_eq!(send(stale).await, conflict(2));
         assert!(held().await);
     }
     assert_eq!(

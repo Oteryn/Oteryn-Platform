@@ -27,8 +27,10 @@ pub async fn vocation_in_game(conn: &mut PgConnection, world: Uuid) -> Result<bo
 
 impl Commands {
     /// `PublishWorldCreationPolicyV1`: only a higher revision replaces the held rule;
-    /// an exact repeat succeeds and anything else at or below it conflicts.
-    pub(super) async fn publish_policy(&self, raw: &[u8]) -> Result<String, Error> {
+    /// an exact repeat succeeds and anything else at or below it conflicts. Returns
+    /// whether the rule was accepted and the answer, which names the held revision so
+    /// that a restored Game can raise its own above it.
+    pub(super) async fn publish_policy(&self, raw: &[u8]) -> Result<(bool, String), Error> {
         let v = decode(raw, 512)?;
         exact(
             &v,
@@ -82,26 +84,29 @@ impl Commands {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if stored == 0 {
-            let same: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM character_creation_policies
-                 WHERE world_id=$1 AND vocation_at_creation=$2 AND policy_revision=$3)",
+        let (accepted, held) = if stored == 0 {
+            sqlx::query_as::<_, (bool, i64)>(
+                "SELECT vocation_at_creation=$2 AND policy_revision=$3, policy_revision
+                 FROM character_creation_policies WHERE world_id=$1",
             )
             .bind(world)
             .bind(rule)
             .bind(revision)
             .fetch_one(&mut *tx)
-            .await?;
-            if !same {
-                return Err(Error::Conflict);
-            }
-        }
+            .await?
+        } else {
+            (true, revision)
+        };
         tx.commit().await?;
-        encode(&object(vec![
+        let answer = encode(&object(vec![
             ("contract_version", Value::Unsigned(1)),
-            ("result", text("accepted")),
+            (
+                "result",
+                text(if accepted { "accepted" } else { "conflict" }),
+            ),
             ("world_id", text(world)),
-            ("policy_revision", text(revision)),
-        ]))
+            ("policy_revision", text(held)),
+        ]))?;
+        Ok((accepted, answer))
     }
 }

@@ -142,7 +142,11 @@ async fn read(State(state): State<HttpState>, body: Bytes) -> Response {
     answer(state.commands.read(&body).await)
 }
 async fn world_policy(State(state): State<HttpState>, body: Bytes) -> Response {
-    answer(state.commands.publish_policy(&body).await)
+    match state.commands.publish_policy(&body).await {
+        Ok((true, raw)) => answer(Ok(raw)),
+        Ok((false, raw)) => (StatusCode::CONFLICT, answer(Ok(raw))).into_response(),
+        Err(error) => answer(Err(error)),
+    }
 }
 async fn receipt(State(state): State<HttpState>, body: Bytes) -> Response {
     answer(

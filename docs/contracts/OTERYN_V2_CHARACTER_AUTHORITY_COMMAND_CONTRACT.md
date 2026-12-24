@@ -349,7 +349,7 @@ These are the v1 members, with `requested_sex` and then `requested_vocation` ins
 
 #### Create intent v3 and the World creation policy
 
-Owner decision 2026-12-24: the player chooses the vocation in the game. Proposed on the Game side in `docs/contracts/OTERYN_GAME_CHARACTER_VOCATIONLESS_CREATION_V1_PROPOSAL.md` at `Oteryn/Oteryn-Game@ff158a318b59d33c0cd025fe9a12f918e10e4254`. The Platform side is behind `OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED` (default off) and stays off until the deployed Game accepts it.
+Owner decision 2026-12-24: the player chooses the vocation in the game. Proposed on the Game side in `docs/contracts/OTERYN_GAME_CHARACTER_VOCATIONLESS_CREATION_V1_PROPOSAL.md` at `Oteryn/Oteryn-Game@a0f8b2d8e0f7709ce6f90001fe57b7019f89c9b6`. The Platform side is behind `OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED` (default off) and stays off until the deployed Game accepts it.
 
 - Create v3 is create v2 with `contract_version` 3 and without `requested_vocation`. Absence is the only spelling: a null, empty or `None` value is invalid. v2 stays valid.
 - An operation is served in the version it was issued in and never converted. The same submission re-issued in the other version is an identity conflict.
@@ -359,9 +359,10 @@ Owner decision 2026-12-24: the player chooses the vocation in the game. Proposed
 {"contract_version":1,"operation":"PublishWorldCreationPolicyV1","source_authority":"oteryn:character-authority:primary","world_id":"01934f10-7c02-7001-805b-3b1122334401","vocation_at_creation":"FORBIDDEN","policy_revision":"2","observed_at":"1790000000"}
 ```
 
-- `vocation_at_creation` is `REQUIRED` or `FORBIDDEN`. A higher `policy_revision` replaces the held policy. The same revision with the same value succeeds without a change. A lower revision, or the same revision with another value, is `409`. An unknown World is `404` and a malformed body is `400`. Success is `{"contract_version":1,"result":"accepted","world_id":"…","policy_revision":"2"}`.
+- `vocation_at_creation` is `REQUIRED` or `FORBIDDEN`. A higher `policy_revision` replaces the held policy. The same revision with the same value succeeds without a change. A lower revision, or the same revision with another value, is `409`. An unknown World is `404` and a malformed body is `400`. Success is `{"contract_version":1,"result":"accepted","world_id":"…","policy_revision":"2"}`. The `409` body names the held revision, `{"contract_version":1,"result":"conflict","world_id":"…","policy_revision":"7"}`, so a restored Game can raise its own above it and publish again.
+- Until the choice is made, Game refuses a Bazaar listing and a World transfer of the character with the existing `CHAR_CMD_CHARACTER_NOT_TRANSFERABLE`.
 - The policy only keeps Platform forms in step. Game decides each create itself and may answer the final result code `CHAR_CMD_VOCATION_MODE_MISMATCH` (create only). The player then starts a new creation with the matching form.
-- Rollback: Platform stops issuing create v3 and bootstrap v5 before an older Game starts.
+- Rollback, in this order: Game publishes `REQUIRED` for every World and Platform holds it; Platform stops issuing create v3 and bootstrap v5; 300 seconds pass, the longest life of an intent; Game stops the publisher; the older Game starts.
 - Vectors: `docs/contracts/fixtures/character-create-v3/`, checked byte for byte by `portal-rs/crates/characters/src/commands/create_v3_tests.rs`.
 
 ### 2. Rename character
