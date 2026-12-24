@@ -315,7 +315,9 @@ Before it stops anything, the deploy also refuses an enabled push when:
 - `host.json` does not give `portal-public` at least 1g, for example
   `"limits": {"portal-public": {"cpus": 0.1, "memory": "1g"}}`.
 
-Wiki entity pages answer "unavailable" until the first push activates.
+Wiki entity pages answer "unavailable" until the first push activates. New
+records stay hidden until staff show them on `/admin/world`, one by one or a
+whole kind at once; a test host with a staff host has that page on.
 
 | Key | Holds | Format | Source |
 |---|---|---|---|

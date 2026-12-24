@@ -1658,6 +1658,8 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         flags = staging.TEST_HOST_FLAGS + staging.TEST_HOST_ADMIN_FLAGS
         self.assertFalse(set(flags) & set(staging.OFF))
+        # Without it nobody can approve wiki records on the test host.
+        self.assertIn('OTERYN_WORLD_ADMIN', staging.TEST_HOST_ADMIN_FLAGS)
         analytics = ('OTERYN_ADMIN_ANALYTICS_AUTHORITY', 'OTERYN_ADMIN_ANALYTICS_PRIVACY')
         production = self.root / 'production-state'
         production.mkdir()
