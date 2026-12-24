@@ -74,3 +74,6 @@ warn_build_differs = Węzeł zgłasza inną kompilację.
 primary_world = główny, wiki podąża za nim
 no_warnings = Brak
 rollback_paused_push = Automatyczna publikacja wiki jest wstrzymana przez przywrócenie wersji przez personel. Przywrócenie skonfigurowanego katalogu ją wznawia, ale nie pokazuje nowszego buildu odebranego w międzyczasie: serwer gry musi opublikować go ponownie.
+waiting = Wpisy czekające na decyzję
+waiting_help = Te wpisy są gotowe do publikacji, ale gracze ich jeszcze nie widzą. Pokazanie całego rodzaju nie odkrywa wpisów ukrytych wcześniej.
+show_all = Pokaż wszystkie graczom

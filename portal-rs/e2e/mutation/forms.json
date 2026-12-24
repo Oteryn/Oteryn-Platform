@@ -1909,6 +1909,29 @@
         "_csrf",
         "action",
         "version",
+        "kind"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "visibility_kind"
+        },
+        {
+          "name": "kind",
+          "value": "{{ group.kind }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/world/index.html:64",
+      "ordinal": 1,
+      "action": "/admin/world",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "version",
         "kind",
         "key",
         "row_revision",
@@ -1935,7 +1958,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:64",
+      "source": "templates/admin/world/index.html:67",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],

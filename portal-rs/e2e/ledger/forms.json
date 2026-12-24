@@ -4028,6 +4028,23 @@
     "fields": [
       "_csrf",
       "action",
+      "kind",
+      "version"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/world/index.html",
+    "line": 64,
+    "action": "/admin/world",
+    "method": "POST",
+    "route_pattern": "/admin/world",
+    "crate": "world",
+    "fields": [
+      "_csrf",
+      "action",
       "allowed",
       "key",
       "kind",
@@ -4040,7 +4057,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 64,
+    "line": 67,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
