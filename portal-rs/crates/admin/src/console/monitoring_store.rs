@@ -88,11 +88,11 @@ impl StoredChannel {
                 .cloned()
                 .ok_or(Error::Unavailable);
         }
-        let mut selectors = target.world_id.iter().chain(&target.node_id).peekable();
-        if selectors.peek().is_none()
-            || selectors.any(|id| {
-                id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
-            })
+        let unusable =
+            |id: &str| id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control);
+        if (target.world_id.is_none() && target.node_id.is_none())
+            || target.world_id.as_deref().is_some_and(unusable)
+            || target.node_id.as_deref().is_some_and(unusable)
             || (target.account_ref.is_some() || target.character_id.is_some())
                 && !(operation == control::catalog::DELETION_STATUS
                     && control::catalog::valid_read_target(operation, target))
