@@ -51,6 +51,8 @@ test('FAQ follows staff publication and ticket access stays in the account', asy
   const slug = `editorial-${crypto.randomUUID()}`;
   const faq = `/${lang}/faq`;
   const url = `${faq}/${slug}`;
+  // A question of no known topic is listed on the last main topic.
+  const list = `${faq}?topic=rules`;
   const title = { en: `Editor question ${slug}`, pl: `Pytanie redakcji ${slug}` };
   const answer = { en: 'Check the settings for your account.', pl: 'Sprawdź ustawienia swojego konta.' };
   const editor = await seedEditor(browser, info);
@@ -62,7 +64,7 @@ test('FAQ follows staff publication and ticket access stays in the account', asy
   try {
     await save('en', answer.en);
     await save('pl', answer.pl);
-    await visit(page, faq, 200, { lang });
+    await visit(page, list, 200, { lang });
     await expect(page.locator(`main a[href="${url}"]`)).toHaveCount(0);
     await visit(page, url, 404);
     await expect(page.locator('main')).not.toContainText(title[lang]);
@@ -71,7 +73,7 @@ test('FAQ follows staff publication and ticket access stays in the account', asy
     const published = new Date(Date.now() - 60_000).toISOString();
     await save('en', answer.en, published);
     await save('pl', answer.pl, published);
-    await visit(page, faq, 200, { lang });
+    await visit(page, list, 200, { lang });
     await page.getByRole('link', { name: title[lang], exact: true }).click();
     await expect(page.locator('main h1')).toHaveText(title[lang]);
     await expect(page.locator('main article')).toContainText(answer[lang]);
@@ -79,7 +81,7 @@ test('FAQ follows staff publication and ticket access stays in the account', asy
 
     await save('en', answer.en);
     await visit(page, url, 404);
-    await visit(page, faq, 200, { lang });
+    await visit(page, list, 200, { lang });
     await expect(page.locator(`main a[href="${url}"]`)).toHaveCount(0);
   } finally {
     await editor.context.close();
@@ -124,7 +126,7 @@ test('i18n-parity for editorial and navigation messages', () => {
       expect(Object.keys(pl).sort()).toEqual(Object.keys(en).sort());
     }
     for (const key of directory === 'templates/pages'
-      ? ['faq-title', 'faq-empty', 'faq-previous', 'faq-next', 'faq-back', 'faq-editor-help', 'next-page']
+      ? ['faq-title', 'faq-empty', 'faq-previous', 'faq-next', 'faq-back', 'faq-overview', 'faq-editor-help', 'next-page']
       : ['thais-nav-start', 'shell-faq']) {
       expect(en[key], `English ${key}`).toBeTruthy();
       expect(pl[key], `Polish ${key}`).toBeTruthy();

@@ -13,9 +13,18 @@ entries. A later migration adds answers to common player questions. Both
 preserve existing page slugs, including drafts. Staff can update
 these editions from `/admin/pages`. To add a question at `/faq/{slug}`, use
 `faq-{slug}` as its CMS page slug, the question as its title, and the answer
-as its Markdown body. The FAQ index lists only published current editions,
-grouped by the first word of `{slug}`: `account`, `character`, `bazaar`, `coins`
-or `premium`, `game`, `client`; any other word goes to "Rules and support".
+as its Markdown body. Only published current editions are listed.
+
+`/faq` is the overview: six main topics with their subtopics, two hand-picked
+lists and a search box (`?q=`, title and answer, without regard to case or Polish
+marks). `?topic={key}` shows a topic's subtopics or questions. The tree is
+`TOPICS` in `src/pages/faq.rs`, and its labels are the `faq-topic-*` texts.
+A published question that the tree does not list appears under "More questions"
+of a main topic chosen by the first word of `{slug}`: `account`, `bazaar`,
+`character`, `password` or `world` (Account), `payment`, `premium` or `refund`
+(Payments), `coins` or `store` (Coins), `game` (Gameplay), `client` (Technical
+support); any other word goes to "Rules and support". An answer about something
+that does not work yet starts with "Not available yet"; update it when it does.
 The support pages link to the existing account-only ticket flow.
 
 Legal content starts empty until an operator installs the legal defaults,
