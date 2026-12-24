@@ -486,7 +486,7 @@ async fn db_enqueue_retries_paging_and_backlog_are_serialized() {
             ..
         } = &mut changed
         {
-            (*s, *v) = (sex, vocation);
+            (*s, *v) = (sex, Some(vocation));
         }
         assert!(matches!(
             c.enqueue(&accounts, decision, "same", changed).await,

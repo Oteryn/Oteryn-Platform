@@ -573,7 +573,9 @@ async fn world_that_leaves_the_vocation_to_the_game_queues_create_v3()
         oteryn_identity::accounts::Accounts::create(&mut tx, "in-game@example.test", "hash", "en")
             .await?
             .ok_or("new account")?;
-    character::enqueue(&mut tx, account.id, selection, 300).await?;
+    character::enqueue(&mut tx, account.id, selection, 300)
+        .await
+        .map_err(|_| "enqueue")?;
     tx.commit().await?;
     let (raw, binding): (String, String) =
         sqlx::query_as("SELECT intent_json,binding_json FROM character_commands")
