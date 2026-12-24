@@ -706,7 +706,8 @@ pub(super) async fn preview_receipt(
            AND q.expires_at>clock_timestamp()
            AND a.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
            AND (q.target->>'world_id' IS NULL OR q.target->>'world_id'=ANY(a.served_worlds))
-           AND (q.target->>'node_id' IS NULL OR q.target->>'node_id'=ANY(a.served_nodes))
+           AND (q.target->>'node_id' IS NULL OR q.target->>'node_id'=ANY(a.served_nodes)
+               OR (cardinality(a.served_nodes)=0 AND q.target->>'world_id' IS NOT NULL))
            AND EXISTS (SELECT 1 FROM audit_log e WHERE e.request_id=q.request_id
                AND e.action='admin.control.transition' AND e.after->>'status'='succeeded'
                AND e.after->>'owner_epoch'=a.owner_epoch::text)

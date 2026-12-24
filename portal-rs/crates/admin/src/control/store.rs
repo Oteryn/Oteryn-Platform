@@ -222,6 +222,22 @@ pub struct Agent {
     pub connected: bool,
 }
 
+impl Agent {
+    /// Whether this agent answers for every World and node the target names. An agent that
+    /// lists no nodes serves the live nodes of its Worlds, so it takes a node only together
+    /// with one of those Worlds; the Game refuses a node that World does not have.
+    pub(crate) fn serves(&self, target: &Target) -> bool {
+        target
+            .world_id
+            .as_ref()
+            .is_none_or(|id| self.served_worlds.contains(id))
+            && target.node_id.as_ref().is_none_or(|id| {
+                self.served_nodes.contains(id)
+                    || (self.served_nodes.is_empty() && target.world_id.is_some())
+            })
+    }
+}
+
 /// Configured result authority and scope for the ratified agent channel.
 pub(crate) struct ChannelDelivery<'a> {
     pub worlds: &'a [String],
@@ -1095,7 +1111,8 @@ impl Store {
                       AND (routed.target<>a.agent_id OR routed.after->>'owner_epoch'<>a.owner_epoch::text)
                 ))
                 AND ((r.target->>'world_id') IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))
-                AND ((r.target->>'node_id') IS NULL OR r.target->>'node_id'=ANY(a.served_nodes))
+                AND ((r.target->>'node_id') IS NULL OR r.target->>'node_id'=ANY(a.served_nodes)
+                    OR (cardinality(a.served_nodes)=0 AND r.target->>'world_id' IS NOT NULL))
                 AND ($14 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM admin_control_agents other
                     WHERE other.agent_id<>a.agent_id AND other.owner_epoch>=a.owner_epoch
                     AND (r.target->>'world_id'=ANY(other.served_worlds)
@@ -1336,7 +1353,8 @@ impl Store {
         let owns: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM admin_control_agents a
             WHERE a.agent_id=$1 AND a.owner_epoch=$2
             AND ($3::text IS NULL OR $3=ANY(a.served_worlds))
-            AND ($4::text IS NULL OR $4=ANY(a.served_nodes))
+            AND ($4::text IS NULL OR $4=ANY(a.served_nodes)
+                OR (cardinality(a.served_nodes)=0 AND $3::text IS NOT NULL))
             AND ($5 OR NOT EXISTS (SELECT 1 FROM admin_control_agents other WHERE other.agent_id<>a.agent_id
                 AND other.owner_epoch>=a.owner_epoch
                 AND ($3::text=ANY(other.served_worlds) OR $4::text=ANY(other.served_nodes)))))")

@@ -9,23 +9,27 @@ const ENTITY_FIELDS: &[&str] = &["payload_revision", "definition_revision"];
 const U32_MAX: i64 = u32::MAX as i64;
 /// The wiki projection's key and name bounds: a longer value would silently
 /// withhold the whole category, so it is refused here instead.
-const SPELL_KEY_BYTES: usize = 512;
-const SPELL_NAME_BYTES: usize = 256;
+const PROJECTED_KEY_BYTES: usize = 512;
+const PROJECTED_NAME_BYTES: usize = 256;
 
 pub(super) fn validate(snapshot: &Snapshot, entities: &BTreeMap<&str, &str>) -> Result<()> {
     if snapshot.content_profile_id != PROFILE {
         return Ok(());
     }
     if snapshot.authority_epoch != "preproduction-unallocated"
-        || snapshot.capability_manifest.len() != CAPABILITIES.len()
+        || !states_every_capability(snapshot)
         || !snapshot.tombstones.is_empty()
     {
         return Err(Error::InvalidInput);
     }
 
     let mut emitted = BTreeSet::new();
+    let mut towns = Towns::default();
     for entity in &snapshot.entities {
         validate_entity(entity)?;
+        if entity.r#type == "town" {
+            towns.admit(&entity.data)?;
+        }
         emitted.insert(entity.capability_id.as_str());
     }
     for relation in &snapshot.relations {
@@ -47,6 +51,43 @@ pub(super) fn validate(snapshot: &Snapshot, entities: &BTreeMap<&str, &str>) -> 
         }
     }
     Ok(())
+}
+
+/// The envelope already refuses unknown and repeated names. `town` joined the
+/// profile later, so an export from before it may leave out exactly that one.
+fn states_every_capability(snapshot: &Snapshot) -> bool {
+    CAPABILITIES.iter().all(|name| {
+        *name == "town"
+            || snapshot
+                .capability_manifest
+                .iter()
+                .any(|stated| stated.capability_id == *name)
+    })
+}
+
+/// A town id, name and area each belong to one town of the snapshot.
+#[derive(Default)]
+struct Towns<'a> {
+    ids: BTreeSet<i64>,
+    names: BTreeSet<&'a str>,
+    areas: BTreeSet<&'a str>,
+}
+
+impl<'a> Towns<'a> {
+    fn admit(&mut self, data: &'a Value) -> Result<()> {
+        if self
+            .ids
+            .insert(integer(&data["town_id"], 0, i64::from(u16::MAX))?)
+            && self.names.insert(source_text(&data["name"])?)
+            && data["area_key"]
+                .as_str()
+                .is_none_or(|area| self.areas.insert(area))
+        {
+            Ok(())
+        } else {
+            Err(Error::InvalidInput)
+        }
+    }
 }
 
 fn validate_entity(entity: &Entity) -> Result<()> {
@@ -98,6 +139,7 @@ fn validate_entity(entity: &Entity) -> Result<()> {
         "creature" => validate_creature(data),
         "npc" => exact_fields(data, ENTITY_FIELDS, &[]),
         "spell" => validate_spell(&entity.content_key, data),
+        "town" => validate_town(&entity.content_key, data),
         _ => Err(Error::InvalidInput),
     }
 }
@@ -179,14 +221,14 @@ fn validate_spell(content_key: &str, data: &Value) -> Result<()> {
         _ => return Err(Error::InvalidInput),
     };
     // The rune namespace sits inside `oteryn:spell.`, so only a rune may use it.
-    if content_key.len() > SPELL_KEY_BYTES
+    if content_key.len() > PROJECTED_KEY_BYTES
         || !content_key
             .strip_prefix(prefix)
             .is_some_and(|slug| !slug.is_empty())
         || (prefix == "oteryn:spell." && content_key.starts_with("oteryn:spell.rune."))
         || data.get(carried).is_none()
         || data.get(not_carried).is_some()
-        || source_text(&data["name"])?.len() > SPELL_NAME_BYTES
+        || source_text(&data["name"])?.len() > PROJECTED_NAME_BYTES
     {
         return Err(Error::InvalidInput);
     }
@@ -225,6 +267,42 @@ fn validate_spell(content_key: &str, data: &Value) -> Result<()> {
         return Err(Error::InvalidInput);
     }
     Ok(())
+}
+
+/// One town of the World map. The area link is optional: some towns have no area,
+/// and the area's slug may differ from the town's name.
+fn validate_town(content_key: &str, data: &Value) -> Result<()> {
+    exact_fields(
+        data,
+        &["payload_revision", "definition_revision", "town_id", "name"],
+        &["area_key"],
+    )?;
+    if content_key.len() > PROJECTED_KEY_BYTES
+        || content_key
+            .strip_prefix("oteryn:town.")
+            .is_none_or(str::is_empty)
+        || source_text(&data["name"])?.len() > PROJECTED_NAME_BYTES
+        || data
+            .get("area_key")
+            .is_some_and(|area| !area.as_str().is_some_and(town_area))
+    {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+
+fn town_area(key: &str) -> bool {
+    key.len() <= PROJECTED_KEY_BYTES
+        && key
+            .strip_prefix("oteryn:content.area.")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(level, slug)| {
+                matches!(level, "city" | "region" | "subregion")
+                    && !slug.is_empty()
+                    && slug
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
 }
 
 fn check_damage_type<'a>(value: &'a Value, previous: &mut Option<&'a str>) -> Result<()> {

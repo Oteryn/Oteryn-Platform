@@ -1086,14 +1086,20 @@ async fn house_listing_refuses_bad_page() -> TestResult {
 }
 
 #[test]
-fn town_label_reads_city_keys_and_keeps_other_values() {
+fn town_label_reads_area_keys_and_keeps_other_values() {
     assert_eq!(town_label(CITY), "Liberty Bay");
+    assert_eq!(town_label("oteryn:content.area.region.krailos"), "Krailos");
+    assert_eq!(
+        town_label("oteryn:content.area.subregion.cobra_bastion"),
+        "Cobra Bastion"
+    );
     for raw in [
         "example",
         "oteryn:content.area.city.",
         "oteryn:content.area.city.liberty__bay",
         "oteryn:content.area.city.port.hope",
-        "oteryn:content.area.region.liberty_bay",
+        "oteryn:content.area.region.",
+        "oteryn:content.area.island.liberty_bay",
     ] {
         assert_eq!(town_label(raw), raw);
     }
@@ -1131,6 +1137,61 @@ async fn postgres_house_town_names_follow_published_world_content() -> TestResul
             .map(String::as_str),
         Some("Ab'Dendriel")
     );
+
+    // A town of the published Game catalogue names its area, once allowed. Its key and
+    // the area's slug need not match the name.
+    const NAMED: &str = "oteryn:content.area.subregion.island_port";
+    const TOWN: &str = "oteryn:town.newhaven";
+    let snapshot = format!("sha256:{}", "b".repeat(64));
+    let catalog = "01934f10-7c02-7001-805b-3b1122334498";
+    sqlx::query("INSERT INTO world_catalog_candidates(snapshot_id,artifact_sha256,source_revision,authority_epoch,ruleset_id,content_profile_id,artifact) VALUES($1,repeat('b',64),repeat('b',40),'epoch','ruleset','profile','x')")
+        .bind(&snapshot)
+        .execute(&d.db)
+        .await?;
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1::uuid,repeat('b',40),'ready')")
+        .bind(catalog)
+        .execute(&d.db)
+        .await?;
+    sqlx::query("INSERT INTO world_catalog_versions(snapshot_id,version_id,capabilities) VALUES($1,$2::uuid,ARRAY['town'])")
+        .bind(&snapshot)
+        .bind(catalog)
+        .execute(&d.db)
+        .await?;
+    for (key, area, name) in [
+        (TOWN, NAMED, "Newhaven"),
+        ("oteryn:town.ab_dendriel", STORED, "Ab'Dendriel City"),
+    ] {
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES ($1::uuid,'Town',$2,jsonb_build_object('area_key',$3::text,'name',$4::text),true)")
+            .bind(catalog)
+            .bind(key)
+            .bind(area)
+            .bind(name)
+            .execute(&d.db)
+            .await?;
+    }
+    let keys = [STORED.to_owned(), NAMED.to_owned()];
+    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) SELECT 'Town',key,true FROM world_entities WHERE kind='Town'")
+        .execute(&d.db)
+        .await?;
+    // Stored but not the published catalogue.
+    let names = town_names(&d.db, &keys).await;
+    assert_eq!(names.get(NAMED), None);
+    assert_eq!(names.get(STORED).map(String::as_str), Some("Ab'Dendriel"));
+    sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1 WHERE singleton")
+        .bind(&snapshot)
+        .execute(&d.db)
+        .await?;
+    let names = town_names(&d.db, &keys).await;
+    assert_eq!(names.get(NAMED).map(String::as_str), Some("Newhaven"));
+    assert_eq!(
+        names.get(STORED).map(String::as_str),
+        Some("Ab'Dendriel City")
+    );
+    sqlx::query("UPDATE world_visibility SET allowed=false WHERE kind='Town' AND key=$1")
+        .bind(TOWN)
+        .execute(&d.db)
+        .await?;
+    assert_eq!(town_names(&d.db, &keys).await.get(NAMED), None);
 
     // The page shows a readable town rather than the raw key.
     register_world(&d.db).await?;

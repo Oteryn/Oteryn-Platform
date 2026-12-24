@@ -3157,7 +3157,7 @@
   },
   {
     "template": "templates/admin/live_worlds.html",
-    "line": 20,
+    "line": 22,
     "action": "/{lang}/admin/console/worlds",
     "method": "GET",
     "route_pattern": "/{lang}/admin/console/worlds",
@@ -3172,7 +3172,7 @@
   },
   {
     "template": "templates/admin/live_worlds.html",
-    "line": 44,
+    "line": 46,
     "action": "/{lang}/admin/console/worlds",
     "method": "POST",
     "route_pattern": "/{lang}/admin/console/worlds",
@@ -3192,7 +3192,7 @@
   },
   {
     "template": "templates/admin/live_worlds.html",
-    "line": 63,
+    "line": 66,
     "action": "/{lang}/admin/console/worlds/drain",
     "method": "POST",
     "route_pattern": "/{lang}/admin/console/worlds/drain",
@@ -3343,7 +3343,7 @@
   },
   {
     "template": "templates/admin/node_telemetry.html",
-    "line": 41,
+    "line": 42,
     "action": "/console/monitoring/nodes",
     "method": "POST",
     "route_pattern": "/console/monitoring/nodes",
@@ -3352,7 +3352,8 @@
       "_csrf",
       "lang",
       "metric",
-      "node"
+      "node",
+      "world"
     ],
     "buttons": [
       null

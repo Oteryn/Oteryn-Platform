@@ -319,6 +319,14 @@ fn spell_payload_refusals() -> Result<(), Box<dyn std::error::Error>> {
         ("/entities/6/data/groups/0/cooldown_ms", Some(json!(-1))),
         ("/entities/6/data/groups/0/extra", Some(json!(true))),
     ];
+    refuse_each(&sample, &cases)
+}
+
+/// Every case breaks one member of a valid sample; None removes it.
+fn refuse_each(
+    sample: &Value,
+    cases: &[(&str, Option<Value>)],
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut accepted = Vec::new();
     for (path, replacement) in cases {
         let mut input = sample.clone();
@@ -327,7 +335,7 @@ fn spell_payload_refusals() -> Result<(), Box<dyn std::error::Error>> {
             .pointer_mut(parent)
             .and_then(Value::as_object_mut)
             .ok_or("test path must name an object")?;
-        match &replacement {
+        match replacement {
             Some(value) => {
                 fields.insert(field.into(), value.clone());
             }
@@ -350,6 +358,109 @@ fn spell_payload_refusals() -> Result<(), Box<dyn std::error::Error>> {
         "expected invalid input for {accepted:?}"
     );
     Ok(())
+}
+
+/// Platform-owned vector (not a Game export): the sample plus the ninth capability,
+/// with one town that has no area and one whose area slug differs from its name.
+fn town_sample() -> Result<Value, serde_json::Error> {
+    let mut input = sample()?;
+    for (manifest, state) in [
+        (
+            "capability_manifest",
+            json!({"capability_id":"town","support":"supported"}),
+        ),
+        (
+            "completeness_manifest",
+            json!({"capability_id":"town","state":"complete"}),
+        ),
+    ] {
+        if let Some(entries) = input[manifest].as_array_mut() {
+            entries.push(state);
+        }
+    }
+    let towns = [
+        json!({"type":"town","capability_id":"town","content_key":"oteryn:town.dawnport_tutorial",
+            "data":{"payload_revision":1,"definition_revision":"definition-r1","town_id":0,
+                "name":"Dawnport Tutorial"}}),
+        json!({"type":"town","capability_id":"town","content_key":"oteryn:town.newhaven",
+            "data":{"payload_revision":1,"definition_revision":"definition-r1","town_id":65535,
+                "name":"Newhaven","area_key":"oteryn:content.area.subregion.island_port"}}),
+    ];
+    if let Some(entities) = input["entities"].as_array_mut() {
+        entities.extend(towns);
+    }
+    Ok(input)
+}
+
+#[test]
+fn town_payload_joins_the_profile_without_refusing_older_exports()
+-> Result<(), Box<dyn std::error::Error>> {
+    let artifact = emit(town_sample()?);
+    let candidate = verify(&artifact.bytes, &artifact.sidecar, &fence(&artifact))?;
+    assert_eq!(candidate.require_complete(&["town"]), Ok(()));
+
+    // `town` alone may be absent; every other capability must still be stated.
+    let older = emit(sample()?);
+    verify(&older.bytes, &older.sidecar, &fence(&older))?;
+    for mut input in [sample()?, town_sample()?] {
+        for manifest in ["capability_manifest", "completeness_manifest"] {
+            if let Some(entries) = input[manifest].as_array_mut() {
+                entries.retain(|entry| entry["capability_id"] != "quest");
+            }
+        }
+        let artifact = emit(input);
+        assert_eq!(
+            verify(&artifact.bytes, &artifact.sidecar, &fence(&artifact)).err(),
+            Some(Error::InvalidInput)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn town_payload_refusals() -> Result<(), Box<dyn std::error::Error>> {
+    // Entity 6 has no area, 7 names one.
+    refuse_each(
+        &town_sample()?,
+        &[
+            ("/entities/6/data/payload_revision", Some(json!(2))),
+            ("/entities/6/data/definition_revision", None),
+            ("/entities/6/data/position", Some(json!([1, 2, 7]))),
+            ("/entities/6/content_key", Some(json!("oteryn:town."))),
+            (
+                "/entities/6/content_key",
+                Some(json!("oteryn:content.area.city.thais")),
+            ),
+            ("/entities/6/data/town_id", None),
+            ("/entities/6/data/town_id", Some(json!(-1))),
+            ("/entities/6/data/town_id", Some(json!(65_536))),
+            ("/entities/6/data/town_id", Some(json!("1"))),
+            ("/entities/6/data/town_id", Some(json!(65_535))),
+            ("/entities/6/data/name", None),
+            ("/entities/6/data/name", Some(json!(""))),
+            ("/entities/6/data/name", Some(json!(" Thais"))),
+            ("/entities/6/data/name", Some(json!("n".repeat(257)))),
+            ("/entities/6/data/name", Some(json!("Newhaven"))),
+            ("/entities/6/data/area_key", Some(Value::Null)),
+            (
+                "/entities/6/data/area_key",
+                Some(json!("oteryn:content.area.subregion.island_port")),
+            ),
+            (
+                "/entities/7/data/area_key",
+                Some(json!("oteryn:content.area.city.")),
+            ),
+            (
+                "/entities/7/data/area_key",
+                Some(json!("oteryn:content.area.island.port")),
+            ),
+            (
+                "/entities/7/data/area_key",
+                Some(json!("oteryn:content.area.city.port.hope")),
+            ),
+            ("/entities/7/data/area_key", Some(json!("newhaven"))),
+        ],
+    )
 }
 
 #[tokio::test]

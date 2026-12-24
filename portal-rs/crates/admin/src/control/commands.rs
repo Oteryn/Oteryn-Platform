@@ -337,18 +337,8 @@ impl Commands {
                 })
         };
         let owner_offers = |target: &Target| {
-            let matches = |agent: &super::Agent| {
-                target
-                    .world_id
-                    .as_ref()
-                    .is_none_or(|id| agent.served_worlds.contains(id))
-                    && target
-                        .node_id
-                        .as_ref()
-                        .is_none_or(|id| agent.served_nodes.contains(id))
-            };
             agents.iter().any(|agent| {
-                matches(agent)
+                agent.serves(target)
                     && offered(agent)
                     && bindings.as_ref().is_none_or(|bindings| {
                         bindings.iter().any(|binding| {
@@ -375,14 +365,32 @@ impl Commands {
                                 ..Default::default()
                             })
                         });
-                    let node = matches!(op.name, "node.drain" | "ops.alerts.ack")
+                    let node = op.name == "ops.alerts.ack"
                         && agent.served_nodes.iter().any(|id| {
                             owner_offers(&Target {
                                 node_id: Some(id.clone()),
                                 ..Default::default()
                             })
                         });
-                    world || node
+                    // A drain names a World and one of its nodes. Without a fixed node list
+                    // the World alone decides here and the reviewed target names the node.
+                    let drain = op.name == "node.drain"
+                        && agent.served_worlds.iter().any(|world| {
+                            let target = |node: Option<&String>| Target {
+                                world_id: Some(world.clone()),
+                                node_id: node.cloned(),
+                                ..Default::default()
+                            };
+                            if agent.served_nodes.is_empty() {
+                                owner_offers(&target(None))
+                            } else {
+                                agent
+                                    .served_nodes
+                                    .iter()
+                                    .any(|node| owner_offers(&target(Some(node))))
+                            }
+                        });
+                    world || node || drain
                 }) || (op.name == "ops.alerts.ack" && global_owner())
             },
             |target| {
@@ -1101,14 +1109,9 @@ impl Commands {
         target: &Target,
     ) -> Result<(), Error> {
         if op.name == "node.drain" {
-            let node = target.node_id.as_deref().ok_or(Error::InvalidInput)?;
             ownership_lock(tx, true).await?;
             let agents = self.store.agents_in(&mut **tx).await?;
-            let owner = drain_owner(&agents, node).ok_or(Error::Unavailable)?;
-            if target
-                .world_id
-                .as_ref()
-                .is_some_and(|world| !owner.served_worlds.contains(world))
+            if drain_owner(&agents, target).is_none()
                 || self.disabled_reason(op, &agents, Some(target)).is_some()
             {
                 return Err(Error::Unavailable);
@@ -1627,10 +1630,14 @@ pub(crate) fn has_result_authority(
     })
 }
 
-pub(crate) fn drain_owner<'a>(agents: &'a [Agent], node: &str) -> Option<&'a Agent> {
+/// A drain closes the whole World's admission, so its target names the World and the node.
+pub(crate) fn drain_owner<'a>(agents: &'a [Agent], target: &Target) -> Option<&'a Agent> {
+    if target.world_id.is_none() || target.node_id.is_none() {
+        return None;
+    }
     let owner = agents
         .iter()
-        .filter(|agent| agent.served_nodes.iter().any(|id| id == node))
+        .filter(|agent| agent.serves(target))
         .max_by_key(|agent| agent.owner_epoch)?;
     (catalog::current_channel_owner(owner, agents)
         && owner.advertised_operations.iter().any(|op| {
@@ -1822,7 +1829,7 @@ pub(crate) fn validate_target(
     let character = target.character_id.is_some();
     let account = target.account_ref.is_some();
     let valid = match op.name {
-        "node.drain" => node && !character && !account,
+        "node.drain" => world && node && !character && !account,
         "ops.alerts.ack" => !character && !account,
         "sanction.ban.account" => world && !character && account,
         "sanction.ban.character" | "player.kick" | "player.message" | "player.teleport" => {

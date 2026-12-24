@@ -1247,7 +1247,7 @@
       ]
     },
     {
-      "source": "templates/admin/live_worlds.html:44",
+      "source": "templates/admin/live_worlds.html:46",
       "ordinal": 1,
       "action": "{{ action }}",
       "actionVariants": [],
@@ -1269,7 +1269,7 @@
       ]
     },
     {
-      "source": "templates/admin/live_worlds.html:63",
+      "source": "templates/admin/live_worlds.html:66",
       "ordinal": 1,
       "action": "{{ drain_action }}",
       "actionVariants": [],
@@ -1381,13 +1381,14 @@
       ]
     },
     {
-      "source": "templates/admin/node_telemetry.html:41",
+      "source": "templates/admin/node_telemetry.html:42",
       "ordinal": 1,
       "action": "/console/monitoring/nodes?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
         "lang",
+        "world",
         "node",
         "metric"
       ],
@@ -7251,7 +7252,7 @@
       "route": "/console/monitoring/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/node_telemetry.rs:146",
+          "source": "crates/admin/src/console/node_telemetry.rs:161",
           "handler": "submit::"
         }
       ]

@@ -975,6 +975,7 @@ async fn exercise_command_views(
         (
             "node.drain",
             Target {
+                world_id: Some("world-a".into()),
                 node_id: Some("node-a".into()),
                 ..Target::default()
             },
@@ -1665,8 +1666,8 @@ async fn post_worker_receipt(
         vec![crate::control_http::AgentBinding {
             agent_id: "worker".into(),
             identity: identity.clone(),
-            allowed_worlds: vec!["world-a".into()],
-            allowed_nodes: vec!["node-a".into()],
+            allowed_worlds: vec!["world-drain".into()],
+            allowed_nodes: vec![],
             result_key: Some((key.verifying_key(), validity)),
         }],
         store.phase2().clone(),
@@ -2053,11 +2054,13 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
             operation_version: 1,
             kind: Kind::Command,
         }],
-        served_worlds: vec![],
-        served_nodes: vec!["node-a".into()],
+        // No fixed node list: the agent serves the live nodes of its World.
+        served_worlds: vec!["world-drain".into()],
+        served_nodes: vec![],
         owner_epoch: 2,
     };
     let target = Target {
+        world_id: Some("world-drain".into()),
         node_id: Some("node-a".into()),
         ..Default::default()
     };
@@ -2103,7 +2106,7 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
                 2,
                 1,
                 ChannelDelivery {
-                    worlds: &[],
+                    worlds: &agent.served_worlds,
                     nodes: &agent.served_nodes,
                     validity,
                 },
@@ -2117,7 +2120,7 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
     let binding = crate::control_http::AgentBinding {
         agent_id: agent.agent_id.clone(),
         identity: oteryn_internal_api::guard::Identity::san("urn:test:scheduled-worker")?,
-        allowed_worlds: vec![],
+        allowed_worlds: agent.served_worlds.clone(),
         allowed_nodes: agent.served_nodes.clone(),
         result_key: Some((
             ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key(),
@@ -2143,6 +2146,26 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
     ));
     sqlx::query("INSERT INTO role_permissions(role_id,permission) SELECT id,'game.node.read' FROM roles WHERE key='game_operator'")
         .execute(pool).await?;
+
+    // A drain closes the World, so a target without it, or of another World, is refused.
+    for (world, node) in [
+        (None, Some("node-a")),
+        (Some("world-drain"), None),
+        (Some("world-a"), Some("node-a")),
+    ] {
+        let target = Target {
+            world_id: world.map(Into::into),
+            node_id: node.map(Into::into),
+            ..Target::default()
+        };
+        assert!(
+            service
+                .preview(requester, "node.drain", target, "{}")
+                .await
+                .is_err(),
+            "{world:?} {node:?}"
+        );
+    }
 
     let immediate = service
         .preview(requester, "node.drain", target.clone(), "{}")
@@ -2172,7 +2195,7 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
     assert_eq!(retry?, immediate);
 
     let delivery = ChannelDelivery {
-        worlds: &[],
+        worlds: &agent.served_worlds,
         nodes: &agent.served_nodes,
         validity,
     };
@@ -2278,7 +2301,7 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
                         2,
                         32,
                         ChannelDelivery {
-                            worlds: &[],
+                            worlds: &agent.served_worlds,
                             nodes: &agent.served_nodes,
                             validity,
                         }
@@ -2349,7 +2372,7 @@ async fn adm2_drain_shared_policy_requires_read_four_eyes_and_trusted_owner()
             operation_version: 1,
             kind: Kind::Command,
         }]),
-        served_worlds: vec![],
+        served_worlds: vec!["world-a".into()],
         served_nodes: vec!["node-a".into()],
         owner_epoch: 1,
         last_seen_at: now,
@@ -2363,7 +2386,7 @@ async fn adm2_drain_shared_policy_requires_read_four_eyes_and_trusted_owner()
         .push(crate::control_http::AgentBinding {
             agent_id: "test".into(),
             identity: oteryn_internal_api::guard::Identity::san("urn:test:drain")?,
-            allowed_worlds: vec![],
+            allowed_worlds: vec!["world-a".into()],
             allowed_nodes: vec!["node-a".into()],
             result_key: Some((
                 key,
