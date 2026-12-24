@@ -11,7 +11,7 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-const KINDS: [(&str, &str); 7] = [
+const KINDS: [(&str, &str); 8] = [
     ("item", "Item"),
     ("creature", "Creature"),
     ("npc", "NPC"),
@@ -19,6 +19,7 @@ const KINDS: [(&str, &str); 7] = [
     ("quest", "Quest"),
     ("achievement", "Achievement"),
     ("creature_loot", "Loot"),
+    ("town", "Town"),
 ];
 fn label(value: Option<&serde_json::Value>, max: usize) -> bool {
     value

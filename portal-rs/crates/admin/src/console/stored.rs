@@ -165,10 +165,9 @@ impl StoredChannel {
         if global && target.is_some() {
             return Err(Error::Read(GameReadError::InvalidTarget));
         }
-        self.reader(agent, operation, |owner| {
-            read_scope(owner, operation, target, global)
-        })
-        .await
+        let mut readers = self.readers(agent, operation).await?;
+        readers.retain(|owner| read_scope(owner, operation, target, global));
+        self.sole_reader(readers)
     }
 
     /// The agent that reads one node, named alone or together with its World.
@@ -180,40 +179,37 @@ impl StoredChannel {
         if target.node_id.is_none() {
             return Err(Error::Unavailable);
         }
-        self.reader(agent, Operation::Node.name(), |owner| owner.serves(target))
-            .await
+        let mut readers = self.readers(agent, Operation::Node.name()).await?;
+        readers.retain(|owner| owner.serves(target));
+        self.sole_reader(readers)
     }
 
-    async fn reader(
+    /// Connected agents that offer the read, before their scope is checked.
+    async fn readers(
         &self,
         agent: Option<&str>,
         operation: &str,
-        serves: impl Fn(&control::Agent) -> bool,
-    ) -> Result<control::Agent, Error> {
+    ) -> Result<Vec<control::Agent>, Error> {
         let catalog_read = control::catalog::AGENT_CATALOG_READS.contains(&operation);
         if catalog_read && !self.store.catalog_reads() {
             return Err(Error::Unavailable);
         }
-        let mut candidates = self
-            .store
-            .agents()
-            .await
-            .map_err(|_| Error::Unavailable)?
-            .into_iter()
-            .filter(|a| {
-                a.connected
-                    && serves(a)
-                    && agent.is_none_or(|id| a.agent_id == id)
-                    && a.advertised_operations.iter().any(|op| {
-                        op.operation == operation
-                            && op.operation_version == 1
-                            && op.kind == control::Kind::Query
-                    })
-            });
-        let owner = candidates.next().ok_or(Error::Unavailable)?;
-        if candidates.next().is_some() {
-            return Err(Error::Unavailable);
-        }
+        let mut agents = self.store.agents().await.map_err(|_| Error::Unavailable)?;
+        agents.retain(|a| {
+            a.connected
+                && agent.is_none_or(|id| a.agent_id == id)
+                && a.advertised_operations.iter().any(|op| {
+                    op.operation == operation
+                        && op.operation_version == 1
+                        && op.kind == control::Kind::Query
+                })
+        });
+        Ok(agents)
+    }
+
+    /// Two agents that could both answer are as ambiguous as none.
+    fn sole_reader(&self, readers: Vec<control::Agent>) -> Result<control::Agent, Error> {
+        let [owner]: [control::Agent; 1] = readers.try_into().map_err(|_| Error::Unavailable)?;
         if !self.has_result_authority(&owner) {
             return Err(Error::Unavailable);
         }

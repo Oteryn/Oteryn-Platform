@@ -157,3 +157,23 @@ Status: proposed. The Platform reader for testing and pre-production accepts it;
 | `groups` | yes | non-empty array of `{"group": text, "cooldown_ms": integer 0..4294967295}`, primary first, `group` unique |
 
 Text has no control characters and no leading or trailing whitespace. There is no price, formula or power member. Any other member, type, key or range refuses the whole snapshot. An absent optional member is unknown, not zero. As for the other categories, the wiki shows spells only when the capability is `complete`, and each entry only after the separate Platform visibility approval.
+
+## Proposed addition: `town` entity (payload revision 1)
+
+Status: proposed. The Platform reader for testing and pre-production accepts it; the Game producer sends it only after the reader is deployed. Same profile and view as `spell`: `entities[]` with `type` and `capability_id` `town`.
+
+`town` is the ninth capability of the profile. A snapshot may leave `town` out of both manifests, as every export before it does; the other eight are always stated.
+
+`content_key` is `oteryn:town.<slug>`; `<slug>` is non-empty, under the envelope's key grammar. The 512-byte key and 256-byte name limits are Platform reader limits, as for `spell`.
+
+`data` members, with no others allowed:
+
+| member | required | value |
+|---|---|---|
+| `payload_revision` | yes | `1` |
+| `definition_revision` | yes | as for the other entity types |
+| `town_id` | yes | integer 0..65535, unique in the snapshot: the town id of the World map |
+| `name` | yes | non-empty text, at most 256 bytes, unique in the snapshot |
+| `area_key` | no | `oteryn:content.area.<level>.<slug>`, unique in the snapshot; `<level>` is `city`, `region` or `subregion`, `<slug>` is `[a-z0-9_]+` |
+
+A town without an area has no `area_key`. The slug of the town or of the area is never derived from the name, nor the name from a slug. Any other member, type, key or range refuses the whole snapshot. The house pages use `name` for a house whose town is `area_key`; the wiki has no town pages. Each name is shown only while the capability is `complete` and after the separate Platform visibility approval; otherwise the page shows a label made from the area's slug.

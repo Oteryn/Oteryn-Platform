@@ -23,7 +23,7 @@ use std::{
 };
 
 pub(crate) const SCHEMA_VERSION: &str = "1.0.0";
-const CAPABILITIES: [&str; 8] = [
+const CAPABILITIES: [&str; 9] = [
     "achievement",
     "creature",
     "creature_loot",
@@ -32,6 +32,7 @@ const CAPABILITIES: [&str; 8] = [
     "npc_shop",
     "quest",
     "spell",
+    "town",
 ];
 const MAX_FILE_BYTES: usize = 268_435_456;
 /// The settings of the operator-pinned source. Any of them configures that source.
