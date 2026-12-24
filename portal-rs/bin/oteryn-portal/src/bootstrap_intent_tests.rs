@@ -10,6 +10,7 @@ const STAFF: &str = "019a0000-0000-7000-8000-00000000a0f1";
 const ON: Settings = Settings {
     enabled: true,
     ttl_seconds: Some(120),
+    vocationless: false,
 };
 
 fn request(operation: &str, identity: &str) -> String {
