@@ -161,13 +161,38 @@ impl StoredChannel {
         operation: &str,
         target: Option<&str>,
     ) -> Result<control::Agent, Error> {
-        let catalog_read = control::catalog::AGENT_CATALOG_READS.contains(&operation);
-        if catalog_read && !self.store.catalog_reads() {
-            return Err(Error::Unavailable);
-        }
         let global = control::catalog::global_read(operation);
         if global && target.is_some() {
             return Err(Error::Read(GameReadError::InvalidTarget));
+        }
+        self.reader(agent, operation, |owner| {
+            read_scope(owner, operation, target, global)
+        })
+        .await
+    }
+
+    /// The agent that reads one node, named alone or together with its World.
+    pub(super) async fn node_owner(
+        &self,
+        agent: Option<&str>,
+        target: &control::Target,
+    ) -> Result<control::Agent, Error> {
+        if target.node_id.is_none() {
+            return Err(Error::Unavailable);
+        }
+        self.reader(agent, Operation::Node.name(), |owner| owner.serves(target))
+            .await
+    }
+
+    async fn reader(
+        &self,
+        agent: Option<&str>,
+        operation: &str,
+        serves: impl Fn(&control::Agent) -> bool,
+    ) -> Result<control::Agent, Error> {
+        let catalog_read = control::catalog::AGENT_CATALOG_READS.contains(&operation);
+        if catalog_read && !self.store.catalog_reads() {
+            return Err(Error::Unavailable);
         }
         let mut candidates = self
             .store
@@ -177,7 +202,7 @@ impl StoredChannel {
             .into_iter()
             .filter(|a| {
                 a.connected
-                    && read_scope(a, operation, target, global)
+                    && serves(a)
                     && agent.is_none_or(|id| a.agent_id == id)
                     && a.advertised_operations.iter().any(|op| {
                         op.operation == operation
@@ -384,7 +409,8 @@ impl StoredChannel {
                    AND a.last_seen_at>clock_timestamp()-interval '30 seconds'
                    AND a.last_seen_at<=clock_timestamp()
                    AND ($3::text IS NULL OR $3=ANY(a.served_worlds))
-                   AND ($4::text IS NULL OR $4=ANY(a.served_nodes))
+                   AND ($4::text IS NULL OR $4=ANY(a.served_nodes)
+                        OR (cardinality(a.served_nodes)=0 AND $3::text IS NOT NULL))
                    AND a.advertised_operations @> $5
                    AND NOT EXISTS (
                        SELECT 1 FROM admin_control_agents b
@@ -672,7 +698,8 @@ impl StoredChannel {
                  AND g.last_seen_at>clock_timestamp()-interval '30 seconds'
                  AND g.last_seen_at<=clock_timestamp()
                  AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds))
-                 AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes))
+                 AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes)
+                      OR (cardinality(g.served_nodes)=0 AND r.target->>'world_id' IS NOT NULL))
              WHERE r.actor=$1 AND r.operation=$2 AND r.target IN ($3,$9)
                  AND (r.params=$4 OR ($4::jsonb IS NULL AND $5::uuid IS NOT NULL))
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
@@ -808,7 +835,8 @@ impl StoredChannel {
                  AND a.last_seen_at>clock_timestamp()-interval '30 seconds'
                  AND a.last_seen_at<=clock_timestamp()
                  AND ($4::text IS NULL OR $4=ANY(a.served_worlds))
-                 AND ($5::text IS NULL OR $5=ANY(a.served_nodes))
+                 AND ($5::text IS NULL OR $5=ANY(a.served_nodes)
+                      OR (cardinality(a.served_nodes)=0 AND $4::text IS NOT NULL))
                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents b
                      WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
                          AND ($4=ANY(b.served_worlds) OR $5=ANY(b.served_nodes)
@@ -1089,24 +1117,42 @@ fn bounded_json(value: &Value, depth: usize) -> bool {
         _ => true,
     }
 }
-impl Channel for StoredChannel {
-    async fn read(
+impl StoredChannel {
+    /// The latest answer about one node, named alone or together with its World.
+    pub(super) async fn read_node(
         &self,
         actor: Uuid,
         agent: &str,
+        target: &control::Target,
+    ) -> Result<AgentView, Error> {
+        let owner = self.node_owner(Some(agent), target).await?;
+        self.read_scoped(
+            actor,
+            owner,
+            Operation::Node,
+            target,
+            target.node_id.as_deref(),
+            None,
+        )
+        .await
+    }
+
+    async fn read_scoped(
+        &self,
+        actor: Uuid,
+        owner: control::Agent,
         operation: Operation,
+        scope: &control::Target,
         target: Option<&str>,
         request: Option<Uuid>,
     ) -> Result<AgentView, Error> {
-        let owner = self.owner(Some(agent), operation.name(), target).await?;
-        let scope = Self::ops_target(&owner, operation, target)?;
         let params = Self::ops_params(operation);
         let mut selected = self
             .authorized_request(
                 actor,
                 &owner,
                 operation.name(),
-                &scope,
+                scope,
                 Some(&params),
                 request,
             )
@@ -1123,7 +1169,7 @@ impl Channel for StoredChannel {
                     actor,
                     &owner,
                     operation.name(),
-                    &scope,
+                    scope,
                     Some(&json!({})),
                     request,
                 )
@@ -1188,7 +1234,7 @@ impl Channel for StoredChannel {
                 owner_epoch: view.owner_epoch,
                 request_id: request.request_id,
                 actor,
-                agent: agent.into(),
+                agent: owner.agent_id.clone(),
                 operation,
                 target: target.map(str::to_owned),
                 observed_at: observed_at.into(),
@@ -1198,6 +1244,21 @@ impl Channel for StoredChannel {
             });
         }
         Ok(view)
+    }
+}
+impl Channel for StoredChannel {
+    async fn read(
+        &self,
+        actor: Uuid,
+        agent: &str,
+        operation: Operation,
+        target: Option<&str>,
+        request: Option<Uuid>,
+    ) -> Result<AgentView, Error> {
+        let owner = self.owner(Some(agent), operation.name(), target).await?;
+        let scope = Self::ops_target(&owner, operation, target)?;
+        self.read_scoped(actor, owner, operation, &scope, target, request)
+            .await
     }
     async fn enqueue(
         &self,

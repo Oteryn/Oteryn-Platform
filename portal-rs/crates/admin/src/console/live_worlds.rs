@@ -56,6 +56,14 @@ struct Selection {
 }
 
 impl Selection {
+    fn node_target(&self) -> control::Target {
+        control::Target {
+            world_id: self.world.clone(),
+            node_id: self.node.clone(),
+            ..Default::default()
+        }
+    }
+
     fn normalize(&mut self) -> Result<(), StatusCode> {
         for value in [&mut self.agent, &mut self.world, &mut self.node] {
             if value.as_deref() == Some("") {
@@ -98,6 +106,7 @@ struct Page {
     csrf: String,
     sections: Vec<ReadSection>,
     drain: Option<Drain>,
+    telemetry: Option<String>,
 }
 
 impl Page {
@@ -195,11 +204,14 @@ async fn scope(
     selection: &Selection,
     op: Operation,
 ) -> Result<(control::Agent, control::Target), Error> {
-    let selected = if op == Operation::Node {
-        selection.node.as_deref()
-    } else {
-        selection.world.as_deref()
-    };
+    if op == Operation::Node {
+        let target = selection.node_target();
+        let owner = channel
+            .node_owner(selection.agent.as_deref(), &target)
+            .await?;
+        return Ok((owner, target));
+    }
+    let selected = selection.world.as_deref();
     let owner = channel
         .owner(selection.agent.as_deref(), op.name(), selected)
         .await?;
@@ -256,13 +268,13 @@ async fn drain_disabled(
     if state.signer.is_none() {
         return Some("live-worlds-no-signer");
     }
-    let Some(node) = selection.node.as_deref() else {
-        return Some("live-worlds-no-drain-agent");
-    };
+    if selection.world.is_none() {
+        return Some("live-worlds-drain-needs-world");
+    }
     let Ok(agents) = channel.store.agents().await else {
         return Some("live-worlds-no-drain-agent");
     };
-    let eligible = intents::drain_owner(&agents, node).is_some_and(|agent| {
+    let eligible = intents::drain_owner(&agents, &selection.node_target()).is_some_and(|agent| {
         selection
             .agent
             .as_deref()
@@ -314,6 +326,14 @@ async fn page<P: Permissions>(
     } else {
         None
     };
+    let telemetry = match selection.node.as_deref() {
+        Some(node) => {
+            let world = selection.world.as_deref();
+            super::super::node_telemetry::node_link(&state.permissions, context, lang, world, node)
+                .await
+        }
+        None => None,
+    };
     let Extension(session) = session
         .ok_or(StatusCode::FORBIDDEN)
         .map_err(IntoResponse::into_response)?;
@@ -342,6 +362,7 @@ async fn page<P: Permissions>(
         selection,
         sections,
         drain,
+        telemetry,
         csrf: session
             .csrf_token()
             .await
@@ -479,9 +500,17 @@ fn rows(
                 return Err(StatusCode::BAD_GATEWAY);
             }
             let href = if op == Operation::Nodes {
+                // A node of several Worlds keeps the World the list was read for.
+                let world = selection.world.clone().or_else(|| {
+                    match entry["worlds"].as_array().map(Vec::as_slice) {
+                        Some([world]) => world.as_str().map(str::to_owned),
+                        _ => None,
+                    }
+                });
                 Some(
                     Selection {
                         agent: Some(agent.to_owned()),
+                        world,
                         node: Some(title.clone()),
                         ..Default::default()
                     }
@@ -648,11 +677,9 @@ async fn drain<P: Permissions>(
     let op = drain_operation().map_err(IntoResponse::into_response)?;
     authorize_drain(&state, context, op).await?;
     let _csrf = csrf.ok_or(StatusCode::FORBIDDEN.into_response())?;
-    let node = selection
-        .node
-        .clone()
-        .ok_or(StatusCode::BAD_REQUEST)
-        .map_err(IntoResponse::into_response)?;
+    if selection.node.is_none() {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    }
     let params = drain_params(op, &body).map_err(IntoResponse::into_response)?;
     if let Some(reason) = drain_disabled(&state.commands, &state.channel, &selection).await {
         return Err(locale::error_page(
@@ -661,13 +688,9 @@ async fn drain<P: Permissions>(
             text(lang, reason),
         ));
     }
-    let target = control::Target {
-        node_id: Some(node),
-        ..Default::default()
-    };
     state
         .commands
-        .preview(context, op.name, target, &params)
+        .preview(context, op.name, selection.node_target(), &params)
         .await
         .map(|id| commands::receipt_redirect(id, lang))
         .map_err(|error| commands::preview_error(lang, &error))

@@ -733,7 +733,8 @@ async fn issue(
              AND last_seen_at > clock_timestamp()-interval '30 seconds'
              AND last_seen_at <= clock_timestamp()
              AND ($3::text IS NULL OR $3=ANY(served_worlds))
-             AND ($4::text IS NULL OR $4=ANY(served_nodes))
+             AND ($4::text IS NULL OR $4=ANY(served_nodes)
+                  OR (cardinality(served_nodes)=0 AND $3::text IS NOT NULL))
              AND ($5 OR advertised_operations @> jsonb_build_array(jsonb_build_object(
                  'operation',$6::text,'operation_version',$7::int,'kind','command'))))",
     )

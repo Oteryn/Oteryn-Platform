@@ -68,16 +68,13 @@ fn adm3_node_refuses_receipts_for_changed_scope() -> Result<(), Box<dyn std::err
     let fixture: Value = serde_json::from_str(FIXTURE)?;
     let request = &fixture["request"];
     let target = serde_json::from_value(request["target"].clone())?;
-    assert!(scoped_series("node-1", &target, &request["params"], &fixture["result"]).is_some());
-    assert!(
-        scoped_series(
-            "changed-node",
-            &target,
-            &request["params"],
-            &fixture["result"]
-        )
-        .is_none()
-    );
+    let series = |world, node| {
+        let at = NodeRef { world, node };
+        scoped_series(at, &target, &request["params"], &fixture["result"])
+    };
+    assert!(series(None, "node-1").is_some());
+    assert!(series(None, "changed-node").is_none());
+    assert!(series(Some("other-world"), "node-1").is_none());
     Ok(())
 }
 
@@ -125,7 +122,7 @@ async fn adm3_node_drain_link_requires_existing_command_grant()
             operation_version: 1,
             kind: control::Kind::Command,
         }]),
-        served_worlds: vec![],
+        served_worlds: vec!["world-1".into()],
         served_nodes: vec!["node+1".into()],
         owner_epoch: 1,
         last_seen_at: OffsetDateTime::now_utc(),
@@ -139,14 +136,18 @@ async fn adm3_node_drain_link_requires_existing_command_grant()
     ]);
     let actor = actor();
     let agents = std::slice::from_ref(&agent);
+    let at = NodeRef {
+        world: Some("world-1"),
+        node: "node+1",
+    };
     assert_eq!(
-        drain_link(&grants, actor, op, "node+1", &agent, agents, "en")
+        drain_link(&grants, actor, op, at, &agent, agents, "en")
             .await
             .as_deref(),
-        Some("/en/admin/console/worlds?node=node%2B1&agent=agent-1")
+        Some("/en/admin/console/worlds?node=node%2B1&agent=agent-1&world=world-1")
     );
     assert!(
-        drain_link(&wrong_role, actor, op, "node+1", &agent, agents, "en")
+        drain_link(&wrong_role, actor, op, at, &agent, agents, "en")
             .await
             .is_none()
     );
@@ -159,7 +160,7 @@ async fn adm3_node_drain_link_requires_existing_command_grant()
             &grants,
             actor,
             op,
-            "node+1",
+            at,
             &agent,
             &[agent.clone(), moved],
             "en"
@@ -170,7 +171,7 @@ async fn adm3_node_drain_link_requires_existing_command_grant()
     let mut offline = agent.clone();
     offline.connected = false;
     assert!(
-        drain_link(&grants, actor, op, "node+1", &agent, &[offline], "en")
+        drain_link(&grants, actor, op, at, &agent, &[offline], "en")
             .await
             .is_none()
     );
@@ -217,6 +218,7 @@ fn adm3_node_withholds_stale_series_and_current_values() -> Result<(), Box<dyn s
         lang: "en",
         nav: vec![],
         nodes: vec![],
+        world: None,
         node: Some("node-1".into()),
         topology: None,
         drain: None,

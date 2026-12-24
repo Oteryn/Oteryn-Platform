@@ -88,16 +88,14 @@ impl StoredChannel {
                 .cloned()
                 .ok_or(Error::Unavailable);
         }
-        let selector = match (target.world_id.as_ref(), target.node_id.as_ref()) {
-            (Some(id), None) => Some((id, false)),
-            (None, Some(id)) => Some((id, true)),
-            _ => return Err(Error::Invalid),
-        };
-        if selector.is_some_and(|(id, _)| {
-            id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
-        }) || (target.account_ref.is_some() || target.character_id.is_some())
-            && !(operation == control::catalog::DELETION_STATUS
-                && control::catalog::valid_read_target(operation, target))
+        let mut selectors = target.world_id.iter().chain(&target.node_id).peekable();
+        if selectors.peek().is_none()
+            || selectors.any(|id| {
+                id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+            })
+            || (target.account_ref.is_some() || target.character_id.is_some())
+                && !(operation == control::catalog::DELETION_STATUS
+                    && control::catalog::valid_read_target(operation, target))
         {
             return Err(Error::Invalid);
         }
@@ -106,15 +104,7 @@ impl StoredChannel {
             .await?
             .into_iter()
             .filter(|agent| self.phase2_agent_ready(agent, operation))
-            .filter(|agent| {
-                selector.is_none_or(|(id, node)| {
-                    if node {
-                        agent.served_nodes.contains(id)
-                    } else {
-                        agent.served_worlds.contains(id)
-                    }
-                })
-            });
+            .filter(|agent| agent.serves(target));
         let owner = owners.next().ok_or(Error::Unavailable)?;
         if owners.next().is_some() {
             return Err(Error::Unavailable);

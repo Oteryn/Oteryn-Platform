@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 678 | 665 |
+| admin | 679 | 666 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
@@ -156,9 +156,9 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/integrity_watchlist.html:5` · `POST /console/integrity/watchlist` · `days`, `reason`, `subject`, `submission`
 - `templates/admin/integrity_watchlist.html:21` · `POST /console/integrity/watchlist/{id}` · `action`, `days`, `reason`, `submission`
 - `templates/admin/integrity_watchlist.html:30` · `POST /console/integrity/watchlist/{id}` · `action`, `reason`, `submission`
-- `templates/admin/live_worlds.html:20` · `GET /{lang}/admin/console/worlds` · `agent`, `world`
-- `templates/admin/live_worlds.html:44` · `POST /{lang}/admin/console/worlds` · `next`, `operation`
-- `templates/admin/live_worlds.html:63` · `POST /{lang}/admin/console/worlds/drain` · `{{ field.name }}`
+- `templates/admin/live_worlds.html:22` · `GET /{lang}/admin/console/worlds` · `agent`, `world`
+- `templates/admin/live_worlds.html:46` · `POST /{lang}/admin/console/worlds` · `next`, `operation`
+- `templates/admin/live_worlds.html:66` · `POST /{lang}/admin/console/worlds/drain` · `{{ field.name }}`
 - `templates/admin/log_search.html:22` · `POST /console/monitoring/logs` · `lang`, `target`
 - `templates/admin/mail_outbox.html:36` · `GET /admin/mail-outbox` · `from`, `kind`, `lang`, `recipient`, `state`, `to`
 - `templates/admin/mail_outbox.html:80` · `POST /admin/mail-outbox/retry-kind` · `filters`, `kind`, `request_id`
@@ -167,7 +167,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/newsletter/index.html:17` · `POST /admin/newsletter` · `audience`, `body_en`, `body_pl`, `request_key`, `subject_en`, `subject_pl`
 - `templates/admin/newsletter/preview.html:38` · `POST /admin/newsletter/{id}/test` · `locale`
 - `templates/admin/newsletter/preview.html:52` · `POST /admin/newsletter/{id}/send` · `current_password`
-- `templates/admin/node_telemetry.html:41` · `POST /console/monitoring/nodes` · `lang`, `metric`, `node`
+- `templates/admin/node_telemetry.html:42` · `POST /console/monitoring/nodes` · `lang`, `metric`, `node`, `world`
 - `templates/admin/operational_mail.html:47` · `POST /admin/operational-mail/{id}` · `decision`
 - `templates/admin/operational_mail.html:59` · `POST /admin/operational-mail` · `audience`, `body_en`, `body_pl`, `request_id`, `subject_en`, `subject_pl`
 - `templates/admin/panel.html:5` · `POST /admin/roles` · `account`, `action`, `role`
