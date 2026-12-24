@@ -806,7 +806,7 @@ async fn postgres_a3_alias_controls_use_canonical_state_after_staff_dispatch() -
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
-    assert!(!html.contains("value=\"visibility_kind\""));
+    assert!(!html.contains("<span>Item: "));
     assert_eq!(html.matches("<h3>Creature / rat</h3>").count(), 1);
     assert!(!html.contains("<h3>creatures / rat</h3>"));
     let row = html
