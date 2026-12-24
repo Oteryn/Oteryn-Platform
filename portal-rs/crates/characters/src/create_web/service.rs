@@ -1,5 +1,7 @@
 use super::names;
-use crate::commands::{self, AccountState, AccountStateReader, Commands, Intent, Sex, Vocation};
+use crate::commands::{
+    self, AccountState, AccountStateReader, Commands, Intent, Sex, Vocation, policy,
+};
 use crate::{lcfa, overview};
 use oteryn_identity::accounts::{Account, Accounts};
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, Row, Transaction};
@@ -21,6 +23,7 @@ impl Settings {
             commands: commands::Settings {
                 enabled: flag("OTERYN_CHARACTER_COMMANDS_ENABLED"),
                 create_enabled: flag("OTERYN_CHARACTER_COMMAND_CREATE_ENABLED"),
+                vocationless_enabled: policy::enabled(),
                 source_authority: std::env::var("OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY")
                     .unwrap_or_default(),
                 ..Default::default()
@@ -42,6 +45,8 @@ pub enum Error {
     Invalid,
     #[error("submission already used with different input")]
     SubmissionConflict,
+    #[error("vocation choice does not match the world")]
+    VocationMode,
     #[error("reserved name")]
     Reserved,
     #[error("name not allowed")]
@@ -88,15 +93,18 @@ pub struct World {
     pub name: String,
     pub pvp: String,
     pub location: String,
+    /// Game leaves the vocation to the player inside the game on this World.
+    pub vocation_in_game: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Submission {
     pub id: Uuid,
     pub world: Uuid,
     pub name: String,
-    /// Required: there is no default sex or vocation (#1937).
+    /// Required: there is no default sex (#1937).
     pub sex: Sex,
-    pub vocation: Vocation,
+    /// Required, or absent on a World that leaves the choice to the game.
+    pub vocation: Option<Vocation>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -141,6 +149,9 @@ impl Creation {
     }
     pub fn available(&self) -> bool {
         self.settings.available()
+    }
+    pub(super) fn vocationless(&self) -> bool {
+        self.settings.commands.vocationless_enabled
     }
     pub async fn eligible(&self, account: Uuid) -> Result<(), Error> {
         if account.get_version_num() != 7 {
@@ -217,7 +228,16 @@ impl Creation {
             return Err(Error::Unavailable);
         }
         // Registry metadata is advisory. Game rechecks world acceptance at execution.
-        sqlx::query("SELECT id,name,pvp_type,location FROM world_status ORDER BY name,id LIMIT 256")
+        let query = if self.vocationless() {
+            "SELECT w.id,w.name,w.pvp_type,w.location,
+                    COALESCE(p.vocation_at_creation='FORBIDDEN',false) AS vocation_in_game
+             FROM world_status w LEFT JOIN character_creation_policies p ON p.world_id=w.id
+             ORDER BY w.name,w.id LIMIT 256"
+        } else {
+            "SELECT id,name,pvp_type,location,false AS vocation_in_game
+             FROM world_status ORDER BY name,id LIMIT 256"
+        };
+        sqlx::query(query)
             .fetch_all(conn)
             .await?
             .into_iter()
@@ -231,6 +251,7 @@ impl Creation {
                     location: row
                         .try_get::<Option<String>, _>("location")?
                         .unwrap_or_default(),
+                    vocation_in_game: row.try_get("vocation_in_game")?,
                 })
             })
             .collect()
@@ -376,13 +397,14 @@ impl Creation {
         let mut issuance = tx.begin().await?;
         let result = async {
             let tx = &mut issuance;
-            if !self
-                .worlds_in(tx)
-                .await?
+            let worlds = self.worlds_in(tx).await?;
+            let world = worlds
                 .iter()
-                .any(|world| world.id == input.world)
-            {
-                return Err(Error::Invalid);
+                .find(|world| world.id == input.world)
+                .ok_or(Error::Invalid)?;
+            // Game decides again; this only keeps the form and the World in step.
+            if world.vocation_in_game != input.vocation.is_none() {
+                return Err(Error::VocationMode);
             }
             if self.reserved_in(tx, &name).await? {
                 return Err(Error::Reserved);
@@ -444,7 +466,7 @@ impl Creation {
         operation: Uuid,
     ) -> Result<Outcome, Error> {
         let (receipt, current): (Option<String>, bool) = sqlx::query_as(
-            r#"SELECT receipt_json, starts_with(intent_json,'{"contract_version":2,')
+            r#"SELECT receipt_json, intent_json ~ '^\{"contract_version":[23],'
              FROM character_commands
              WHERE id=$1 AND account_id=$2 AND command='CreateCharacter'"#,
         )
@@ -477,6 +499,7 @@ impl Creation {
                 "CHAR_CMD_ACCOUNT_CHARACTER_LIMIT" => "limit",
                 "CHAR_CMD_ACCOUNT_NOT_ELIGIBLE" => "denied",
                 "CHAR_CMD_INTENT_EXPIRED" => "expired",
+                "CHAR_CMD_VOCATION_MODE_MISMATCH" => "vocation-changed",
                 _ => "rejected",
             })),
             _ => Err(Error::Unavailable),

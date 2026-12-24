@@ -542,3 +542,69 @@ async fn native_signup_verification_resumes_the_registered_attempt()
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn world_that_leaves_the_vocation_to_the_game_queues_create_v3()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut worlds = [World {
+        id: WORLD.parse()?,
+        name: "Test World".into(),
+        pvp: String::new(),
+        location: String::new(),
+        vocation_in_game: true,
+    }];
+    let fields = |vocation: &str| character::Fields {
+        character_name: "aldric".into(),
+        world: WORLD.into(),
+        sex: "Female".into(),
+        vocation: vocation.into(),
+    };
+    assert!(fields("Monk").selection(&worlds).is_none());
+    assert!(fields("in-game").selection(&worlds).is_some());
+    let selection = fields("").selection(&worlds).ok_or("in-game selection")?;
+    worlds[0].vocation_in_game = false;
+    for vocation in ["", "in-game"] {
+        assert!(fields(vocation).selection(&worlds).is_none());
+    }
+
+    let (db, _) = setup(signup_settings(1)).await?;
+    let mut tx = db.pool.begin().await?;
+    let account =
+        oteryn_identity::accounts::Accounts::create(&mut tx, "in-game@example.test", "hash", "en")
+            .await?
+            .ok_or("new account")?;
+    character::enqueue(&mut tx, account.id, selection, 300)
+        .await
+        .map_err(|_| "enqueue")?;
+    tx.commit().await?;
+    let (raw, binding): (String, String) =
+        sqlx::query_as("SELECT intent_json,binding_json FROM character_commands")
+            .fetch_one(&db.pool)
+            .await?;
+    let intent: serde_json::Value = serde_json::from_str(&raw)?;
+    let mut expected = include_str!(
+        "../../../../../docs/contracts/fixtures/character-create-v3/intent-female.json"
+    )
+    .trim_end()
+    .to_owned();
+    let pinned: serde_json::Value = serde_json::from_str(&expected)?;
+    for key in [
+        "issuer_decision_id",
+        "source_revision",
+        "operation_id",
+        "account_id",
+        "target_world_id",
+        "requested_name",
+        "requested_sex",
+        "issued_at_source",
+        "expires_at_source",
+    ] {
+        expected = expected.replace(
+            &format!("\"{key}\":{}", pinned[key]),
+            &format!("\"{key}\":{}", intent[key]),
+        );
+    }
+    assert_eq!(raw, expected);
+    assert!(!binding.contains("requested_vocation"));
+    db.close().await
+}

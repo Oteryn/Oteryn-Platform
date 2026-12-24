@@ -47,7 +47,7 @@ fn reserialize(v: &Value) -> String {
         world_id: id("target_world_id"),
         name: wire::get(v, "requested_name").unwrap().into(),
         sex: Sex::parse(wire::get(v, "requested_sex").unwrap()).unwrap(),
-        vocation: Vocation::parse(wire::get(v, "requested_vocation").unwrap()).unwrap(),
+        vocation: Some(Vocation::parse(wire::get(v, "requested_vocation").unwrap()).unwrap()),
     };
     intent.validate().unwrap();
     wire::intent(
@@ -80,7 +80,7 @@ fn create_v2_member_order_is_the_agreed_list() {
                 world_id: Uuid::now_v7(),
                 name: "Aldric Vale".into(),
                 sex,
-                vocation,
+                vocation: Some(vocation),
             };
             let raw = wire::intent(
                 CREATE,

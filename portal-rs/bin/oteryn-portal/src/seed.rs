@@ -1616,7 +1616,7 @@ const CONTEXT: [&str; 4] = [
     "starterTemplateRevision",
 ];
 
-/// Issues the v4 intent that `character-bootstrap-intents/read` serves, through
+/// Issues the intent that `character-bootstrap-intents/read` serves, through
 /// the operator issuer (`oteryn_characters::bootstrap::issue`).
 async fn bootstrap_intent(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     let mut allowed = vec![
@@ -1635,6 +1635,7 @@ async fn bootstrap_intent(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedE
         .ok_or_else(|| bad("accountId is required"))?
         .to_string();
     let text = |key: &str| args.required(key).map(str::to_owned);
+    let vocationless = oteryn_characters::commands::policy::enabled();
     let ttl_seconds = match args.0.get("ttlSeconds") {
         None => issue::MAX_TTL_SECONDS,
         Some(value) => value
@@ -1647,7 +1648,11 @@ async fn bootstrap_intent(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedE
         target_world_id: text("targetWorldId")?,
         requested_name: text("requestedName")?,
         requested_sex: text("requestedSex")?,
-        requested_vocation: text("requestedVocation")?,
+        requested_vocation: match args.0.get("requestedVocation") {
+            None if vocationless => None,
+            _ => Some(text("requestedVocation")?),
+        },
+        vocationless_enabled: vocationless,
         context: issue::Context {
             profile_revision: text(CONTEXT[0])?,
             ruleset_revision: text(CONTEXT[1])?,

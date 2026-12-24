@@ -1490,7 +1490,7 @@ class StagingDeploy(unittest.TestCase):
         portal = (self.root / 'portal.env').read_bytes()
         self.assertIn(f'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN={staging.ORIGIN}', portal.decode().splitlines())
         digest = hashlib.sha256(portal).hexdigest()
-        self.assertEqual(digest, 'ccde29267a3c6daf5327212bbbf8069e0190f706abb9be1cd8c58e33cd24df4b')
+        self.assertEqual(digest, '0c80803defc7c2add4fc07483405849695d01030c9dfea14c94c371bae2497f3')
         self.assertFalse((self.root / staging.CHARACTER_COMPOSE).exists())
 
     def test_character_file_applies_values_and_redacts_them(self):
@@ -1539,6 +1539,10 @@ class StagingDeploy(unittest.TestCase):
         del values[web]
         self.configure_store(values)
         self.assertEqual([self.rendered()[key] for key in (web, create)], ['false', 'true'])
+        vocationless = 'OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED'
+        self.assertEqual(self.rendered()[vocationless], 'false')
+        self.configure_store(self.creation_values() | {vocationless: 'true'})
+        self.assertEqual(self.rendered()[vocationless], 'true')
 
     def test_character_creation_refuses_what_the_portal_would_leave_unavailable(self):
         staging = self.staging
@@ -1551,6 +1555,9 @@ class StagingDeploy(unittest.TestCase):
         cases += [({key: 'false'}, key) for key in
                   ('OTERYN_CHARACTER_COMMANDS_ENABLED', 'PORTAL_CHARACTER_COMMANDS_ENABLED', create)]
         cases += [
+            ({create: None, web: None, 'OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED': 'true'},
+             'VOCATIONLESS_ENABLED needs'),
+            ({'OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED': 'yes'}, 'VOCATIONLESS_ENABLED must be'),
             ({create: None}, create), ({web: 'TRUE'}, web), ({create: '1'}, create),
             ({'OTERYN_LCFA_ENABLED': 'false'}, 'OTERYN_LCFA_ENABLED'),
             ({'OTERYN_LCFA_SOURCE_AUTHORITY': 'staging-sample'}, 'OTERYN_LCFA_SOURCE_AUTHORITY'),

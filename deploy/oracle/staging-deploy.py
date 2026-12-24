@@ -137,6 +137,7 @@ OFF = (
     'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
     'GAME_AUTH_NATIVE_EVIDENCE_ENABLED', 'OTERYN_CHARACTER_COMMANDS_ENABLED',
     'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED',
+    'OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED',
     'OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED', 'PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY',
     'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED', 'OTERYN_COINS_V2_WIRE',
     'OTERYN_REFUNDS_ENABLED', 'OTERYN_COLLECTION_JOURNAL_READ_ENABLED',
@@ -222,6 +223,7 @@ CHARACTER_KEYS = frozenset((
     'PORTAL_CHARACTER_COMMAND_IDENTITIES', 'PORTAL_CHARACTER_SERVICES_IDENTITY',
     'PORTAL_GAME_RESTORE_NOTICE_IDENTITY', CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES,
     'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED',
+    'OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED',
     'PORTAL_OAUTH_CONFIG', 'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
     'PORTAL_NATIVE_PROTOCOL3_ENABLED', 'PORTAL_GAME_TICKETS_ENABLED',
     'PORTAL_NATIVE_ADMISSIONS_ENABLED', 'PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED',
@@ -1173,9 +1175,12 @@ def commerce_provider(directory, test_host, staff_host):
 def require_character_creation(values):
     """Refuses creation switches that portal-rs would silently leave unavailable."""
     create, web = 'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED'
-    for key in (create, web):
+    vocationless = 'OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED'
+    for key in (create, web, vocationless):
         if values.get(key, 'false') not in ('true', 'false'):
             raise Refusal(f'character-services.env: {key} must be true or false')
+    if values.get(vocationless) == 'true' and values.get(create) != 'true':
+        raise Refusal(f'character-services.env: {vocationless} needs {create}')
     if 'true' not in (values.get(create), values.get(web)):
         return
     authorities = ('OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY',

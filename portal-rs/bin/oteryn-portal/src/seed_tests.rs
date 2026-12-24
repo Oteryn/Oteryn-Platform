@@ -497,7 +497,7 @@ async fn bootstrap_intent_is_issued_once_and_readable() -> TestResult {
         oteryn_characters::bootstrap::Settings { enabled: true },
         std::sync::Arc::new(oteryn_characters::overview::Accounts(db.pool.clone())),
     );
-    let raw = reader.current(operation, issued).await?;
+    let raw = reader.current(4, operation, issued).await?;
     assert_eq!(
         hex::encode(Sha256::digest(&raw)),
         out["intentSha256"].as_str().unwrap()

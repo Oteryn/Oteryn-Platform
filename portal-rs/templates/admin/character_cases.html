@@ -101,6 +101,7 @@
         <select class="op-input" id="vocation" name="vocation" required>
           <option value="">{{ self.label("choose") }}</option>
           {% for vocation in self.vocations() %}<option value="{{ vocation.wire() }}">{{ self.label(vocation.wire()) }}</option>{% endfor %}
+          {% if self.vocationless() %}<option value="in-game">{{ self.label("vocation-in-game") }}</option>{% endif %}
         </select>
       </div>
       {% endif %}
@@ -137,7 +138,7 @@
       {% endif %}
       {% if let Some(value) = case.intent.0.name %}<dt>{{ self.label("name") }}</dt><dd>{{ value }}</dd>{% endif %}
       {% if let Some(value) = case.intent.0.sex %}<dt>{{ self.label("sex") }}</dt><dd>{{ self.label(value.as_str()) }}</dd>{% endif %}
-      {% if let Some(value) = case.intent.0.vocation %}<dt>{{ self.label("vocation") }}</dt><dd>{{ self.label(value.as_str()) }}</dd>{% endif %}
+      {% if let Some(value) = case.intent.0.vocation %}<dt>{{ self.label("vocation") }}</dt><dd>{{ self.label(value.as_str()) }}</dd>{% else if case.operation == "create" %}<dt>{{ self.label("vocation") }}</dt><dd>{{ self.label("vocation-in-game") }}</dd>{% endif %}
       {% if let Some(value) = case.intent.0.schedule %}<dt>{{ self.label("schedule-id") }}</dt><dd>{{ value }}</dd>{% endif %}
       {% if let Some(value) = case.intent.0.destination %}<dt>{{ self.label("destination") }}</dt><dd>{{ value }}</dd>{% endif %}
       <dt>{{ self.label("evidence") }}</dt><dd>{{ case.evidence_ref }}</dd>

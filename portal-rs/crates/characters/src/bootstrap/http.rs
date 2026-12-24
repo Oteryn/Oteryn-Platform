@@ -34,12 +34,12 @@ pub fn router(reader: Reader, identities: Arc<IdentityMap>) -> Router {
 }
 async fn read(State(reader): State<Reader>, Extension(value): Extension<Value>) -> Response {
     let result = async {
-        let operation = wire::request(&value)?;
+        let (version, operation) = wire::request(&value)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Unavailable)?;
         let now = i64::try_from(now.as_secs()).map_err(|_| Error::Unavailable)?;
-        reader.current(operation, now).await
+        reader.current(version, operation, now).await
     }
     .await;
     match result {

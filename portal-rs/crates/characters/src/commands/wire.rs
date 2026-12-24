@@ -105,13 +105,18 @@ pub(super) fn binding(intent: &Intent) -> Value {
             name,
             sex,
             vocation,
-        } => object(vec![
-            ("account_id", text(account_id)),
-            ("target_world_id", text(world_id)),
-            ("requested_name", text(name)),
-            ("requested_sex", text(sex.wire())),
-            ("requested_vocation", text(vocation.wire())),
-        ]),
+        } => {
+            let mut members = vec![
+                ("account_id", text(account_id)),
+                ("target_world_id", text(world_id)),
+                ("requested_name", text(name)),
+                ("requested_sex", text(sex.wire())),
+            ];
+            if let Some(vocation) = vocation {
+                members.push(("requested_vocation", text(vocation.wire())));
+            }
+            object(members)
+        }
         Intent::Transfer {
             character_id,
             from_account_id,
@@ -134,8 +139,13 @@ pub(super) fn intent(
     issued: i64,
     expires: i64,
 ) -> Result<String, Error> {
-    // Only the create family moved to v2 (#1937); transfer keeps v1 bytes.
-    let version = if command == CREATE { 2 } else { 1 };
+    // Only the create family moved on (#1937); transfer keeps v1 bytes. A create
+    // without a vocation is v3, and absence is its only spelling.
+    let version = match (command, binding.get("requested_vocation")) {
+        (CREATE, Some(_)) => 2,
+        (CREATE, None) => 3,
+        _ => 1,
+    };
     let mut fields = vec![
         ("contract_version".into(), Value::Unsigned(version)),
         ("command".into(), text(command)),
@@ -184,13 +194,36 @@ pub(super) const CREATE_V2_MEMBERS: [&str; 15] = [
     "expires_at_source",
     "audience",
 ];
-/// Validate a create intent v2: canonical, exact ordered members, closed value sets.
-/// A v1 create (no sex or vocation) is refused: it is retired and never served.
+/// Create intent v3 members: v2 without `requested_vocation`.
+pub(super) const CREATE_V3_MEMBERS: [&str; 14] = [
+    "contract_version",
+    "command",
+    "variant",
+    "issuer_authority",
+    "issuer_decision_id",
+    "source_revision",
+    "operation_id",
+    "account_id",
+    "target_world_id",
+    "requested_name",
+    "requested_sex",
+    "issued_at_source",
+    "expires_at_source",
+    "audience",
+];
+/// Validate a create intent v2 or v3: canonical, exact ordered members, closed value
+/// sets. A v1 create (no sex or vocation) is refused: it is retired and never served.
 pub(crate) fn create_intent(raw: &[u8]) -> Result<Value, Error> {
     let v = decode(raw, 4096)?;
-    exact(&v, &CREATE_V2_MEMBERS)?;
-    if v.get("contract_version") != Some(&Value::Unsigned(2))
-        || get(&v, "command")? != CREATE
+    match v.get("contract_version") {
+        Some(Value::Unsigned(2)) => {
+            exact(&v, &CREATE_V2_MEMBERS)?;
+            Vocation::parse(get(&v, "requested_vocation")?)?;
+        }
+        Some(Value::Unsigned(3)) => exact(&v, &CREATE_V3_MEMBERS)?,
+        _ => return Err(Error::BadInput),
+    }
+    if get(&v, "command")? != CREATE
         || get(&v, "variant")? != "PLATFORM_USER_CREATE"
         || get(&v, "issuer_authority")? != ISSUER
         || get(&v, "audience")? != "OTERYN_GAME_CHARACTER_AUTHORITY"
@@ -208,7 +241,6 @@ pub(crate) fn create_intent(raw: &[u8]) -> Result<Value, Error> {
     counter(get(&v, "source_revision")?, false)?;
     name(get(&v, "requested_name")?)?;
     Sex::parse(get(&v, "requested_sex")?)?;
-    Vocation::parse(get(&v, "requested_vocation")?)?;
     if counter(get(&v, "expires_at_source")?, false)?
         <= counter(get(&v, "issued_at_source")?, false)?
     {
@@ -287,9 +319,10 @@ pub(super) fn receipt(raw: &[u8]) -> Result<Value, Error> {
 fn rejection(cmd: &str, code: &str) -> bool {
     match code {
         "CHAR_CMD_UNSUPPORTED" => true,
-        "CHAR_CMD_NAME_INVALID" | "CHAR_CMD_NAME_UNAVAILABLE" | "CHAR_CMD_WORLD_NOT_ACCEPTED" => {
-            cmd == CREATE
-        }
+        "CHAR_CMD_NAME_INVALID"
+        | "CHAR_CMD_NAME_UNAVAILABLE"
+        | "CHAR_CMD_WORLD_NOT_ACCEPTED"
+        | "CHAR_CMD_VOCATION_MODE_MISMATCH" => cmd == CREATE,
         "CHAR_CMD_CHARACTER_NOT_FOUND"
         | "CHAR_CMD_OWNER_MISMATCH"
         | "CHAR_CMD_CHARACTER_IN_SESSION"

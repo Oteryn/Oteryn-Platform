@@ -1,5 +1,5 @@
 //! Operator role `oteryn-portal bootstrap-intent issue --actor <uuidv7> [--input <file>]`
-//! (character bootstrap-intent producer contract v4, *Operator command*).
+//! (character bootstrap-intent producer contract v4 and v5, *Operator command*).
 //!
 //! Reads one JSON object from `--input <file>` or stdin, issues the intent through
 //! `oteryn_characters::bootstrap::issue` and prints the stored canonical intent on
@@ -18,6 +18,7 @@
 //! | 3 | conflict: the operation id was issued with another binding |
 //! | 4 | unavailable: disabled, configuration, database or authority state |
 use oteryn_characters::bootstrap::issue::{self, Actor, Context, IssueError, IssueInput};
+use oteryn_characters::commands::policy;
 use oteryn_characters::lcfa::AccountId;
 use oteryn_internal_api::canonical::{self, Value};
 use serde_json::json;
@@ -143,10 +144,13 @@ pub fn actor(raw: Option<&str>) -> Result<AccountId, CliError> {
 pub struct Settings {
     pub enabled: bool,
     pub ttl_seconds: Option<i64>,
+    /// Allows v5: no vocation on a World that leaves the choice to the game.
+    pub vocationless: bool,
 }
 impl Settings {
-    pub fn from_values(enabled: Option<&str>, ttl: Option<&str>) -> Self {
+    pub fn from_values(enabled: Option<&str>, ttl: Option<&str>, vocationless: bool) -> Self {
         Self {
+            vocationless,
             enabled: enabled == Some("true"),
             ttl_seconds: ttl.and_then(|raw| {
                 raw.parse::<i64>()
@@ -160,6 +164,7 @@ impl Settings {
         Self::from_values(
             std::env::var(ENABLED).ok().as_deref(),
             std::env::var(TTL_SECONDS).ok().as_deref(),
+            policy::enabled(),
         )
     }
     /// The feature flag is default off; the TTL has no default (contract).
@@ -176,7 +181,11 @@ impl Settings {
 }
 
 /// Parses one bounded JSON object with exactly the request fields, all strings.
-pub fn parse_input(raw: &[u8], ttl_seconds: i64) -> Result<IssueInput, CliError> {
+pub fn parse_input(
+    raw: &[u8],
+    ttl_seconds: i64,
+    vocationless: bool,
+) -> Result<IssueInput, CliError> {
     let value = canonical::decode(raw, MAX_INPUT_BYTES, 2)
         .map_err(|_| bad("input must be one flat JSON object of at most 16 KiB"))?;
     let Value::Object(members) = &value else {
@@ -199,7 +208,11 @@ pub fn parse_input(raw: &[u8], ttl_seconds: i64) -> Result<IssueInput, CliError>
         target_world_id: text("targetWorldId")?,
         requested_name: text("requestedName")?,
         requested_sex: text("requestedSex")?,
-        requested_vocation: text("requestedVocation")?,
+        requested_vocation: match value.get("requestedVocation") {
+            None if vocationless => None,
+            _ => Some(text("requestedVocation")?),
+        },
+        vocationless_enabled: vocationless,
         context: Context {
             profile_revision: text("profileRevision")?,
             ruleset_revision: text("rulesetRevision")?,
@@ -219,7 +232,7 @@ pub async fn execute(
 ) -> Result<String, CliError> {
     let ttl = settings.ttl()?;
     let operator = actor(actor_id)?;
-    let input = parse_input(raw, ttl)?;
+    let input = parse_input(raw, ttl, settings.vocationless)?;
     Ok(issue::issue(pool, input, Actor::Operator(operator))
         .await?
         .intent_json)
@@ -245,7 +258,7 @@ async fn run(args: &[String]) -> Result<String, CliError> {
     actor(command.actor.as_deref())?;
     let raw = read(&command.source)?;
     // Input errors are reported before any database configuration is read.
-    parse_input(&raw, ttl)?;
+    parse_input(&raw, ttl, settings.vocationless)?;
     let config = oteryn_core::Config::from_env()
         .map_err(|_| CliError::Unavailable("OTERYN_DATABASE_URL is not configured"))?;
     let pool = oteryn_db::lazy_pool(config.database_url())

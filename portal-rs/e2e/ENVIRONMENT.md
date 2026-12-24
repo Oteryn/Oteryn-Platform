@@ -70,6 +70,7 @@ public result verification key.
 | `OTERYN_CHARACTER_COMMANDS_ENABLED` | `crates/characters/src/create_web/http.rs:64` |
 | `OTERYN_CHARACTER_COMMAND_CREATE_ENABLED` | `crates/characters/src/create_web/http.rs:65` |
 | `OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY` | `crates/characters/src/create_web/http.rs:66` |
+| `OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED` | `crates/characters/src/commands/policy.rs:8` |
 | `OTERYN_CHARACTER_CREATE_WEB_ENABLED` | `crates/characters/src/navigation.rs:6`, `crates/characters/src/create_web/http.rs:62` |
 | `OTERYN_CHARACTER_PROFILES_ENABLED` | `crates/characters/src/profile/http.rs:54`, `crates/characters/src/profile/http.rs:80`, `crates/web/src/lib.rs:210` |
 | `OTERYN_CHARACTER_RENAME_PRICE` | `crates/characters/src/services/browser.rs:307` |
@@ -251,6 +252,7 @@ OTERYN_BAZAAR_PROFILES
 OTERYN_BAZAAR_PROMOTIONS
 OTERYN_CHARACTER_COMMANDS_ENABLED
 OTERYN_CHARACTER_COMMAND_CREATE_ENABLED
+OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED
 OTERYN_CHARACTER_CREATE_WEB_ENABLED
 OTERYN_CHARACTER_PROFILES_ENABLED
 OTERYN_CHARACTER_SERVICES_CANCEL_ENABLED

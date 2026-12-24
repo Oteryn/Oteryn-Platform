@@ -14,7 +14,7 @@
 <div><a class="op-button op-button--secondary" href="/{{ lang }}/account/characters/suggest">{{ suggest }}</a><p class="op-hint">{{ suggestion_note }}</p></div>
 <div class="op-field"><label for="world">{{ world_label }}</label><select class="op-input" id="world" name="world" required><option value="">{{ choose }}</option>{% for world in worlds %}<option value="{{ world.id }}"{% if selected_world == world.id.to_string() %} selected{% endif %}>{{ world.name }}{% if !world.pvp.is_empty() %} · {{ world.pvp }}{% endif %}{% if !world.location.is_empty() %} · {{ world.location }}{% endif %}</option>{% endfor %}</select></div>
 <fieldset class="op-field"><legend>{{ sex_label }}</legend><div class="op-row">{% for choice in sexes %}<label><input type="radio" name="sex" value="{{ choice.value }}"{% if choice.checked %} checked{% endif %} required> {{ choice.label }}</label>{% endfor %}</div></fieldset>
-<fieldset class="op-field"><legend>{{ vocation_label }}</legend><div class="op-row">{% for choice in vocations %}<label><input type="radio" name="vocation" value="{{ choice.value }}"{% if choice.checked %} checked{% endif %} required> {{ choice.label }}</label>{% endfor %}</div></fieldset>
+{% if !vocations.is_empty() %}<fieldset class="op-field"><legend>{{ vocation_label }}</legend><div class="op-row">{% for choice in vocations %}<label><input type="radio" name="vocation" value="{{ choice.value }}"{% if choice.checked %} checked{% endif %} required> {{ choice.label }}</label>{% endfor %}</div></fieldset>{% endif %}
 <button class="op-button" type="submit"{% if worlds.is_empty() %} disabled{% endif %}>{{ submit }}</button></form>
 {% else %}
 {% if !roster_state.is_empty() %}<p>{{ roster_state }}</p>{% endif %}

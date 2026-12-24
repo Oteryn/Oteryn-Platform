@@ -20,7 +20,7 @@
 {% if let Some(character) = character %}
 <fieldset class="op-stack" aria-describedby="character-error">
 <legend>{% if lang == "pl" %}Pierwsza postać{% else %}First character{% endif %}</legend>
-<p class="op-error" id="character-error">{% if character_invalid %}{% if lang == "pl" %}Wpisz dozwolone imię i wybierz świat, płeć oraz profesję.{% else %}Enter a valid name and choose a world, sex and vocation.{% endif %}{% endif %}</p>
+<p class="op-error" id="character-error">{% if character_invalid %}{% if character.all_in_game() %}{% if lang == "pl" %}Wpisz dozwolone imię i wybierz świat oraz płeć.{% else %}Enter a valid name and choose a world and sex.{% endif %}{% else %}{% if lang == "pl" %}Wpisz dozwolone imię i wybierz świat, płeć oraz profesję.{% else %}Enter a valid name and choose a world, sex and vocation.{% endif %}{% if !character.in_game().is_empty() %} {% if lang == "pl" %}Na niektórych światach profesję wybiera się w grze.{% else %}On some worlds the vocation is chosen in the game.{% endif %}{% endif %}{% endif %}{% endif %}</p>
 <div class="op-field">
 <label for="character_name">{% if lang == "pl" %}Imię postaci{% else %}Character name{% endif %}</label>
 <input class="op-input" id="character_name" name="character_name" value="{{ character.fields.character_name }}" required minlength="3" maxlength="29" aria-describedby="character-name-hint">
@@ -45,6 +45,10 @@
 {% endfor %}
 </select>
 </div>
+{% let in_game = character.in_game() %}
+{% if character.all_in_game() %}
+<p class="op-hint">{% if lang == "pl" %}Profesję wybierzesz później, już w grze.{% else %}You choose the vocation later, in the game.{% endif %}</p>
+{% else %}
 <div class="op-field">
 <label for="vocation">{% if lang == "pl" %}Profesja{% else %}Vocation{% endif %}</label>
 <select class="op-input" id="vocation" name="vocation" required>
@@ -52,8 +56,10 @@
 {% for (value, label) in self.vocations() %}
 <option value="{{ value }}"{% if character.fields.vocation.as_str() == value %} selected{% endif %}>{{ label }}</option>
 {% endfor %}
+{% if !in_game.is_empty() %}<option value="in-game"{% if character.fields.vocation == "in-game" %} selected{% endif %}>{% if lang == "pl" %}Wybór w grze{% else %}Chosen in the game{% endif %} ({{ in_game }})</option>{% endif %}
 </select>
 </div>
+{% endif %}
 </fieldset>
 {% endif %}
 {% include "account/turnstile.html" %}<button class="op-button op-button--primary" type="submit">{{ self.text("register-title") }}</button>

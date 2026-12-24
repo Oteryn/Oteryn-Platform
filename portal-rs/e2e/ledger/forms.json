@@ -2076,7 +2076,7 @@
   },
   {
     "template": "templates/admin/character_cases.html",
-    "line": 161,
+    "line": 162,
     "action": "/admin/character-cases/review",
     "method": "POST",
     "route_pattern": "/admin/character-cases/review",

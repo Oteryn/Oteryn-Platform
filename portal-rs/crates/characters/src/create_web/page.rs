@@ -1,5 +1,5 @@
 use super::{Flash, World, http::WorldFilters};
-use crate::commands::{Sex, Vocation};
+use crate::commands::{Sex, Vocation, policy::IN_GAME};
 use askama::Template;
 use axum::{
     http::{StatusCode, header},
@@ -184,6 +184,29 @@ pub(super) fn form(
         .collect();
     if page.worlds.is_empty() {
         page.message = text(lang, "no-worlds");
+    }
+    let in_game: Vec<&str> = page
+        .worlds
+        .iter()
+        .filter(|world| world.vocation_in_game)
+        .map(|world| world.name.as_str())
+        .collect();
+    if !in_game.is_empty() {
+        if in_game.len() == page.worlds.len() {
+            page.vocations.clear();
+            page.supported = text(lang, "supported-in-game");
+        } else {
+            page.vocations.push(Choice {
+                value: IN_GAME,
+                label: format!(
+                    "{} ({})",
+                    text(lang, "vocation-in-game"),
+                    in_game.join(", ")
+                ),
+                checked: false,
+            });
+            page.supported = text(lang, "supported-mixed");
+        }
     }
     page.filters = filters;
     if let Some(flash) = flash {

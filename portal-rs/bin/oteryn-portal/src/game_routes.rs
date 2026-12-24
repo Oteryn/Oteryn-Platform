@@ -5,7 +5,7 @@
 //!
 //! | routes | flag | identity |
 //! |---|---|---|
-//! | `character-commands/{pending,read,receipt}` (v1 and v2) | `PORTAL_CHARACTER_COMMANDS_ENABLED` (v1), `PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED` (v2) | `PORTAL_CHARACTER_COMMAND_IDENTITIES` |
+//! | `character-commands/{pending,read,receipt}` (v1 and v2), `character-commands/world-policy` (v1, also needs `OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED`) | `PORTAL_CHARACTER_COMMANDS_ENABLED` (v1), `PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED` (v2) | `PORTAL_CHARACTER_COMMAND_IDENTITIES` |
 //! | `game-restore/notice` | `PORTAL_GAME_RESTORE_NOTICE_ENABLED` | `PORTAL_GAME_RESTORE_NOTICE_IDENTITY` |
 //! | v2 `character-services/{state,watermark}` | `PORTAL_CHARACTER_SERVICES_PROJECTION_ENABLED` | `PORTAL_CHARACTER_SERVICES_IDENTITY` |
 //! | `character-bootstrap-intents/read` | `GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_ENABLED` | `GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_MTLS_CLIENT_IDENTITY` |
@@ -154,6 +154,8 @@ fn character_command_settings(
                     .iter()
                     .any(|binding| binding.group == commands::GROUP)
             }),
+        vocationless_enabled: values.get(commands::policy::FLAG).map(String::as_str)
+            == Some("true"),
         source_authority: values
             .get("PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY")
             .cloned()
