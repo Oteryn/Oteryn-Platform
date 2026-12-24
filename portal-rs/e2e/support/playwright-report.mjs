@@ -1,5 +1,7 @@
 // Reads Playwright JSON reports: one entry per test and project.
 import { execFile } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -23,10 +25,17 @@ export function reportTests({ suites }) {
 export async function listReport({ config, args = [], listEnv }) {
   const env = { ...process.env, ...listEnv };
   delete env.PLAYWRIGHT_JSON_OUTPUT_FILE;
-  const { stdout } = await run(process.execPath, [
-    'node_modules/@playwright/test/cli.js', 'test', '--config', config, ...args, '--list', '--reporter=json',
-  ], { cwd: e2e, env, maxBuffer: 256 << 20 });
-  return JSON.parse(stdout);
+  // Playwright writes its shared transform cache without locking: a listing that
+  // runs beside another one can read a file the other has only begun to write.
+  env.PWTEST_CACHE_DIR = await mkdtemp(path.join(os.tmpdir(), 'playwright-list-'));
+  try {
+    const { stdout } = await run(process.execPath, [
+      'node_modules/@playwright/test/cli.js', 'test', '--config', config, ...args, '--list', '--reporter=json',
+    ], { cwd: e2e, env, maxBuffer: 256 << 20 });
+    return JSON.parse(stdout);
+  } finally {
+    await rm(env.PWTEST_CACHE_DIR, { recursive: true, force: true });
+  }
 }
 
 export async function listTests(profile) {

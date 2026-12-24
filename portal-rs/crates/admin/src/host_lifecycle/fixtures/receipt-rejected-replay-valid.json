@@ -1,0 +1,22 @@
+{
+  "command_vector": "vectors/replayed-seq-invalid.json",
+  "expected": "valid",
+  "receipt": {
+    "audit_id": "test-audit",
+    "command_id": "test-stop",
+    "contract": "oteryn.admin-host-lifecycle.v1",
+    "error": "replay",
+    "host_id": "host-test",
+    "impact": null,
+    "last_consumed_seq": 7,
+    "node_id": "node-test",
+    "recorded_at": 1700000001,
+    "request_digest": "2d2dc887b3fd7f36d05918671d79d636561ee2b3215440a5441e228bdeb3588a",
+    "safe_point": "before-effect",
+    "seq": 7,
+    "signature": "urHk0HvOqubrVbzilu81sEWjm7L9mil2xu1pqgaHjzGhtKt37jcTPMl0jKXxp1drvvLW25czoHOqlNM6JRR-Cg",
+    "signer_key_id": "test-receipt",
+    "state": "unknown",
+    "status": "rejected"
+  }
+}

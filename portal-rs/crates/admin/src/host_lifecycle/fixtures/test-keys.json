@@ -3,6 +3,8 @@
   "admission_seed_byte": 33,
   "ops_public_key": "QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4",
   "ops_seed_byte": 31,
+  "receipt_public_key": "oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA",
+  "receipt_seed_byte": 34,
   "release_public_key": "TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg",
   "release_seed_byte": 32,
   "warning": "TEST ONLY; seeds are repeated bytes, not production keys"

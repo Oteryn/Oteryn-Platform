@@ -119,19 +119,19 @@
     },
     {
       "family": "death_recap",
-      "wire_fields": ["lost_items[].item_key", "blessings_before[]", "blessings_after[]"],
-      "ref_kind": "item key; blessing storage key",
+      "wire_fields": ["lost_items[].item_key", "lost_items[].item_definition_revision", "blessings_before[]", "blessings_after[]"],
+      "ref_kind": "item key + revision; blessing storage key",
       "game_path": "content/items/definitions/items-00000-00499.json; rulesets/character/blessings/catalogue.json",
       "game_field": "/records/*/definition/identity/key; /blessings/*/storage_key",
       "platform_target": null,
       "resolves": [
-        {"item_key": "oteryn:item.tibia.i10196"},
+        {"item_key": "oteryn:item.tibia.i10196", "item_definition_revision": "definition-r1"},
         {"blessing": "oteryn:blessing.the_spiritual_shielding"}
       ],
       "does_not_resolve": [
         {"blessing": "oteryn:service.blessing.the_spiritual_shielding", "reason": "SERVICE_KEY_NOT_STORAGE_KEY"}
       ],
-      "item_key_without_revision": "UNKNOWN"
+      "item_key_without_revision": "DOES_NOT_RESOLVE"
     },
     {
       "family": "house_rent",

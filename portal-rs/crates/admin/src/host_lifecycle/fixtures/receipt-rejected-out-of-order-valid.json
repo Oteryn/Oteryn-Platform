@@ -1,0 +1,22 @@
+{
+  "command_vector": "vectors/out-of-order-seq-invalid.json",
+  "expected": "valid",
+  "receipt": {
+    "audit_id": "test-audit",
+    "command_id": "test-stop",
+    "contract": "oteryn.admin-host-lifecycle.v1",
+    "error": "out-of-order",
+    "host_id": "host-test",
+    "impact": null,
+    "last_consumed_seq": 7,
+    "node_id": "node-test",
+    "recorded_at": 1700000001,
+    "request_digest": "6ae95dcfc20df763ac96672f32ff11b4c9b33a171dcd505ff59892e8107b0835",
+    "safe_point": "before-effect",
+    "seq": 9,
+    "signature": "CyUKLwQvB8N99w6DRn8ZG2rDU-5p-0rySMcav-6XEpcmugKrxrSxjIi83n5nHhpWciNxsUqqWMqHxi6-8-OtAA",
+    "signer_key_id": "test-receipt",
+    "state": "unknown",
+    "status": "rejected"
+  }
+}

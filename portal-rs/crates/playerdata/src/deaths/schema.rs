@@ -48,6 +48,7 @@ impl Family {
 pub struct Loss {
     pub loss_index: u8,
     pub item_key: String,
+    pub item_definition_revision: String,
     pub quantity: u16,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -141,6 +142,16 @@ fn key(value: &str, max: usize) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
 }
+fn revision(value: &str) -> bool {
+    value.len() <= 128
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/+-".contains(&b))
+}
 fn blessings(values: &[String]) -> bool {
     values.len() <= 32
         && values.iter().all(|v| key(v, 128))
@@ -167,9 +178,11 @@ impl Payload {
                         .iter()
                         .all(|b| d.blessings_before.contains(b))
                     && d.lost_items.len() <= 256
-                    && d.lost_items
-                        .iter()
-                        .all(|i| i.quantity > 0 && key(&i.item_key, 512))
+                    && d.lost_items.iter().all(|i| {
+                        i.quantity > 0
+                            && key(&i.item_key, 512)
+                            && revision(&i.item_definition_revision)
+                    })
                     && d.lost_items
                         .windows(2)
                         .all(|p| p[0].loss_index < p[1].loss_index)
