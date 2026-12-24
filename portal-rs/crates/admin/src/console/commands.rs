@@ -112,6 +112,7 @@ struct Index {
     schema: String,
     typed: bool,
     show_capabilities: bool,
+    show_approvals: bool,
     fields: Vec<super::typed_command::Field>,
     csrf: String,
 }
@@ -288,6 +289,10 @@ async fn command_index(
         schema,
         typed,
         show_capabilities: auth.check(context, Permission::GameOpsRead).await.is_ok(),
+        show_approvals: auth
+            .check(context, super::approvals::PERMISSION)
+            .await
+            .is_ok(),
         fields,
         csrf: csrf(&session).await?,
     }))

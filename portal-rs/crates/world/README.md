@@ -78,6 +78,9 @@ or insert/change `world_visibility` approvals. Refresh is idempotent per snapsho
 The existing `/admin/world` staff action independently approves or denies each
 native key under the same RBAC, MFA, CSRF and transactional audit controls. Native
 versions use the native review action and retain their Game-authored names.
+"Show all to players" approves every publishable record of one kind that has no
+decision yet; records hidden earlier stay hidden, and a later snapshot's new
+records wait for the next decision.
 Source changes/removals never inherit public facts from an old
 snapshot; approvals alone cannot publish missing entries.
 
