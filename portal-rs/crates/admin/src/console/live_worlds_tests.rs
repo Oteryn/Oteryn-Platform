@@ -208,7 +208,7 @@ fn adm2_live_worlds_receipt_rows_preserve_state_and_unavailable_metrics() -> Res
     )?;
     assert_eq!(
         nodes[0].href.as_deref(),
-        Some("/en/admin/console/worlds?agent=agent-a&node=node-a")
+        Some("/en/admin/console/worlds?agent=agent-a&world=world-a&node=node-a")
     );
     assert!(rows("en", &selection, "agent-a", Operation::Node, &node).is_err());
     for row in worlds.iter().chain(nodes.iter()) {
@@ -233,23 +233,47 @@ fn adm2_live_worlds_drain_requires_current_advertised_capability() {
             operation_version: 1,
             kind: control::Kind::Command,
         }]),
-        served_worlds: vec![],
+        served_worlds: vec!["world-a".into()],
         served_nodes: vec!["node-a".into()],
         owner_epoch: 1,
         last_seen_at: OffsetDateTime::UNIX_EPOCH,
         connected: true,
     };
-    assert!(intents::drain_owner(std::slice::from_ref(&agent), "node-a").is_some());
-    assert!(intents::drain_owner(std::slice::from_ref(&agent), "node-b").is_none());
+    let at = |world: Option<&str>, node: &str| control::Target {
+        world_id: world.map(Into::into),
+        node_id: Some(node.into()),
+        ..Default::default()
+    };
+    let target = at(Some("world-a"), "node-a");
+    let one = std::slice::from_ref(&agent);
+    assert!(intents::drain_owner(one, &target).is_some());
+    for refused in [
+        at(Some("world-a"), "node-b"),
+        at(Some("world-b"), "node-a"),
+        at(None, "node-a"),
+        control::Target {
+            world_id: Some("world-a".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(intents::drain_owner(one, &refused).is_none(), "{refused:?}");
+    }
+    // Without a fixed node list the World decides, and the Game checks the node.
+    let mut live = agent.clone();
+    live.served_nodes.clear();
+    let one = std::slice::from_ref(&live);
+    assert!(intents::drain_owner(one, &at(Some("world-a"), "node-b")).is_some());
+    assert!(intents::drain_owner(one, &at(Some("world-b"), "node-b")).is_none());
+    assert!(intents::drain_owner(one, &at(None, "node-b")).is_none());
     let mut competitor = agent.clone();
     competitor.agent_id = "competitor".into();
-    assert!(intents::drain_owner(&[agent.clone(), competitor.clone()], "node-a").is_none());
+    assert!(intents::drain_owner(&[agent.clone(), competitor.clone()], &target).is_none());
     competitor.owner_epoch = 2;
     competitor.advertised_operations.0.clear();
-    assert!(intents::drain_owner(&[agent.clone(), competitor.clone()], "node-a").is_none());
+    assert!(intents::drain_owner(&[agent.clone(), competitor.clone()], &target).is_none());
     competitor.advertised_operations = agent.advertised_operations.clone();
     competitor.connected = false;
-    assert!(intents::drain_owner(&[agent, competitor], "node-a").is_none());
+    assert!(intents::drain_owner(&[agent, competitor], &target).is_none());
 }
 
 #[test]
@@ -263,6 +287,7 @@ fn adm2_live_worlds_channel_controls_are_disabled_in_both_languages() -> Result<
             csrf: String::new(),
             sections: vec![],
             drain: None,
+            telemetry: None,
         }
         .render()?;
         for key in ["live-worlds-open-channel", "live-worlds-close-channel"] {

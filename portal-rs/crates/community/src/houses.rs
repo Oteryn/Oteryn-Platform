@@ -220,37 +220,59 @@ fn timestamp(value: &str) -> Option<String> {
         .format(&time::format_description::well_known::Rfc3339)
         .ok()
 }
-/// Names from the published, allow-listed World catalogue. A name is display only,
-/// so a failed read falls back to the key-derived label instead of hiding houses.
+/// Names of the area keys that houses carry, from published and allow-listed World
+/// content. The Game catalogue's town wins over an atlas area of the same key. A name
+/// is display only, so a failed read falls back to the key-derived label instead of
+/// hiding houses.
 async fn town_names(db: &PgPool, keys: &[String]) -> std::collections::HashMap<String, String> {
-    sqlx::query_as::<_, (String, String)>("SELECT e.key,e.data->>'name' FROM world_entities e JOIN world_active_version a ON a.version_id=e.version_id JOIN world_versions r ON r.id=e.version_id AND r.status='ready' JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed WHERE e.publishable AND e.kind='Area' AND e.key=ANY($1) AND jsonb_typeof(e.data->'name')='string' AND e.data->>'name'<>''")
-        .bind(keys)
-        .fetch_all(db)
-        .await
-        .map_or_else(
-            |error| {
-                tracing::warn!(%error, "house town names unavailable");
-                Default::default()
-            },
-            |rows| rows.into_iter().collect(),
-        )
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT named.area_key, named.name FROM (
+             SELECT 1 AS priority, e.key AS area_key, e.data->>'name' AS name
+             FROM world_entities e
+             JOIN world_active_version a ON a.version_id=e.version_id
+             JOIN world_versions r ON r.id=e.version_id AND r.status='ready'
+             JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+             WHERE e.publishable AND e.kind='Area' AND e.key=ANY($1)
+               AND jsonb_typeof(e.data->'name')='string'
+             UNION ALL
+             SELECT 2, e.data->>'area_key', e.data->>'name'
+             FROM world_entities e
+             JOIN world_catalog_versions c ON c.version_id=e.version_id
+             JOIN world_catalog_publication p ON p.singleton AND p.snapshot_id=c.snapshot_id
+             JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+             WHERE e.publishable AND e.kind='Town' AND e.data->>'area_key'=ANY($1)
+               AND jsonb_typeof(e.data->'name')='string'
+         ) named WHERE named.name<>'' ORDER BY named.priority",
+    )
+    .bind(keys)
+    .fetch_all(db)
+    .await
+    .map_or_else(
+        |error| {
+            tracing::warn!(%error, "house town names unavailable");
+            Default::default()
+        },
+        |rows| rows.into_iter().collect(),
+    )
 }
-/// `oteryn:content.area.city.liberty_bay` reads "Liberty Bay"; any other shape
-/// is shown as published.
+/// `oteryn:content.area.city.liberty_bay` reads "Liberty Bay", and so do region and
+/// subregion keys; any other shape is shown as published.
 fn town_label(raw: &str) -> String {
-    let words: Option<Vec<String>> =
-        raw.strip_prefix("oteryn:content.area.city.")
-            .and_then(|slug| {
-                slug.split('_')
-                    .map(|word| {
-                        let mut chars = word.chars();
-                        let first = chars.next()?;
-                        word.bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                            .then(|| format!("{}{}", first.to_ascii_uppercase(), chars.as_str()))
-                    })
-                    .collect()
-            });
+    let words: Option<Vec<String>> = raw
+        .strip_prefix("oteryn:content.area.")
+        .and_then(|rest| rest.split_once('.'))
+        .filter(|(level, _)| matches!(*level, "city" | "region" | "subregion"))
+        .and_then(|(_, slug)| {
+            slug.split('_')
+                .map(|word| {
+                    let mut chars = word.chars();
+                    let first = chars.next()?;
+                    word.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                        .then(|| format!("{}{}", first.to_ascii_uppercase(), chars.as_str()))
+                })
+                .collect()
+        });
     words.map_or_else(|| raw.to_owned(), |words| words.join(" "))
 }
 async fn load(

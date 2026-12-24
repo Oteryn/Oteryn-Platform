@@ -26,7 +26,7 @@ const subject = { refresh: async () => {} };
 const noTarget = { world_id: null, node_id: null, character_id: null, account_ref: null };
 const characterPage = lang => `/${lang}/admin/console/characters/${worldId}/${characterId}`;
 const opsPage = lang => `/${lang}/admin/console/worlds/${worldId}/ops`;
-const nodePage = lang => `/${lang}/admin/console/worlds?agent=${agentId}&node=${nodeId}`;
+const nodePage = lang => `/${lang}/admin/console/worlds?agent=${agentId}&world=${worldId}&node=${nodeId}`;
 const drainForm = 'main form[action*="/admin/console/worlds/drain"]';
 
 async function open(page, path, game, info) {
@@ -130,7 +130,7 @@ test('a node drain needs a second person @i18n @layout', async ({ page, browser,
       await open(page, nodePage(lang), game, info);
       const receipt = await preview(page, drainForm, drain, {});
       await proveIdentity(page, requester, receipt, subject, game);
-      const target = { ...noTarget, node_id: nodeId };
+      const target = { ...noTarget, world_id: worldId, node_id: nodeId };
       const decision = page.locator('main form:has(input[name=action][value=confirm])');
       await decision.locator('[name=acknowledge]').check();
       await decision.locator('[name=confirmation]').fill(nodeId);

@@ -110,10 +110,11 @@ impl AgentBinding {
             .world_id
             .as_ref()
             .is_none_or(|id| self.allowed_worlds.contains(id))
-            && target
-                .node_id
-                .as_ref()
-                .is_none_or(|id| self.allowed_nodes.contains(id))
+            && target.node_id.as_ref().is_none_or(|id| {
+                // No configured nodes means the live nodes of the configured Worlds.
+                self.allowed_nodes.contains(id)
+                    || (self.allowed_nodes.is_empty() && target.world_id.is_some())
+            })
     }
 
     pub(crate) fn allows_agent_scope(&self, agent: &store::Agent) -> bool {
@@ -1134,7 +1135,9 @@ async fn owns_request(
             WHERE r.request_id=$1 AND a.agent_id=$2 AND a.owner_epoch=$3
               AND a.served_worlds <@ $4 AND a.served_nodes <@ $5
               AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))
-              AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(a.served_nodes))
+              AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(a.served_nodes)
+                OR (cardinality(a.served_nodes)=0 AND cardinality($5::text[])=0
+                    AND r.target->>'world_id' IS NOT NULL))
               AND ($6 OR NOT EXISTS (
                   SELECT 1 FROM admin_control_agents b
                   WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch

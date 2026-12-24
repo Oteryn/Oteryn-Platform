@@ -493,7 +493,8 @@ pub(super) async fn post(
              AND s.admission_generation=d.admission_generation AND d.activation_confirmed AND NOT d.draining
              AND a.served_worlds <@ $7 AND a.served_nodes <@ $8
              AND ($9::text IS NULL OR $9=ANY(a.served_worlds))
-             AND ($10::text IS NULL OR $10=ANY(a.served_nodes))
+             AND ($10::text IS NULL OR $10=ANY(a.served_nodes)
+                  OR (cardinality(a.served_nodes)=0 AND $9::text IS NOT NULL))
              AND (($9 IS NULL AND $10 IS NULL AND $11='global')
                    OR ($11='world/' || coalesce($9,substring($11 from 7))
                        AND substring($11 from 7)=ANY(a.served_worlds)))

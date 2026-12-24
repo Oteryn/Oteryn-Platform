@@ -25,6 +25,7 @@ const METRICS: &[&str] = &[
 #[serde(deny_unknown_fields)]
 struct NodeSelection {
     lang: Option<String>,
+    world: Option<String>,
     node: Option<String>,
     request: Option<Uuid>,
     #[serde(default)]
@@ -36,6 +37,7 @@ struct NodeSelection {
 struct SeriesForm {
     _csrf: String,
     lang: String,
+    world: Option<String>,
     node: String,
     metric: String,
 }
@@ -49,6 +51,7 @@ struct NodePage {
     lang: &'static str,
     nav: Vec<panels::Link>,
     nodes: Vec<panels::Link>,
+    world: Option<String>,
     node: Option<String>,
     topology: Option<String>,
     drain: Option<String>,
@@ -138,6 +141,18 @@ pub(super) async fn link<P: Permissions>(
     })
 }
 
+/// The telemetry page of one node, for staff who may open it.
+pub(super) async fn node_link<P: Permissions>(
+    permissions: &P,
+    actor: CheckContext,
+    lang: &str,
+    world: Option<&str>,
+    node: &str,
+) -> Option<String> {
+    authorize(permissions, actor).await.ok()?;
+    selection_url(lang, NodeRef { world, node }, None).ok()
+}
+
 pub(super) fn routes<P: Permissions>(console: Console<P, StoredChannel>) -> Router {
     if !console.enabled {
         return Router::new();
@@ -150,8 +165,29 @@ pub(super) fn routes<P: Permissions>(console: Console<P, StoredChannel>) -> Rout
         .with_state(Arc::new(console))
 }
 
-fn selection_url(lang: &str, node: &str, request: Option<Uuid>) -> Result<String, Error> {
-    let mut params = vec![("lang", lang.to_owned()), ("node", node.to_owned())];
+/// A node and, when it is known, the World it was opened from.
+#[derive(Clone, Copy)]
+struct NodeRef<'a> {
+    world: Option<&'a str>,
+    node: &'a str,
+}
+
+impl NodeRef<'_> {
+    fn target(self) -> control::Target {
+        control::Target {
+            world_id: self.world.map(str::to_owned),
+            node_id: Some(self.node.to_owned()),
+            ..Default::default()
+        }
+    }
+}
+
+fn selection_url(lang: &str, at: NodeRef<'_>, request: Option<Uuid>) -> Result<String, Error> {
+    let mut params = vec![("lang", lang.to_owned())];
+    if let Some(world) = at.world {
+        params.push(("world", world.to_owned()));
+    }
+    params.push(("node", at.node.to_owned()));
     if let Some(request) = request {
         params.push(("request", request.to_string()));
     }
@@ -159,28 +195,23 @@ fn selection_url(lang: &str, node: &str, request: Option<Uuid>) -> Result<String
     Ok(format!("{PATH}?{query}"))
 }
 
-fn topology_url(lang: &str, node: &str, agent: &str) -> Option<String> {
-    let query = serde_urlencoded::to_string([("node", node), ("agent", agent)]).ok()?;
+fn topology_url(lang: &str, at: NodeRef<'_>, agent: &str) -> Option<String> {
+    let mut params = vec![("node", at.node), ("agent", agent)];
+    params.extend(at.world.map(|world| ("world", world)));
+    let query = serde_urlencoded::to_string(params).ok()?;
     Some(format!("/{lang}/admin/console/worlds?{query}"))
-}
-
-fn node_target(node: &str) -> control::Target {
-    control::Target {
-        node_id: Some(node.to_owned()),
-        ..Default::default()
-    }
 }
 
 async fn drain_link<P: Permissions>(
     permissions: &P,
     actor: CheckContext,
     op: &control::catalog::GameOperation,
-    node: &str,
+    at: NodeRef<'_>,
     selected: &control::Agent,
     agents: &[control::Agent],
     lang: &str,
 ) -> Option<String> {
-    let owner = intents::drain_owner(agents, node)?;
+    let owner = intents::drain_owner(agents, &at.target())?;
     if op.name != DRAIN
         || owner.agent_id != selected.agent_id
         || owner.owner_epoch != selected.owner_epoch
@@ -190,7 +221,7 @@ async fn drain_link<P: Permissions>(
     for permission in intents::permissions(op).ok()? {
         permissions.check_report(actor, permission).await.ok()?;
     }
-    topology_url(lang, node, &owner.agent_id)
+    topology_url(lang, at, &owner.agent_id)
 }
 
 fn point_time(point: &Point) -> Option<OffsetDateTime> {
@@ -296,10 +327,10 @@ async fn page<P: Permissions>(
     if selection
         .request
         .is_some_and(|id| id.get_version_num() != 7)
-        || selection
-            .node
-            .as_deref()
-            .is_some_and(|node| !valid_node(node))
+        || [&selection.world, &selection.node]
+            .into_iter()
+            .flatten()
+            .any(|id| !valid_id(id))
     {
         return Err(Error::Invalid);
     }
@@ -321,7 +352,7 @@ async fn page<P: Permissions>(
         .map(|node| {
             Ok(panels::Link {
                 label: node.clone(),
-                url: selection_url(lang, node, None)?,
+                url: selection_url(lang, NodeRef { world: None, node }, None)?,
             })
         })
         .collect::<Result<_, Error>>()?;
@@ -329,6 +360,7 @@ async fn page<P: Permissions>(
         lang,
         nav: navigation(&console.permissions, actor, lang).await,
         nodes,
+        world: selection.world.clone(),
         node: selection.node.clone(),
         topology: None,
         drain: None,
@@ -342,6 +374,11 @@ async fn page<P: Permissions>(
         series_updated: None,
     };
     if let Some(node) = selection.node.as_deref() {
+        let at = NodeRef {
+            world: selection.world.as_deref(),
+            node,
+        };
+        let target = at.target();
         let live = console
             .channel
             .store
@@ -350,17 +387,17 @@ async fn page<P: Permissions>(
             .unwrap_or_default();
         let selected = live
             .iter()
-            .find(|agent| agent.served_nodes.iter().any(|id| id == node))
+            .find(|agent| agent.serves(&target))
             .filter(|agent| console.channel.has_result_authority(agent));
         let mut topology = None;
         if let Some(agent) = selected {
-            page.topology = topology_url(lang, node, &agent.agent_id);
+            page.topology = topology_url(lang, at, &agent.agent_id);
             let commands = console.channel.commands(console.enabled);
             if commands.signer.is_some()
                 && let Ok(op) = commands.operation(DRAIN)
             {
                 page.drain =
-                    drain_link(&console.permissions, actor, op, node, agent, &agents, lang).await;
+                    drain_link(&console.permissions, actor, op, at, agent, &agents, lang).await;
             }
             if console.channel.phase2_enabled(SERIES)
                 && commands.signer.is_some()
@@ -375,13 +412,7 @@ async fn page<P: Permissions>(
             }
             if let Ok(view) = console
                 .channel
-                .read(
-                    actor.account,
-                    &agent.agent_id,
-                    Operation::Node,
-                    Some(node),
-                    None,
-                )
+                .read_node(actor.account, &agent.agent_id, &target)
                 .await
                 && connected(&view, Operation::Node, SystemTime::now())
                 && let Some(result) = view.result
@@ -417,7 +448,7 @@ async fn page<P: Permissions>(
                 .is_some_and(|request| {
                     request.actor == actor.account
                         && request.operation == SERIES
-                        && request.target.0 == node_target(node)
+                        && request.target.0 == target
                 })
         {
             series_request = Some(id);
@@ -425,7 +456,7 @@ async fn page<P: Permissions>(
         let series_at = if !selection.unavailable
             && let Some(id) = series_request
         {
-            page.poll = Some(selection_url(lang, node, Some(id))?);
+            page.poll = Some(selection_url(lang, at, Some(id))?);
             let receipt = console
                 .channel
                 .phase2_result(actor.account, SERIES, id)
@@ -434,13 +465,13 @@ async fn page<P: Permissions>(
                 page.state = "pending";
             }
             if let Ok(Phase2Result::Succeeded {
-                target,
+                target: answered,
                 params,
                 value,
                 completed,
                 ..
             }) = receipt
-                && let Some((metric, points)) = scoped_series(node, &target, &params, &value)
+                && let Some((metric, points)) = scoped_series(at, &answered, &params, &value)
             {
                 record_observation(&console.pool, actor, id, node, completed).await?;
                 page.apply_series(metric, points, completed, OffsetDateTime::now_utc());
@@ -524,20 +555,20 @@ async fn last_verified(
 }
 
 fn scoped_series<'a>(
-    node: &str,
+    at: NodeRef<'_>,
     target: &control::Target,
     params: &'a Value,
     value: &Value,
 ) -> Option<(&'a str, Vec<Point>)> {
-    if *target != node_target(node) {
+    if *target != at.target() {
         return None;
     }
     let metric = params["metric"].as_str()?;
     Some((metric, series_points(metric, value)?))
 }
 
-fn valid_node(node: &str) -> bool {
-    !node.trim().is_empty() && node.len() <= 256 && !node.chars().any(char::is_control)
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 
 async fn submit<P: Permissions>(
@@ -548,12 +579,17 @@ async fn submit<P: Permissions>(
     Form(form): Form<SeriesForm>,
 ) -> Result<Redirect, Error> {
     authorize(&console.permissions, actor).await?;
-    if !valid_node(&form.node)
+    if !valid_id(&form.node)
+        || form.world.as_deref().is_some_and(|world| !valid_id(world))
         || !METRICS.contains(&form.metric.as_str())
         || !matches!(form.lang.as_str(), "en" | "pl")
     {
         return Err(Error::Invalid);
     }
+    let at = NodeRef {
+        world: form.world.as_deref(),
+        node: &form.node,
+    };
     let to = OffsetDateTime::now_utc()
         .replace_nanosecond(0)
         .map_err(|_| Error::Unavailable)?;
@@ -567,17 +603,16 @@ async fn submit<P: Permissions>(
             actor,
             &session,
             SERIES,
-            node_target(&form.node),
+            at.target(),
             json!({"metric": form.metric, "from": from, "to": to, "step_seconds": 60}),
             &GRANTS,
         )
         .await;
     let url = match result {
-        Ok(request) => selection_url(&form.lang, &form.node, Some(request))?,
-        Err(Error::Unavailable) => format!(
-            "{}&unavailable=true",
-            selection_url(&form.lang, &form.node, None)?
-        ),
+        Ok(request) => selection_url(&form.lang, at, Some(request))?,
+        Err(Error::Unavailable) => {
+            format!("{}&unavailable=true", selection_url(&form.lang, at, None)?)
+        }
         Err(error) => return Err(error),
     };
     Ok(Redirect::to(&url))

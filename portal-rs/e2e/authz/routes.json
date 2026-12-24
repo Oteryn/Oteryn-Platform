@@ -751,7 +751,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:263",
+          "source": "crates/admin/src/control/http.rs:264",
           "guard": {
             "kind": "mtls"
           },
@@ -768,7 +768,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:290",
+          "source": "crates/admin/src/control/http.rs:291",
           "guard": {
             "kind": "mtls"
           },
@@ -778,7 +778,7 @@
           }
         },
         {
-          "source": "crates/admin/src/control/http.rs:313",
+          "source": "crates/admin/src/control/http.rs:314",
           "guard": {
             "kind": "mtls"
           },
@@ -822,7 +822,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:265",
+          "source": "crates/admin/src/control/http.rs:266",
           "guard": {
             "kind": "mtls"
           },
@@ -839,7 +839,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:262",
+          "source": "crates/admin/src/control/http.rs:263",
           "guard": {
             "kind": "mtls"
           },
@@ -856,7 +856,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:285",
+          "source": "crates/admin/src/control/http.rs:286",
           "guard": {
             "kind": "mtls"
           },
@@ -873,7 +873,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:264",
+          "source": "crates/admin/src/control/http.rs:265",
           "guard": {
             "kind": "mtls"
           },
@@ -890,7 +890,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:275",
+          "source": "crates/admin/src/control/http.rs:276",
           "guard": {
             "kind": "mtls"
           },
@@ -907,7 +907,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:307",
+          "source": "crates/admin/src/control/http.rs:308",
           "guard": {
             "kind": "mtls"
           },
@@ -11989,7 +11989,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/node_telemetry.rs:146",
+          "source": "crates/admin/src/console/node_telemetry.rs:161",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12007,7 +12007,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/node_telemetry.rs:146",
+          "source": "crates/admin/src/console/node_telemetry.rs:161",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12026,7 +12026,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/node_telemetry.rs:146",
+          "source": "crates/admin/src/console/node_telemetry.rs:161",
           "guard": {
             "kind": "staff",
             "all": [

@@ -462,6 +462,51 @@ async fn nul_opaque_category_does_not_poison_valid_npc_publication()
 }
 
 #[tokio::test]
+async fn towns_are_cached_and_published_as_their_own_category()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    const TOWN: &str = "oteryn:town.newhaven";
+    let mut input = catalog_fixture::supported_source();
+    for (manifest, state) in [
+        (
+            "capability_manifest",
+            serde_json::json!({"capability_id":"town","support":"supported"}),
+        ),
+        (
+            "completeness_manifest",
+            serde_json::json!({"capability_id":"town","state":"complete"}),
+        ),
+    ] {
+        input[manifest]
+            .as_array_mut()
+            .ok_or("manifest")?
+            .push(state);
+    }
+    input["entities"].as_array_mut().ok_or("entities")?.push(serde_json::json!({"type":"town","content_key":TOWN,"capability_id":"town","data":{"town_id":1,"name":"Newhaven","area_key":"oteryn:content.area.subregion.newhaven"}}));
+    let fixture = catalog_fixture::emit(input);
+    let configured = source(&fixture);
+    let candidate =
+        oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &configured.fence)?;
+    candidate.persist_inactive(&db.pool).await?;
+    candidate.publish(&db.pool).await?;
+    let store = CatalogStore::new(db.pool.clone(), Some(configured));
+    assert!(store.available("Town").await?);
+    // Publication never grants visibility.
+    assert!(store.list_by_kind("Town", None, 10).await?.is_empty());
+    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES('Town',$1,true)")
+        .bind(TOWN)
+        .execute(&db.pool)
+        .await?;
+    let towns = store.list_by_kind("Town", None, 10).await?;
+    assert_eq!(towns.len(), 1);
+    assert_eq!(towns[0].data["name"], "Newhaven");
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn paused_first_epoch_refresh_is_fenced_before_its_first_publication()
 -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
