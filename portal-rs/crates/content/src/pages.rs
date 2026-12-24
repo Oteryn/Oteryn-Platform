@@ -291,17 +291,61 @@ struct FaqIndex<'a> {
     next_label: String,
     previous: Option<u32>,
     next: Option<u32>,
+    groups: Vec<FaqGroup>,
+}
+
+struct FaqGroup {
+    heading: String,
     entries: Vec<(String, String)>,
 }
 
+/// Headings in display order. The query in [`faq_index`] numbers the topics.
+const FAQ_TOPICS: [&str; 7] = [
+    "faq-topic-account",
+    "faq-topic-characters",
+    "faq-topic-bazaar",
+    "faq-topic-payments",
+    "faq-topic-game",
+    "faq-topic-technical",
+    "faq-topic-help",
+];
+
+/// Splits questions sorted by topic into one group per topic.
+fn faq_groups(lang: &str, entries: &[(i32, String, String)]) -> Vec<FaqGroup> {
+    FAQ_TOPICS
+        .iter()
+        .zip(0_i32..)
+        .filter_map(|(heading, topic)| {
+            let entries: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.0 == topic)
+                .map(|(_, slug, question)| (slug.clone(), question.clone()))
+                .collect();
+            (!entries.is_empty()).then(|| FaqGroup {
+                heading: text(lang, heading),
+                entries,
+            })
+        })
+        .collect()
+}
+
 async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
-    const PAGE_SIZE: u32 = 25;
+    const PAGE_SIZE: u32 = 100;
     const MAX_PAGE: u32 = 1_000;
     if query.page > MAX_PAGE {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let result = sqlx::query_as::<_, (String, String)>(
-        "SELECT substring(p.slug FROM 5), e.title
+    let result = sqlx::query_as::<_, (i32, String, String)>(
+        "SELECT CASE split_part(p.slug, '-', 2)
+                    WHEN 'account' THEN 0
+                    WHEN 'character' THEN 1
+                    WHEN 'bazaar' THEN 2
+                    WHEN 'coins' THEN 3
+                    WHEN 'premium' THEN 3
+                    WHEN 'game' THEN 4
+                    WHEN 'client' THEN 5
+                    ELSE 6
+                END AS topic, substring(p.slug FROM 5), e.title
            FROM pages p
            JOIN editorial_pages e ON e.page_id = p.id
            JOIN editorial_pages source ON source.page_id = p.id AND source.locale = 'en'
@@ -310,7 +354,7 @@ async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
             AND (e.expires_at IS NULL OR now() < e.expires_at)
             AND (source.expires_at IS NULL OR now() < source.expires_at)
             AND (e.locale = 'en' OR e.source_revision = source.revision)
-          ORDER BY p.slug LIMIT $2 OFFSET $3",
+          ORDER BY topic, p.slug LIMIT $2 OFFSET $3",
     )
     .bind(lang)
     .bind(i64::from(PAGE_SIZE + 1))
@@ -333,7 +377,7 @@ async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
         next_label: text(lang, "faq-next"),
         previous: query.page.checked_sub(1),
         next: more.then_some(query.page + 1),
-        entries,
+        groups: faq_groups(lang, &entries),
     })
 }
 

@@ -320,7 +320,8 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     .fetch_all(&pool)
     .await?;
 
-    oteryn_db::migrate(&pool).await?;
+    // The last recovery migration; later migrations may seed further pages of their own.
+    oteryn_db::MIGRATOR.run_to(20261207100530, &pool).await?;
     let preserved: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT to_jsonb(r) FROM editorial_revisions r WHERE id <= $1 ORDER BY id",
     )
@@ -346,6 +347,8 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     let history_count: i64 = sqlx::query_scalar("SELECT count(*) FROM editorial_revisions")
         .fetch_one(&pool)
         .await?;
+    // The remaining migrations must still apply on top of the recovered history.
+    oteryn_db::migrate(&pool).await?;
     drop_pages_schema(root, pool, &schema).await?;
     assert_eq!(preserved, previous);
     let expected: Vec<_> = original

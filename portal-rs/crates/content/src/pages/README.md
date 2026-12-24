@@ -9,10 +9,13 @@ Editorial slugs cannot be served through the generic page route.
 
 The onboarding migration publishes bilingual starting editions of the setup,
 rules, server information, support and bug reporting pages, plus three FAQ
-entries. It preserves existing page slugs, including drafts. Staff can update
+entries. A later migration adds answers to common player questions. Both
+preserve existing page slugs, including drafts. Staff can update
 these editions from `/admin/pages`. To add a question at `/faq/{slug}`, use
 `faq-{slug}` as its CMS page slug, the question as its title, and the answer
-as its Markdown body. The FAQ index lists only published current editions.
+as its Markdown body. The FAQ index lists only published current editions,
+grouped by the first word of `{slug}`: `account`, `character`, `bazaar`, `coins`
+or `premium`, `game`, `client`; any other word goes to "Rules and support".
 The support pages link to the existing account-only ticket flow.
 
 Legal content starts empty until an operator installs the legal defaults,
