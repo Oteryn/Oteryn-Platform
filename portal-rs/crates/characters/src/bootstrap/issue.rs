@@ -1,4 +1,5 @@
-//! Operator issuance of v4 bootstrap intents (producer contract v4). The stored
+//! Operator issuance of bootstrap intents: v4 with a vocation, v5 without one on a
+//! World that leaves the choice to the game. The stored
 //! form is exactly what [`super::Reader`] verifies; issuance never serves a read.
 use super::wire;
 use crate::lcfa::AccountId;
@@ -57,7 +58,9 @@ pub struct IssueInput {
     pub target_world_id: String,
     pub requested_name: String,
     pub requested_sex: String,
-    pub requested_vocation: String,
+    pub requested_vocation: Option<String>,
+    /// See [`crate::commands::policy::enabled`].
+    pub vocationless_enabled: bool,
     pub context: Context,
     pub ttl_seconds: i64,
 }
@@ -112,10 +115,16 @@ fn validate(input: &IssueInput) -> Result<(AccountId, Uuid), IssueError> {
     if !matches!(input.requested_sex.as_str(), "Female" | "Male") {
         return Err(bad("requestedSex must be Female or Male"));
     }
-    if !wire::vocation(&input.requested_vocation) {
-        return Err(bad(
-            "requestedVocation must be Knight, Paladin, Sorcerer, Druid or Monk",
-        ));
+    match input.requested_vocation.as_deref() {
+        Some(vocation) if !wire::vocation(vocation) => {
+            return Err(bad(
+                "requestedVocation must be Knight, Paladin, Sorcerer, Druid or Monk",
+            ));
+        }
+        None if !input.vocationless_enabled => {
+            return Err(bad("requestedVocation is required"));
+        }
+        _ => {}
     }
     for (member, value) in input.context.members() {
         if !wire::revision(value) {
@@ -232,7 +241,7 @@ pub async fn issue(pool: &PgPool, input: IssueInput, actor: Actor) -> Result<Iss
             && row
                 .try_get::<Option<String>, _>("requested_vocation")?
                 .as_deref()
-                == Some(input.requested_vocation.as_str());
+                == input.requested_vocation.as_deref();
         for (column, value) in input.context.members() {
             same &= row.try_get::<String, _>(column)? == value;
         }
@@ -241,6 +250,18 @@ pub async fn issue(pool: &PgPool, input: IssueInput, actor: Actor) -> Result<Iss
         }
         tx.commit().await?;
         return issued(&row);
+    }
+    if input.vocationless_enabled {
+        let world = wire::uuid(&input.target_world_id)
+            .map_err(|_| bad("targetWorldId must be a lower-case UUID"))?;
+        let in_game = crate::commands::policy::vocation_in_game(&mut tx, world).await?;
+        if in_game != input.requested_vocation.is_none() {
+            return Err(bad(if in_game {
+                "requestedVocation must be absent: this World chooses it in the game"
+            } else {
+                "requestedVocation is required on this World"
+            }));
+        }
     }
     let next = high
         .checked_add(1)
@@ -265,7 +286,7 @@ pub async fn issue(pool: &PgPool, input: IssueInput, actor: Actor) -> Result<Iss
         target_world_id: &input.target_world_id,
         requested_name: &input.requested_name,
         requested_sex: &input.requested_sex,
-        requested_vocation: &input.requested_vocation,
+        requested_vocation: input.requested_vocation.as_deref(),
         context: &input.context,
         issued_at_source: &now,
         expires_at_source: &expires,
@@ -320,7 +341,8 @@ pub(super) struct Intent<'a> {
     pub(super) target_world_id: &'a str,
     pub(super) requested_name: &'a str,
     pub(super) requested_sex: &'a str,
-    pub(super) requested_vocation: &'a str,
+    /// Absent makes the intent v5.
+    pub(super) requested_vocation: Option<&'a str>,
     pub(super) context: &'a Context,
     pub(super) issued_at_source: &'a str,
     pub(super) expires_at_source: &'a str,
@@ -329,8 +351,13 @@ impl Intent<'_> {
     /// The canonical compact intent bytes the reader serves.
     pub(super) fn encode(&self) -> Result<Vec<u8>, IssueError> {
         let s = |value: &str| Wire::String(value.to_owned());
-        let intent = Wire::Object(vec![
-            ("contract_version".into(), Wire::Unsigned(4)),
+        let version = if self.requested_vocation.is_some() {
+            4
+        } else {
+            5
+        };
+        let mut members = vec![
+            ("contract_version".into(), Wire::Unsigned(version)),
             ("variant".into(), s("OPERATOR_CONTROL_PLANE_BOOTSTRAP")),
             (
                 "issuer_authority".into(),
@@ -344,7 +371,11 @@ impl Intent<'_> {
             ("target_world_id".into(), s(self.target_world_id)),
             ("requested_name".into(), s(self.requested_name)),
             ("requested_sex".into(), s(self.requested_sex)),
-            ("requested_vocation".into(), s(self.requested_vocation)),
+        ];
+        if let Some(vocation) = self.requested_vocation {
+            members.push(("requested_vocation".into(), s(vocation)));
+        }
+        members.extend([
             (
                 "interpretation_context".into(),
                 Wire::Object(
@@ -359,7 +390,7 @@ impl Intent<'_> {
             ("expires_at_source".into(), s(self.expires_at_source)),
             ("audience".into(), s("OTERYN_GAME_CHARACTER_AUTHORITY")),
         ]);
-        canonical::encode(&intent).map_err(|_| IssueError::Unavailable("encoding"))
+        canonical::encode(&Wire::Object(members)).map_err(|_| IssueError::Unavailable("encoding"))
     }
 }
 

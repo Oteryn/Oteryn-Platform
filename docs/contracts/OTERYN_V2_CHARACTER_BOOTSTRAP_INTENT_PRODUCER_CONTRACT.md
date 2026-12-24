@@ -2,7 +2,7 @@
 
 ## Status and boundary
 
-This contract defines the Platform-owned producer (contract version 4 since 2026-11-17; versions 1, 2 and 3 are retired) and private reconciliation read for the bounded `OPERATOR_CONTROL_PLANE_BOOTSTRAP` variant. It does not authorize a browser flow, allocate `CharacterId`, mutate Game or legacy engine, select product naming/quota policy, or replace account-security evidence.
+This contract defines the Platform-owned producer (contract version 4 since 2026-11-17 and version 5, default off, for Worlds that leave the vocation to the game; versions 1, 2 and 3 are retired) and private reconciliation read for the bounded `OPERATOR_CONTROL_PLANE_BOOTSTRAP` variant. It does not authorize a browser flow, allocate `CharacterId`, mutate Game or legacy engine, select product naming/quota policy, or replace account-security evidence.
 
 Platform resolves the authoritative subject from a persisted Identity primary-key lookup. The issuer has no `account_id` input: a caller-provided AccountId, operation identity, world identifier or interpretation revision is never authentication or authorization. Issuance rejects a missing, disabled, terminated, null-AccountId or non-canonical Identity.
 
@@ -79,6 +79,12 @@ Byte-exact vectors, one per vocation plus rejected `knight`, `None` and missing-
 ## Version 4 consumer agreement
 
 Version 4 was agreed with the Game consumer lane: the Game session confirmed it on 2026-11-17. At `Oteryn/Oteryn-Game@e2152d050038cecdb3728c222af2ac184e1cac5a` the consumer pins `CONTRACT_VERSION = 3` (`crates/gameplay/durability/src/character_bootstrap_intent.rs:22`) and moves to 4. Until it does, Platform answers a version 3 read request with an empty `400` and serves no intent, so a consumer still pinned to 3 fails closed rather than creating a character without its requested vocation. The producer stays behind `GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_ENABLED` (default off).
+
+## Version 5: no vocation
+
+Version 5 is version 4 without `requested_vocation`; absence is its only spelling. It is issued only while `OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED` is `true` (default off) and only for a World whose creation policy is `FORBIDDEN` (`OTERYN_V2_CHARACTER_AUTHORITY_COMMAND_CONTRACT.md`, *Create intent v3 and the World creation policy*). With the switch on, issuance with a vocation on such a World, or without one on any other World, is bad input. The operator command and the testing seed then accept input without `requestedVocation`.
+
+The read request names the version it wants: `{"contract_version":5,"operation_id":"…"}`. A stored decision is answered only in its own version. Asking for the other one is the same empty `404` as an unknown operation, and no decision is converted. A retired version 3 body, which also has no vocation, is never served as version 5. Vectors: `docs/contracts/fixtures/character-bootstrap-intent-v5/`.
 
 ## Fail-closed outcomes
 

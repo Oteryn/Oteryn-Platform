@@ -143,7 +143,8 @@ fn input() -> IssueInput {
         target_world_id: WORLD.into(),
         requested_name: "Aldric Vale".into(),
         requested_sex: "Male".into(),
-        requested_vocation: "Knight".into(),
+        requested_vocation: Some("Knight".into()),
+        vocationless_enabled: false,
         context: Context {
             profile_revision: "profile:1".into(),
             ruleset_revision: "ruleset:1".into(),
@@ -202,27 +203,27 @@ fn every_field_is_validated_before_any_transaction() {
         ("sex numeric", Box::new(|i| i.requested_sex = "1".into())),
         (
             "vocation case",
-            Box::new(|i| i.requested_vocation = "knight".into()),
+            Box::new(|i| i.requested_vocation = Some("knight".into())),
         ),
         (
             "vocation upper case",
-            Box::new(|i| i.requested_vocation = "KNIGHT".into()),
+            Box::new(|i| i.requested_vocation = Some("KNIGHT".into())),
         ),
         (
             "vocation none",
-            Box::new(|i| i.requested_vocation = "None".into()),
+            Box::new(|i| i.requested_vocation = Some("None".into())),
         ),
         (
             "vocation empty",
-            Box::new(|i| i.requested_vocation = String::new()),
+            Box::new(|i| i.requested_vocation = Some(String::new())),
         ),
         (
             "vocation numeric",
-            Box::new(|i| i.requested_vocation = "1".into()),
+            Box::new(|i| i.requested_vocation = Some("1".into())),
         ),
         (
             "vocation padded",
-            Box::new(|i| i.requested_vocation = " Knight".into()),
+            Box::new(|i| i.requested_vocation = Some(" Knight".into())),
         ),
         (
             "profile",
@@ -282,7 +283,7 @@ async fn issues_once_replays_exactly_and_refuses_conflicts() -> TestResult {
         Arc::new(Active),
     );
     assert_eq!(
-        reader.current(OP, issued).await?,
+        reader.current(4, OP, issued).await?,
         first.intent_json.as_bytes()
     );
 
@@ -295,7 +296,7 @@ async fn issues_once_replays_exactly_and_refuses_conflicts() -> TestResult {
         Box::new(|i| i.target_world_id = "019a0000-0000-7000-8000-00000000e002".into()),
         Box::new(|i| i.requested_name = "Other Name".into()),
         Box::new(|i| i.requested_sex = "Female".into()),
-        Box::new(|i| i.requested_vocation = "Paladin".into()),
+        Box::new(|i| i.requested_vocation = Some("Paladin".into())),
         Box::new(|i| i.context.profile_revision = "profile:2".into()),
         Box::new(|i| i.context.ruleset_revision = "ruleset:2".into()),
         Box::new(|i| i.context.content_revision = "content:2".into()),
@@ -341,7 +342,7 @@ async fn every_vocation_is_issued_and_on_the_wire() -> TestResult {
     {
         let mut each = input();
         each.operation_id = format!("019a0000-0000-7000-8000-0000000b010{n}");
-        each.requested_vocation = vocation.into();
+        each.requested_vocation = Some(vocation.into());
         let issued = issue(&db.pool, each.clone(), staff()).await?;
         assert_eq!(issued.source_revision, (n + 1).to_string());
         let wire = canonical::decode(issued.intent_json.as_bytes(), 4096, 3)?;
@@ -363,7 +364,7 @@ async fn every_vocation_is_issued_and_on_the_wire() -> TestResult {
         assert_eq!(column.as_deref(), Some(vocation));
         let issued_at: i64 = issued.issued_at_source.parse()?;
         assert_eq!(
-            reader.current(&each.operation_id, issued_at).await?,
+            reader.current(4, &each.operation_id, issued_at).await?,
             issued.intent_json.as_bytes()
         );
         // An exact retry with the same vocation returns the stored decision.
@@ -381,7 +382,7 @@ async fn bad_vocation_is_refused_before_any_allocation() -> TestResult {
     };
     for refused in ["knight", "None", "", "KNIGHT", "Elite Knight", "0"] {
         let mut bad_input = input();
-        bad_input.requested_vocation = refused.into();
+        bad_input.requested_vocation = Some(refused.into());
         assert!(
             matches!(
                 issue(&db.pool, bad_input, staff()).await,
@@ -434,7 +435,7 @@ async fn stored_v3_intent_read_and_retry_fail_closed() -> TestResult {
     );
     let issued_at: i64 = first.issued_at_source.parse()?;
     assert_eq!(
-        reader.current(OP, issued_at).await,
+        reader.current(4, OP, issued_at).await,
         Err(crate::bootstrap::Error::Unavailable)
     );
     assert_eq!((db.count().await?, db.audits().await?), (1, 1));
@@ -670,4 +671,79 @@ async fn issuer_authority_wait_uses_shared_mutation_deadline() -> TestResult {
     assert_eq!(db.count().await?, 0);
     db.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn world_policy_decides_between_v4_and_v5() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let without = IssueInput {
+        requested_vocation: None,
+        ..input()
+    };
+    assert!(matches!(
+        issue(&db.pool, without.clone(), staff()).await,
+        Err(IssueError::BadInput(_))
+    ));
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261224110000_character_creation_policies.sql"
+    ))
+    .execute(&db.pool)
+    .await?;
+    let on = |input: IssueInput| IssueInput {
+        vocationless_enabled: true,
+        ..input
+    };
+    // Without a policy the World requires the vocation.
+    assert!(matches!(
+        issue(&db.pool, on(without.clone()), staff()).await,
+        Err(IssueError::BadInput(_))
+    ));
+    sqlx::query("INSERT INTO character_creation_policies(world_id,vocation_at_creation,policy_revision,observed_at) VALUES ($1::text::uuid,'FORBIDDEN',2,1790000000)")
+        .bind(WORLD)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        issue(&db.pool, on(input()), staff()).await,
+        Err(IssueError::BadInput(_))
+    ));
+    assert_eq!(db.count().await?, 0);
+    let issued = issue(&db.pool, on(without.clone()), staff()).await?;
+    assert!(issued.intent_json.starts_with("{\"contract_version\":5,"));
+    assert!(!issued.intent_json.contains("requested_vocation"));
+    assert_eq!(issue(&db.pool, on(without), staff()).await?, issued);
+    assert_eq!(
+        issue(&db.pool, on(input()), staff()).await,
+        Err(IssueError::Conflict)
+    );
+    let reader = Reader::new(
+        db.pool.clone(),
+        Settings { enabled: true },
+        Arc::new(Active),
+    );
+    let at: i64 = issued.issued_at_source.parse()?;
+    assert_eq!(
+        reader.current(5, OP, at).await?,
+        issued.intent_json.as_bytes()
+    );
+    assert_eq!(
+        reader.current(4, OP, at).await,
+        Err(crate::bootstrap::Error::NotFound)
+    );
+    // The retired v3 shape also has no vocation and must not pass as v5.
+    let v3 = issued
+        .intent_json
+        .replace("\"contract_version\":5", "\"contract_version\":3");
+    sqlx::query("UPDATE character_bootstrap_intents SET intent_json=$1, intent_sha256=$2")
+        .bind(&v3)
+        .bind(hex::encode(Sha256::digest(v3.as_bytes())))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        reader.current(5, OP, at).await,
+        Err(crate::bootstrap::Error::Unavailable)
+    );
+    db.close().await
 }

@@ -102,7 +102,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/character_actions.html:30` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `destination_kind`, `{{ input.name }}`
 - `templates/admin/character_cases.html:26` · `GET /admin/character-cases` · `operation`, `ticket`
 - `templates/admin/character_cases.html:59` · `POST /admin/character-cases` · `character`, `destination`, `evidence`, `expected_revision`, `id`, `name`, `operation`, `reviewer`, `schedule`, `sex`, `ticket`, `vocation`, `world`
-- `templates/admin/character_cases.html:161` · `POST /admin/character-cases/review` · `decision`, `note`, `revision`
+- `templates/admin/character_cases.html:162` · `POST /admin/character-cases/review` · `decision`, `note`, `revision`
 - `templates/admin/character_corrections.html:10` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `{{ field.name }}`
 - `templates/admin/character_deletion.html:21` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `case_ref`, `schedule_operation_id`
 - `templates/admin/character_placement.html:13` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `capacity_reservation_ref`, `expected_revision`, `from_channel_id`, `kind`, `repair_decision_ref`, `target_id`, `transfer_operation_id`, `transfer_policy_revision`

@@ -97,7 +97,7 @@ These router entries require configured Game service identity and authority, fea
 
 | Method and path | Authority or mount |
 | --- | --- |
-| POST `/internal/v1/game-auth/character-commands/{pending,read,receipt}` | Character command exchange |
+| POST `/internal/v1/game-auth/character-commands/{pending,read,receipt,world-policy}` | Character command exchange |
 | POST `/internal/v2/game-auth/character-commands/{pending,read,receipt}` | Character services command exchange |
 | POST `/internal/v2/game-auth/character-services/{state,watermark}` | Character services projection |
 | POST `/internal/v1/game-auth/character-bootstrap-intents/read` | Bootstrap reader |

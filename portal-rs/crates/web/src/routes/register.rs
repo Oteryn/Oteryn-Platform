@@ -118,6 +118,20 @@ struct CharacterPage {
     fields: character::Fields,
     worlds: Vec<World>,
 }
+impl CharacterPage {
+    /// Worlds that leave the vocation to the game; empty while the feature is off.
+    fn in_game(&self) -> String {
+        self.worlds
+            .iter()
+            .filter(|world| world.vocation_in_game)
+            .map(|world| world.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    fn all_in_game(&self) -> bool {
+        self.worlds.iter().all(|world| world.vocation_in_game)
+    }
+}
 
 async fn character_page(
     creation: &Creation,

@@ -1,5 +1,5 @@
 use super::{page, service::*};
-use crate::commands::{self, Sex, Vocation};
+use crate::commands::{self, Sex, Vocation, policy::IN_GAME};
 use axum::{
     Extension, Form, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -262,7 +262,7 @@ where
             world: canonical_uuid(&input.world)?,
             name: input.name.clone(),
             sex: Sex::parse(&input.sex).map_err(|_| Error::Invalid)?,
-            vocation: Vocation::parse(&input.vocation).map_err(|_| Error::Invalid)?,
+            vocation: vocation(&input.vocation, state.creation.vocationless())?,
         })
     });
     let result = match parsed {
@@ -380,6 +380,14 @@ where
         Err(error) => failure(&lang, error),
     })
 }
+/// `IN_GAME` is the explicit choice when Worlds differ; a form whose Worlds all leave
+/// the choice to the game posts no vocation. Neither exists while the feature is off.
+fn vocation(raw: &str, vocationless: bool) -> Result<Option<Vocation>, Error> {
+    if vocationless && matches!(raw, "" | IN_GAME) {
+        return Ok(None);
+    }
+    Vocation::parse(raw).map(Some).map_err(|_| Error::Invalid)
+}
 fn canonical_uuid(raw: &str) -> Result<Uuid, Error> {
     let id = Uuid::parse_str(raw).map_err(|_| Error::Invalid)?;
     if id.get_version_num() != 7 || id.to_string() != raw {
@@ -391,6 +399,7 @@ fn error_key(error: &Error) -> &'static str {
     match error {
         Error::Invalid => "name-invalid",
         Error::SubmissionConflict => "submission-conflict",
+        Error::VocationMode => "vocation-mode",
         Error::Reserved => "reserved",
         Error::Blocked => "name-blocked",
         Error::Duplicate => "name-unavailable",
@@ -402,9 +411,11 @@ fn error_key(error: &Error) -> &'static str {
 }
 fn failure(lang: &str, error: Error) -> Response {
     let status = match error {
-        Error::Invalid | Error::Reserved | Error::Blocked | Error::Duplicate => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
+        Error::Invalid
+        | Error::VocationMode
+        | Error::Reserved
+        | Error::Blocked
+        | Error::Duplicate => StatusCode::UNPROCESSABLE_ENTITY,
         Error::SubmissionConflict => StatusCode::CONFLICT,
         Error::Denied => StatusCode::FORBIDDEN,
         Error::NotFound => StatusCode::NOT_FOUND,

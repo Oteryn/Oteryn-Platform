@@ -1,0 +1,83 @@
+{
+  "fixture_set": "character-bootstrap-intent-v5",
+  "status": "Proposed, not implemented",
+  "contract": "docs/contracts/OTERYN_GAME_CHARACTER_VOCATIONLESS_CREATION_V1_PROPOSAL.md",
+  "contract_version": 5,
+  "consumer": {
+    "path": "crates/gameplay/durability/src/character_bootstrap_intent.rs",
+    "accepts_this_version": false
+  },
+  "members": [
+    "contract_version",
+    "variant",
+    "issuer_authority",
+    "issuer_decision_id",
+    "source_revision",
+    "operation_id",
+    "operation",
+    "account_id",
+    "target_world_id",
+    "requested_name",
+    "requested_sex",
+    "interpretation_context",
+    "issued_at_source",
+    "expires_at_source",
+    "audience"
+  ],
+  "requested_sex": [
+    "Female",
+    "Male"
+  ],
+  "files": [
+    {
+      "file": "intent-male.json",
+      "bytes": 745,
+      "sha256": "07ae8ff2aa0d55f2e062ac6ca0c58456327a970070e0a80a65d41f4e8f844ba8",
+      "expected": "accepted",
+      "command_binding_hex": "0301890f4e7c0070008000000000000021000000000000000101890f4e7c007000800000000000001101890f4e7c007000800000000000000301890f4e7c0070008000000000000004000000006ab13b80000000006ab13bbc000970726f66696c653a31000972756c657365743a310009636f6e74656e743a3100136e6577686176656e2d737461727465722d7231000b416c647269632056616c6502"
+    },
+    {
+      "file": "intent-female.json",
+      "bytes": 747,
+      "sha256": "9b881161583bcc05360f9103c109cfcdda736c7da0132a69462de06ad25d1902",
+      "expected": "accepted",
+      "command_binding_hex": "0301890f4e7c0070008000000000000021000000000000000101890f4e7c007000800000000000001101890f4e7c007000800000000000000301890f4e7c0070008000000000000004000000006ab13b80000000006ab13bbc000970726f66696c653a31000972756c657365743a310009636f6e74656e743a3100136e6577686176656e2d737461727465722d7231000b416c647269632056616c6501"
+    },
+    {
+      "file": "rejected-vocation-present.json",
+      "bytes": 775,
+      "sha256": "eb664f6210a1a0f68012cb8ad83ab2cdd5fc6846d2a6417d466a98a480131d3f",
+      "expected": "rejected",
+      "reason": "requested_vocation is present"
+    },
+    {
+      "file": "rejected-vocation-null.json",
+      "bytes": 771,
+      "sha256": "88f9823a1fff48647e3217e8da410bf3ecc236a1902595c54349440e366b1105",
+      "expected": "rejected",
+      "reason": "requested_vocation is null; absence is the only spelling"
+    },
+    {
+      "file": "rejected-vocation-empty.json",
+      "bytes": 769,
+      "sha256": "8843ff32756125e11bd3559d954b7a9348962565b863844a4d74a69ff2769436",
+      "expected": "rejected",
+      "reason": "requested_vocation is an empty string"
+    },
+    {
+      "file": "rejected-vocation-none.json",
+      "bytes": 773,
+      "sha256": "aee6483f773c685e8ea58efa6876f1245e6cf35db392a014a93a7e4b8c2a2a54",
+      "expected": "rejected",
+      "reason": "requested_vocation is None; absence is the only spelling"
+    },
+    {
+      "file": "rejected-old-version-without-vocation.json",
+      "bytes": 745,
+      "sha256": "36aaf107f948b8a5116abbd902bae65c250126d6f645dda09b6a076156860c45",
+      "expected": "rejected",
+      "reason": "the version 4 body without its required vocation"
+    }
+  ],
+  "read_request": "{\"contract_version\":5,\"operation_id\":\"01890f4e-7c00-7000-8000-000000000011\"}"
+}

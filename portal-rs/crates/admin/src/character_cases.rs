@@ -115,9 +115,9 @@ struct Submission {
 }
 
 impl Submission {
-    fn validate(&self) -> Result<Profile, Error> {
+    fn validate(&self, vocationless: bool) -> Result<Profile, Error> {
         use oteryn_characters::{
-            commands::{Sex, Vocation, services::display_name},
+            commands::{Sex, Vocation, policy::IN_GAME, services::display_name},
             create_web::normalize,
         };
 
@@ -150,6 +150,7 @@ impl Submission {
             }
             None => None,
         };
+        let in_game = |value: &str| vocationless && value == IN_GAME;
         if self
             .sex
             .as_deref()
@@ -157,6 +158,7 @@ impl Submission {
             || self
                 .vocation
                 .as_deref()
+                .filter(|value| !in_game(value))
                 .is_some_and(|value| Vocation::parse(value).is_err())
         {
             return Err(Error::Invalid);
@@ -166,7 +168,7 @@ impl Submission {
             expected_revision: self.expected_revision,
             name,
             sex: self.sex.clone(),
-            vocation: self.vocation.clone(),
+            vocation: self.vocation.clone().filter(|value| !in_game(value)),
             schedule: self.schedule,
             destination: self.destination,
         })
@@ -288,7 +290,8 @@ async fn submit<A: AccountStateReader>(
     actor: CheckContext,
     form: Submission,
 ) -> Result<Uuid, Error> {
-    let profile = form.validate()?;
+    let vocationless = oteryn_characters::commands::policy::enabled();
+    let profile = form.validate(vocationless)?;
     let evidence = bounded(&form.evidence, 160)?;
     let (account, _) = ticket_details(pool, form.ticket).await?;
     if form.reviewer == actor.account || [actor.account, form.reviewer].contains(&account) {
@@ -362,6 +365,13 @@ async fn submit<A: AccountStateReader>(
         // Only a new case: a repeat of a recorded one keeps its answer.
         if let Some(name) = &profile.name {
             oteryn_characters::name_policy::check(name).map_err(|_| Error::Invalid)?;
+        }
+        if vocationless && matches!(form.operation, Operation::Create) {
+            let in_game =
+                oteryn_characters::commands::policy::vocation_in_game(&mut tx, form.world).await?;
+            if in_game != profile.vocation.is_none() {
+                return Err(Error::Invalid);
+            }
         }
         record(
             &mut tx,

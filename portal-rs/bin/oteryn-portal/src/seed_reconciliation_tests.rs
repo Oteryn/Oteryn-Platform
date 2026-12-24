@@ -305,8 +305,8 @@ async fn overlapping_operator_bootstrap_issues_one_audited_intent() -> TestResul
     input.as_object_mut().unwrap().remove("accountId");
     input["identityId"] = json!(player);
     let raw = input.to_string();
-    let enabled = operator::Settings::from_values(Some("true"), Some("60"));
-    let disabled = operator::Settings::from_values(None, Some("60"));
+    let enabled = operator::Settings::from_values(Some("true"), Some("60"), false);
+    let disabled = operator::Settings::from_values(None, Some("60"), false);
     assert!(matches!(
         operator::execute(&db.pool, disabled, Some(staff), raw.as_bytes()).await,
         Err(operator::CliError::Unavailable(_))

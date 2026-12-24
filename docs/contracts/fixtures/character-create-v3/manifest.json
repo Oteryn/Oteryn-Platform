@@ -1,0 +1,88 @@
+{
+  "fixture_set": "character-create-v3",
+  "status": "Proposed, not implemented",
+  "contract": "docs/contracts/OTERYN_GAME_CHARACTER_VOCATIONLESS_CREATION_V1_PROPOSAL.md",
+  "contract_version": 3,
+  "consumer": {
+    "path": "crates/gameplay/durability/src/durability/character_command.rs",
+    "accepts_this_version": false
+  },
+  "members": [
+    "contract_version",
+    "command",
+    "variant",
+    "issuer_authority",
+    "issuer_decision_id",
+    "source_revision",
+    "operation_id",
+    "account_id",
+    "target_world_id",
+    "requested_name",
+    "requested_sex",
+    "issued_at_source",
+    "expires_at_source",
+    "audience"
+  ],
+  "requested_sex": [
+    "Female",
+    "Male"
+  ],
+  "files": [
+    {
+      "file": "intent-male.json",
+      "bytes": 545,
+      "sha256": "a2716349323f982a3858628cd7df7e0fbee76c608e28e427a0ba5eada2a66f83",
+      "expected": "accepted",
+      "command_binding_hex": "03a2716349323f982a3858628cd7df7e0fbee76c608e28e427a0ba5eada2a66f83"
+    },
+    {
+      "file": "intent-female.json",
+      "bytes": 547,
+      "sha256": "b9e8cd2565d4ff482c2ebd88000bbdc87c0d2df242a627a2c30ad7359b8583fc",
+      "expected": "accepted",
+      "command_binding_hex": "03b9e8cd2565d4ff482c2ebd88000bbdc87c0d2df242a627a2c30ad7359b8583fc"
+    },
+    {
+      "file": "rejected-vocation-present.json",
+      "bytes": 575,
+      "sha256": "72272eccb014b16e2640aefa66a7906007d59666458f117e057ce46c93e3cfc7",
+      "expected": "rejected",
+      "reason": "requested_vocation is present"
+    },
+    {
+      "file": "rejected-vocation-null.json",
+      "bytes": 571,
+      "sha256": "cd361efb959a29c77eadc1d7179dd616a82701790f05024e5d5f34df2b0415b8",
+      "expected": "rejected",
+      "reason": "requested_vocation is null; absence is the only spelling"
+    },
+    {
+      "file": "rejected-vocation-empty.json",
+      "bytes": 569,
+      "sha256": "873d8f20656ba07203afff875fa834976ac1b6385c6d3220ecadedd1761aca7a",
+      "expected": "rejected",
+      "reason": "requested_vocation is an empty string"
+    },
+    {
+      "file": "rejected-vocation-none.json",
+      "bytes": 573,
+      "sha256": "856b71f8506996453b2bbc3de6d24e8c9f4fa27e4857050c359d3f1a65929936",
+      "expected": "rejected",
+      "reason": "requested_vocation is None; absence is the only spelling"
+    },
+    {
+      "file": "rejected-old-version-without-vocation.json",
+      "bytes": 545,
+      "sha256": "680314acd9beba1a4657850a31441b3080c9ab7c641bb257c78b290924152eba",
+      "expected": "rejected",
+      "reason": "the version 2 body without its required vocation"
+    },
+    {
+      "file": "rejected-member-order.json",
+      "bytes": 545,
+      "sha256": "220802ee456517b4bc6c3f3d10e60317ffce566b4ba8d1c57eb1e55e6b569bdd",
+      "expected": "rejected",
+      "reason": "members are out of canonical order"
+    }
+  ]
+}

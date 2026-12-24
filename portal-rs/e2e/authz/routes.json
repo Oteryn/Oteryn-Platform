@@ -1276,7 +1276,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/characters/src/commands/http.rs:56",
+          "source": "crates/characters/src/commands/http.rs:59",
           "guard": {
             "kind": "mtls"
           },
@@ -1293,7 +1293,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/characters/src/commands/http.rs:56",
+          "source": "crates/characters/src/commands/http.rs:59",
           "guard": {
             "kind": "mtls"
           },
@@ -1330,7 +1330,24 @@
           }
         },
         {
-          "source": "crates/characters/src/commands/http.rs:56",
+          "source": "crates/characters/src/commands/http.rs:59",
+          "guard": {
+            "kind": "mtls"
+          },
+          "refusal": {
+            "tlsAlert": "certificate_required",
+            "source": "bin/oteryn-portal/src/internal_tls.rs:121"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "internal",
+      "path": "/internal/v1/game-auth/character-commands/world-policy",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/characters/src/commands/http.rs:59",
           "guard": {
             "kind": "mtls"
           },
@@ -1712,7 +1729,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:689",
+          "source": "bin/oteryn-portal/src/game_routes.rs:691",
           "guard": {
             "kind": "mtls"
           },
@@ -1739,7 +1756,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:689",
+          "source": "bin/oteryn-portal/src/game_routes.rs:691",
           "guard": {
             "kind": "mtls"
           },
@@ -1766,7 +1783,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:689",
+          "source": "bin/oteryn-portal/src/game_routes.rs:691",
           "guard": {
             "kind": "mtls"
           },
@@ -2472,7 +2489,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:714",
+          "source": "bin/oteryn-portal/src/game_routes.rs:716",
           "guard": {
             "kind": "mtls"
           },
@@ -2516,7 +2533,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:714",
+          "source": "bin/oteryn-portal/src/game_routes.rs:716",
           "guard": {
             "kind": "mtls"
           },
@@ -2543,7 +2560,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:740",
+          "source": "bin/oteryn-portal/src/game_routes.rs:742",
           "guard": {
             "kind": "mtls"
           },
@@ -2570,7 +2587,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:714",
+          "source": "bin/oteryn-portal/src/game_routes.rs:716",
           "guard": {
             "kind": "mtls"
           },
@@ -2597,7 +2614,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:714",
+          "source": "bin/oteryn-portal/src/game_routes.rs:716",
           "guard": {
             "kind": "mtls"
           },
@@ -2752,7 +2769,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:741",
+          "source": "bin/oteryn-portal/src/game_routes.rs:743",
           "guard": {
             "kind": "mtls"
           },

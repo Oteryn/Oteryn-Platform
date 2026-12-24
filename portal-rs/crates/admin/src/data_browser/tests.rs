@@ -288,6 +288,7 @@ const READ_ONLY: &[&str] = &[
     "account_characters",
     "character_bootstrap_*",
     "character_commands",
+    "character_creation_policies",
     "character_placement_*",
     "character_rename_cooldown_policies",
     "character_restore_*",

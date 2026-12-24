@@ -669,7 +669,7 @@ async fn db_recovery_exchange_does_not_enable_issuance_and_rates_are_per_identit
                     world_id: Uuid::now_v7(),
                     name: "Aldric".into(),
                     sex: commands::Sex::Male,
-                    vocation: commands::Vocation::Knight,
+                    vocation: Some(commands::Vocation::Knight),
                 }
             )
             .await,
@@ -1041,7 +1041,7 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         world_id: Uuid::now_v7(),
         name: "Eldric".into(),
         sex: commands::Sex::Male,
-        vocation: commands::Vocation::Knight,
+        vocation: Some(commands::Vocation::Knight),
     };
     let decision = Uuid::now_v7();
     let current = commands

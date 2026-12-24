@@ -10,6 +10,7 @@ const STAFF: &str = "019a0000-0000-7000-8000-00000000a0f1";
 const ON: Settings = Settings {
     enabled: true,
     ttl_seconds: Some(120),
+    vocationless: false,
 };
 
 fn request(operation: &str, identity: &str) -> String {
@@ -175,7 +176,7 @@ fn flag_is_default_off_and_ttl_has_no_default() {
         (Some("true"), Some("1"), Some(1)),
         (Some("true"), Some("300"), Some(300)),
     ] {
-        let settings = Settings::from_values(enabled, ttl);
+        let settings = Settings::from_values(enabled, ttl, false);
         assert_eq!(settings.ttl().ok(), expected, "{enabled:?} {ttl:?}");
         if expected.is_none() {
             assert_eq!(settings.ttl().map_err(|e| e.code()), Err(4));
@@ -186,14 +187,14 @@ fn flag_is_default_off_and_ttl_has_no_default() {
 #[test]
 fn input_is_one_flat_object_of_string_fields() {
     let good = request("019a0000-0000-7000-8000-0000000c0001", ACCOUNT);
-    let parsed = parse_input(good.as_bytes(), 60).unwrap();
+    let parsed = parse_input(good.as_bytes(), 60, false).unwrap();
     assert_eq!(parsed.identity_id, ACCOUNT);
     assert_eq!(parsed.ttl_seconds, 60);
     let mut pretty =
         serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&good).unwrap())
             .unwrap();
     pretty.push('\n');
-    assert_eq!(parse_input(pretty.as_bytes(), 60).unwrap(), parsed);
+    assert_eq!(parse_input(pretty.as_bytes(), 60, false).unwrap(), parsed);
 
     let object: serde_json::Value = serde_json::from_str(&good).unwrap();
     let mut cases: Vec<String> = vec![
@@ -221,7 +222,7 @@ fn input_is_one_flat_object_of_string_fields() {
     }
     for raw in cases {
         assert_eq!(
-            parse_input(raw.as_bytes(), 60).map_err(|e| e.code()),
+            parse_input(raw.as_bytes(), 60, false).map_err(|e| e.code()),
             Err(2),
             "{raw}"
         );
@@ -233,24 +234,29 @@ fn cli_requires_requested_vocation() {
     let mut object: serde_json::Value =
         serde_json::from_str(&request("019a0000-0000-7000-8000-0000000c0001", ACCOUNT)).unwrap();
     assert_eq!(
-        parse_input(object.to_string().as_bytes(), 60)
+        parse_input(object.to_string().as_bytes(), 60, false)
             .unwrap()
-            .requested_vocation,
-        "Paladin"
+            .requested_vocation
+            .as_deref(),
+        Some("Paladin")
     );
     object.as_object_mut().unwrap().remove("requestedVocation");
+    let in_game = parse_input(object.to_string().as_bytes(), 60, true).unwrap();
+    assert_eq!(in_game.requested_vocation, None);
+    assert!(in_game.vocationless_enabled);
     assert_eq!(
-        parse_input(object.to_string().as_bytes(), 60),
+        parse_input(object.to_string().as_bytes(), 60, false),
         Err(CliError::BadInput("requestedVocation is required".into()))
     );
     for value in [json!(null), json!(1), json!(true)] {
         object["requestedVocation"] = value;
         assert_eq!(
-            parse_input(object.to_string().as_bytes(), 60),
+            parse_input(object.to_string().as_bytes(), 60, false),
             Err(CliError::BadInput(
                 "requestedVocation must be a string".into()
             ))
         );
+        assert!(parse_input(object.to_string().as_bytes(), 60, true).is_err());
     }
 }
 
@@ -265,8 +271,8 @@ async fn issues_replays_and_refuses_with_distinct_codes() -> TestResult {
 
     // Disabled or unconfigured: unavailable before any read or write.
     for settings in [
-        Settings::from_values(None, Some("60")),
-        Settings::from_values(Some("true"), None),
+        Settings::from_values(None, Some("60"), false),
+        Settings::from_values(Some("true"), None, false),
     ] {
         assert_eq!(
             execute(&db.pool, settings, Some(STAFF), raw.as_bytes())
@@ -293,7 +299,7 @@ async fn issues_replays_and_refuses_with_distinct_codes() -> TestResult {
     );
     assert_eq!(canonical::encode(&wire)?, intent.as_bytes());
     // Exact retry: identical bytes, even with another configured TTL.
-    let later = Settings::from_values(Some("true"), Some("5"));
+    let later = Settings::from_values(Some("true"), Some("5"), false);
     assert_eq!(
         execute(&db.pool, later, Some(STAFF), raw.as_bytes()).await?,
         intent
@@ -385,7 +391,7 @@ async fn missing_malformed_or_unknown_actor_issues_and_audits_nothing() -> TestR
     assert_eq!(
         execute(
             &db.pool,
-            Settings::from_values(None, Some("60")),
+            Settings::from_values(None, Some("60"), false),
             None,
             raw.as_bytes()
         )
