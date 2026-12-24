@@ -101,9 +101,9 @@ Wysyłamy tylko wiadomości e-mail. Nie wysyłamy listów ani SMS-ów, więc ka�
 Jeśli brakuje wiadomości e-mail, poczekaj kilka minut i sprawdź folder ze spamem. Upewnij się, że adres nie zawiera literówki, a skrzynka nie jest pełna, i poproś o wiadomość ponownie. Działa tylko najnowszy link.
 $pl$),
     ('faq-account-authenticator-and-key-lost', 'I lost both my authenticator and my recovery codes or key', $en$
-Check whether a device is still signed in, for example a browser that you marked as trusted, or whether you added a [passkey](/en/account/passkeys). From a signed-in device, write to us in [a support ticket](/en/support/tickets/create).
+Check whether a device is still signed in, for example a browser that you marked as trusted, or whether you added a [passkey](/en/account/passkeys). From a device that is signed in, write to us in [a support ticket](/en/support/tickets/create).
 
-Without the authenticator, the codes, the key or a signed-in device we may be unable to turn off the protection. It is there to stop people who know your password, so we cannot remove it just because someone asks.
+Without the authenticator, the codes, the key or a device that is signed in we may be unable to turn off the protection. It is there to stop people who know your password, so we cannot remove it just because someone asks.
 $en$, 'Nie mam ani aplikacji uwierzytelniającej, ani kodów lub klucza', $pl$
 Sprawdź, czy jakieś urządzenie jest nadal zalogowane, na przykład przeglądarka oznaczona jako zaufana, lub czy na koncie jest [klucz dostępu](/pl/account/passkeys). Z zalogowanego urządzenia napisz do nas w [zgłoszeniu do pomocy](/pl/support/tickets/create).
 
@@ -118,7 +118,7 @@ Kod zależy od czasu. Włącz w telefonie automatyczną datę i godzinę, poczek
 
 Jeśli przy ponownej konfiguracji zeskanowano nowy kod, stary wpis już nie działa. Gdy nic nie pomaga, zaloguj się jednym z kodów odzyskiwania i połącz aplikację ponownie na stronie [Uwierzytelnianie dwuskładnikowe](/pl/mfa).
 $pl$),
-    ('faq-account-authenticator-email', 'Can I get my sign-in code by email?', $en$
+    ('faq-account-authenticator-email', 'Can I get my login code by email?', $en$
 If your account uses an authenticator app, the code comes from the app and not from an email. The app works without the internet and creates a new code every 30 seconds.
 
 If you expected a message about a changed setting or a new password and it is not there, check the spam folder and the address in [Email security](/en/account/security/email).
