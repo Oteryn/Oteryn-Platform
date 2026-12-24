@@ -110,7 +110,7 @@ pub(super) fn revision(value: &str) -> bool {
 }
 /// The requested intent version and operation id.
 pub(super) fn request(value: &Value) -> Result<(u64, &str), Error> {
-    let parse = || {
+    let parse = || -> Result<(u64, &str), Error> {
         keys(value, &["contract_version", "operation_id"])?;
         let version = version(value)?;
         let operation = string(value, "operation_id")?;
