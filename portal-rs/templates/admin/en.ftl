@@ -202,6 +202,7 @@ system-flag-oteryn-bazaar-profiles = Shows public Bazaar profiles.
 system-flag-oteryn-bazaar-promotions = Enables Bazaar listing promotions.
 system-flag-oteryn-character-commands-enabled = Enables character command workflows.
 system-flag-oteryn-character-command-create-enabled = Enables the character creation command.
+system-flag-oteryn-character-create-vocationless-enabled = Lets worlds leave the choice of vocation to the game when a character is created.
 system-flag-oteryn-character-create-web-enabled = Shows the browser character creation form.
 system-flag-oteryn-character-profiles-enabled = Shows public character profiles.
 system-flag-oteryn-character-services-cancel-enabled = Allows cancellation of scheduled character deletion.
