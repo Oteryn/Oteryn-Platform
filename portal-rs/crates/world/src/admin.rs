@@ -436,6 +436,12 @@ struct Row {
     visibility_revision: String,
     names_revision: String,
 }
+/// Publishable records of one kind that staff have not decided on yet.
+#[derive(sqlx::FromRow)]
+struct WaitingKind {
+    kind: String,
+    waiting: i64,
+}
 #[derive(sqlx::FromRow)]
 struct Difference {
     kind: String,
@@ -479,6 +485,7 @@ struct Page {
     comparison: String,
     number: u32,
     active: String,
+    waiting: Vec<WaitingKind>,
     rows: Vec<Row>,
     differences: Vec<Difference>,
     report: String,
@@ -524,6 +531,9 @@ struct Labels {
     rollback_paused: String,
     entities: String,
     allowed: String,
+    waiting: String,
+    waiting_help: String,
+    show_all: String,
     names: String,
     save: String,
     validation: String,
@@ -898,6 +908,20 @@ async fn load_page<A: AccountStateReader>(
     let can_change_visibility = import_ready
         && (current_legacy || current_catalog)
         && has_permission(Permission::ManageGameCatalogProfiles).await?;
+    let waiting = if can_change_visibility {
+        sqlx::query_as(
+            "SELECT e.kind,count(*) AS waiting FROM world_entities e
+             WHERE e.version_id=$1 AND e.publishable AND e.kind=world_canonical_kind(e.kind)
+               AND NOT EXISTS (SELECT FROM world_visibility v WHERE v.kind=e.kind AND v.key=e.key)
+             GROUP BY e.kind ORDER BY e.kind",
+        )
+        .bind(selected)
+        .fetch_all(&s.pool)
+        .await
+        .map_err(unavailable)?
+    } else {
+        Vec::new()
+    };
     let can_change_names = import_ready
         && current_legacy
         && has_permission(Permission::ManageGameCatalogTranslations).await?;
@@ -939,6 +963,9 @@ async fn load_page<A: AccountStateReader>(
             rollback_paused,
             entities,
             allowed,
+            waiting,
+            waiting_help,
+            show_all,
             names,
             save,
             validation,
@@ -1016,6 +1043,7 @@ async fn load_page<A: AccountStateReader>(
         comparison: q.compare.map(|v| v.to_string()).unwrap_or_default(),
         number,
         active: active.map(|v| v.to_string()).unwrap_or_default(),
+        waiting,
         rows,
         differences,
         report,
@@ -1304,7 +1332,7 @@ async fn mutate_with_rollback<A: AccountStateReader>(
 ) -> Result<(), StatusCode> {
     let permission = match form.action.as_str() {
         "publish" | "rollback" => Permission::ActivateGameCatalogSnapshots,
-        "visibility" => Permission::ManageGameCatalogProfiles,
+        "visibility" | "visibility_kind" => Permission::ManageGameCatalogProfiles,
         "names" => Permission::ManageGameCatalogTranslations,
         _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
     };
@@ -1402,7 +1430,12 @@ async fn mutate_with_rollback<A: AccountStateReader>(
     }
     // Native snapshots use their own review and publication path; rollback selects
     // a retained snapshot. Staff may approve their records here once active.
-    if catalog_snapshot.is_some() && !matches!(form.action.as_str(), "visibility" | "rollback") {
+    if catalog_snapshot.is_some()
+        && !matches!(
+            form.action.as_str(),
+            "visibility" | "visibility_kind" | "rollback"
+        )
+    {
         return Err(StatusCode::CONFLICT);
     }
     let mut audit_action = format!("world.{}", form.action);
@@ -1488,6 +1521,38 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             target,
             before,
             json!({"version":form.version,"publication_id":publication_id}),
+        )
+    } else if form.action == "visibility_kind" {
+        let current_catalog = catalog_snapshot.is_some() && catalog_snapshot == catalog_active;
+        if active != Some(form.version) && !current_catalog {
+            return Err(StatusCode::CONFLICT);
+        }
+        let kind = form
+            .kind
+            .as_deref()
+            .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let kind = crate::canonical_kind(kind);
+        crate::types::validate_label(kind, "kind").map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        // Only undecided records change: an earlier refusal stays a refusal.
+        let shown = sqlx::query(
+            "INSERT INTO world_visibility(kind,key,allowed)
+             SELECT kind,key,true FROM world_entities
+             WHERE version_id=$1 AND kind=$2 AND publishable
+             ON CONFLICT(kind,key) DO NOTHING",
+        )
+        .bind(form.version)
+        .bind(kind)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?
+        .rows_affected();
+        if shown == 0 {
+            return Err(StatusCode::CONFLICT);
+        }
+        (
+            form.version.to_string(),
+            json!({"kind":kind}),
+            json!({"kind":kind,"shown":shown}),
         )
     } else {
         let current_catalog = catalog_snapshot.is_some() && catalog_snapshot == catalog_active;

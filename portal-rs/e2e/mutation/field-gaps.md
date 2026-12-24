@@ -17,7 +17,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | wiki | 68 | 68 |
 | minigames | 59 | 59 |
 | community | 47 | 47 |
-| world | 34 | 34 |
+| world | 37 | 37 |
 | support | 32 | 32 |
 | stats | 31 | 31 |
 | playerdata | 27 | 27 |
@@ -432,8 +432,9 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/world/index.html:41` · `GET /admin/world` · `compare`, `page`, `version`
 - `templates/admin/world/index.html:47` · `POST /admin/world` · `action`, `expected_active`, `expected_revision`, `publication_id`, `version`
 - `templates/admin/world/index.html:58` · `POST /admin/world` · `action`, `expected_rollback_token`, `version`
-- `templates/admin/world/index.html:61` · `POST /admin/world` · `action`, `allowed`, `key`, `kind`, `row_revision`, `version`
-- `templates/admin/world/index.html:64` · `POST /admin/world` · `action`, `en`, `key`, `kind`, `pl`, `row_revision`, `version`
+- `templates/admin/world/index.html:61` · `POST /admin/world` · `action`, `kind`, `version`
+- `templates/admin/world/index.html:64` · `POST /admin/world` · `action`, `allowed`, `key`, `kind`, `row_revision`, `version`
+- `templates/admin/world/index.html:67` · `POST /admin/world` · `action`, `en`, `key`, `kind`, `pl`, `row_revision`, `version`
 - `templates/admin/world/review.html:40` · `POST /admin/world/catalog/authorize` · `active`, `artifact_sha256`, `authority_epoch`, `configured`, `content_profile_id`, `rollback_selected`, `rollback_token`, `ruleset_id`, `snapshot_id`, `source_revision`
 
 ## support

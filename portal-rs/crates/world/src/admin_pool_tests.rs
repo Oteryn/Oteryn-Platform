@@ -604,6 +604,123 @@ async fn postgres_world_forms_refuse_intervening_edits_and_replays() -> TestResu
 }
 
 #[tokio::test]
+async fn postgres_showing_a_kind_keeps_refusals_and_unpublishable_records_hidden() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(2).await?;
+    let version = prepare(&db).await?;
+    sqlx::query(
+        "INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES
+         ($1,'Creature','rat','{}',true),($1,'Creature','bat','{}',true),
+         ($1,'Creature','secret','{}',false),($1,'Creature','refused','{}',true),
+         ($1,'Item','sword','{}',true)",
+    )
+    .bind(version)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO world_visibility(kind,key,allowed) VALUES('Creature','refused',false)",
+    )
+    .execute(&db.pool)
+    .await?;
+    let panel = |enabled| Panel {
+        pool: db.pool.clone(),
+        auth: Arc::new(Authorizer::new(db.pool.clone(), Active)),
+        enabled,
+        pinned_directory: None,
+    };
+    let request = |version, kind: Option<&str>| ChangeForm {
+        action: "visibility_kind".into(),
+        kind: kind.map(Into::into),
+        key: None,
+        allowed: None,
+        row_revision: None,
+        ..form(version)
+    };
+    let stranger = CheckContext {
+        account: Uuid::now_v7(),
+        ..db.actor
+    };
+    let inactive = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat('b',40),'ready')",
+    )
+    .bind(inactive)
+    .execute(&db.pool)
+    .await?;
+    for (enabled, actor, form, status) in [
+        (
+            true,
+            stranger,
+            request(version, Some("Creature")),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            false,
+            db.actor,
+            request(version, Some("Creature")),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            true,
+            db.actor,
+            request(inactive, Some("Creature")),
+            StatusCode::CONFLICT,
+        ),
+        (
+            true,
+            db.actor,
+            request(version, None),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            true,
+            db.actor,
+            request(version, Some("Spell")),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        assert_eq!(mutate(&panel(enabled), actor, form).await, Err(status));
+    }
+    let decisions = "SELECT kind,key,allowed FROM world_visibility ORDER BY kind,key";
+    let before: Vec<(String, String, bool)> = sqlx::query_as(decisions).fetch_all(&db.pool).await?;
+    assert_eq!(before, [("Creature".into(), "refused".into(), false)]);
+
+    // The page may send an older name of the kind.
+    assert_eq!(
+        mutate(&panel(true), db.actor, request(version, Some("creatures"))).await,
+        Ok(())
+    );
+    let after: Vec<(String, String, bool)> = sqlx::query_as(decisions).fetch_all(&db.pool).await?;
+    assert_eq!(
+        after,
+        [
+            ("Creature".into(), "bat".into(), true),
+            ("Creature".into(), "rat".into(), true),
+            ("Creature".into(), "refused".into(), false),
+        ]
+    );
+    // Nothing is left to decide, so a repeated request changes and records nothing.
+    assert_eq!(
+        mutate(&panel(true), db.actor, request(version, Some("Creature"))).await,
+        Err(StatusCode::CONFLICT)
+    );
+    let audit: Vec<(Option<Uuid>, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT actor,target,after FROM audit_log WHERE action='world.visibility_kind'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        audit,
+        [(
+            Some(db.actor.account),
+            version.to_string(),
+            serde_json::json!({"kind":"Creature","shown":2})
+        )]
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_a3_alias_controls_use_canonical_state_after_staff_dispatch() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     use axum::{
@@ -614,7 +731,7 @@ async fn postgres_a3_alias_controls_use_canonical_state_after_staff_dispatch() -
     let started = std::time::Instant::now();
     let db = Fixture::open(3).await?;
     let version = prepare(&db).await?;
-    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'creatures','rat','{}',true),($1,'Creature','rat','{}',true)").bind(version).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'creatures','rat','{}',true),($1,'Creature','rat','{}',true),($1,'Item','sword','{}',true)").bind(version).execute(&db.pool).await?;
     sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES('creatures','rat',true),('Creature','rat',true)").execute(&db.pool).await?;
     let app = super::router(
         db.pool.clone(),
@@ -650,6 +767,8 @@ async fn postgres_a3_alias_controls_use_canonical_state_after_staff_dispatch() -
         .nth(1)
         .and_then(|s| s.split('"').next())
         .ok_or("missing csrf")?;
+    assert!(html.contains("<span>Item: 1</span>"));
+    assert!(!html.contains("<span>Creature: "));
     let canonical_revision: Uuid = sqlx::query_scalar(
         "SELECT revision FROM world_visibility WHERE kind='Creature' AND key='rat'",
     )
@@ -660,6 +779,7 @@ async fn postgres_a3_alias_controls_use_canonical_state_after_staff_dispatch() -
             "action=visibility&kind=creatures&key=rat&allowed=false&row_revision={canonical_revision}"
         ),
         "action=names&kind=creatures&key=rat&pl=Szczur&en=Rat&row_revision=absent".into(),
+        "action=visibility_kind&kind=Item".into(),
     ] {
         let response = app
             .clone()
@@ -686,6 +806,7 @@ async fn postgres_a3_alias_controls_use_canonical_state_after_staff_dispatch() -
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+    assert!(!html.contains("<span>Item: "));
     assert_eq!(html.matches("<h3>Creature / rat</h3>").count(), 1);
     assert!(!html.contains("<h3>creatures / rat</h3>"));
     let row = html

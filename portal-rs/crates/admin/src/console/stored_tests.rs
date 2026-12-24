@@ -2775,7 +2775,10 @@ async fn game_staff_access_respects_console_and_platform_permissions()
         )
         .bind(request_id)
         .bind(Uuid::now_v7())
-        .bind(json!({"world_id": "world-a", "account_ref": Uuid::now_v7()}))
+        // The agent names no nodes, so its World answers for this one.
+        .bind(json!({
+            "world_id": "world-a", "node_id": "node-a", "account_ref": Uuid::now_v7()
+        }))
         .bind(vec![0_u8; 32])
         .bind(requester)
         .bind(json!({"code": "SUPPORT", "text": "Reviewed report", "ticket_ref": "T-1"}))

@@ -74,3 +74,6 @@ warn_build_differs = The node reports a different build.
 primary_world = primary, the wiki follows it
 no_warnings = None
 rollback_paused_push = Automatic Wiki publication is paused by a staff rollback. Restoring the configured catalog resumes it, but does not show a newer build received meanwhile: the game server must publish again.
+waiting = Records waiting for a decision
+waiting_help = These records are ready to publish, but players cannot see them yet. Showing a whole kind leaves records you hid earlier hidden.
+show_all = Show all to players

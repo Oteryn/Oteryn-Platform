@@ -331,6 +331,7 @@ mod tests {
             typed: true,
             fields: alias_fields,
             show_capabilities: false,
+            show_approvals: false,
             worlds_visible: false,
             csrf: "fixture".into(),
         };
@@ -341,6 +342,8 @@ mod tests {
             fields: standalone_fields.into_values().collect(),
             csrf: "fixture".into(),
         };
+        // Only staff who may approve get the link to the approvals page.
+        assert!(!alias.render()?.contains("/admin/console/approvals"));
         for html in [alias.render()?, standalone.render()?] {
             assert!(!html.contains(r#"name="due_at""#));
             assert!(html.contains(r#"name="param.text">"#));
@@ -353,6 +356,15 @@ mod tests {
         for json in decoded {
             assert_eq!(serde_json::from_str::<Value>(&json)?["text"], "");
         }
+        let approver = Index {
+            show_approvals: true,
+            ..alias
+        };
+        assert!(
+            approver
+                .render()?
+                .contains(r#"href="/en/admin/console/approvals""#)
+        );
         Ok(())
     }
 
