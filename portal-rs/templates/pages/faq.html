@@ -10,14 +10,19 @@
 <body class="op-theme">
   <main class="op-panel op-stack">
     <h1>{{ title }}</h1>
-    {% if entries.is_empty() %}
+    {% if groups.is_empty() %}
     <p>{{ empty }}</p>
     {% else %}
-    <ul>
-      {% for (slug, question) in entries %}
-      <li><a href="/{{ lang }}/faq/{{ slug }}">{{ question }}</a></li>
-      {% endfor %}
-    </ul>
+    {% for group in groups %}
+    <section>
+      <h2>{{ group.heading }}</h2>
+      <ul>
+        {% for (slug, question) in group.entries %}
+        <li><a href="/{{ lang }}/faq/{{ slug }}">{{ question }}</a></li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endfor %}
     {% endif %}
     {% if let Some(page) = previous %}
     <a href="?page={{ page }}" rel="prev">{{ previous_label }}</a>

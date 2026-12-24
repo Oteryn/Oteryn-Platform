@@ -91,10 +91,62 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
             to_bytes(response.into_body(), 100_000).await?.to_vec(),
         )?)
     };
+    let seeded: Vec<String> = sqlx::query_scalar(
+        "SELECT substring(slug FROM 5) FROM pages WHERE slug LIKE 'faq-%' ORDER BY slug",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(seeded.len(), 42);
+    // Every edition keeps its first version, so staff can restore it after an edit.
+    let without_history: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM editorial_pages e JOIN pages p ON p.id = e.page_id
+          WHERE p.slug LIKE 'faq-%' AND p.slug <> ALL($1) AND NOT EXISTS (
+              SELECT FROM editorial_revisions r
+               WHERE r.kind = 'page' AND r.object_key = p.slug AND r.locale = e.locale
+                 AND r.baseline AND r.snapshot = to_jsonb(e))",
+    )
+    .bind(
+        [
+            "faq-account-access",
+            "faq-client-download",
+            "faq-ticket-replies",
+        ]
+        .as_slice(),
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(without_history, 0);
     for lang in ["en", "pl"] {
         let index = visit(format!("/{lang}/faq"), StatusCode::OK).await?;
         for slug in ["account-access", "client-download", "ticket-replies"] {
             assert!(index.contains(&format!("href=\"/{lang}/faq/{slug}\"")));
+        }
+        let headings: Vec<_> = [
+            "account",
+            "characters",
+            "bazaar",
+            "payments",
+            "game",
+            "technical",
+            "help",
+        ]
+        .into_iter()
+        .map(|topic| {
+            index.find(&format!(
+                "<h2>{}</h2>",
+                text(lang, &format!("faq-topic-{topic}"))
+            ))
+        })
+        .collect();
+        assert!(headings.iter().all(Option::is_some) && headings.is_sorted());
+        for slug in &seeded {
+            assert!(index.contains(&format!("href=\"/{lang}/faq/{slug}\"")));
+            let answer = visit(format!("/{lang}/faq/{slug}"), StatusCode::OK).await?;
+            // Links stay in the language of the page.
+            let other = if lang == "en" { "pl" } else { "en" };
+            let (_, article) = answer.split_once("<article").ok_or("missing answer")?;
+            let (article, _) = article.split_once("</article>").ok_or("open answer")?;
+            assert!(!article.contains(&format!("href=\"/{other}/")), "{slug}");
         }
         let detail = visit(format!("/{lang}/faq/account-access"), StatusCode::OK).await?;
         assert!(detail.contains(&format!("href=\"/{lang}/forgot-password\"")));
@@ -139,7 +191,7 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
         "WITH added AS (
             INSERT INTO pages(id,slug)
             SELECT uuidv7(), 'faq-test-' || lpad(n::text, 2, '0')
-            FROM generate_series(1, 25) n
+            FROM generate_series(1, 63) n
             RETURNING id, slug
         )
         INSERT INTO editorial_pages(page_id,locale,title,body,published_at)
@@ -149,13 +201,13 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
     .await?;
     let first = visit("/en/faq".into(), StatusCode::OK).await?;
     assert!(first.contains("href=\"?page=1\" rel=\"next\""));
-    assert!(first.contains("href=\"/en/faq/test-24\""));
-    assert!(!first.contains("href=\"/en/faq/test-25\""));
+    assert!(first.contains("href=\"/en/faq/test-62\""));
+    assert!(!first.contains("href=\"/en/faq/test-63\""));
     let second = visit("/en/faq?page=1".into(), StatusCode::OK).await?;
     assert!(second.contains("href=\"?page=0\" rel=\"prev\""));
-    assert!(second.contains("href=\"/en/faq/test-25\""));
+    assert!(second.contains("href=\"/en/faq/test-63\""));
     assert!(second.contains("href=\"/en/faq/ticket-replies\""));
-    assert!(!second.contains("href=\"/en/faq/test-24\""));
+    assert!(!second.contains("href=\"/en/faq/test-62\""));
     assert!(!second.contains("rel=\"next\""));
     visit("/en/faq?page=2".into(), StatusCode::NOT_FOUND).await?;
 
