@@ -1,6 +1,7 @@
-//! The signup transaction owns the account and its first create-v2 command.
+//! The signup transaction owns the account and its first create command: v2, or v3
+//! on a World that leaves the vocation to the game.
 use oteryn_characters::{
-    commands::{CREATE, ISSUER, Sex, Vocation},
+    commands::{CREATE, ISSUER, Sex, Vocation, policy::IN_GAME},
     create_web::{Settings, World, canonicalize},
 };
 use oteryn_identity::{
@@ -29,21 +30,23 @@ pub(super) struct Selection {
     name: String,
     world: AccountId,
     sex: Sex,
-    vocation: Vocation,
+    vocation: Option<Vocation>,
 }
 
 impl Fields {
     pub fn selection(&self, worlds: &[World]) -> Option<Selection> {
-        let world = AccountId::parse_str(&self.world).ok()?;
-        worlds
-            .iter()
-            .any(|option| option.id == world)
-            .then_some(())?;
+        let id = AccountId::parse_str(&self.world).ok()?;
+        let world = worlds.iter().find(|option| option.id == id)?;
+        let vocation = if world.vocation_in_game {
+            matches!(self.vocation.as_str(), "" | IN_GAME).then_some(None)?
+        } else {
+            Some(Vocation::parse(&self.vocation).ok()?)
+        };
         Some(Selection {
             name: canonicalize(&self.character_name).ok()?,
-            world,
+            world: id,
             sex: Sex::parse(&self.sex).ok()?,
-            vocation: Vocation::parse(&self.vocation).ok()?,
+            vocation,
         })
     }
 }
@@ -123,7 +126,7 @@ pub(super) async fn register(
     // Match Commands::issue_in. Retired creates stay pending for receipt reconciliation.
     let pending: i64 = sqlx::query_scalar(
         r#"SELECT count(*) FROM character_commands WHERE state='PENDING'
-           AND (command<>'CreateCharacter' OR starts_with(intent_json,'{"contract_version":2,'))"#,
+           AND (command<>'CreateCharacter' OR intent_json ~ '^\{"contract_version":[23],')"#,
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -191,7 +194,7 @@ pub(super) async fn register(
 
 // The base issuer's in-transaction API is crate-private. Keep this adapter
 // local to new-account issuance and use the existing command stream and codec.
-async fn enqueue(
+pub(super) async fn enqueue(
     conn: &mut PgConnection,
     account: AccountId,
     character: Selection,
@@ -202,13 +205,16 @@ async fn enqueue(
     // account ID identifies its single signup decision across form resubmissions.
     let key = format!("signup-create:{account}");
     let text = |s: &str| Value::String(s.into());
-    let binding = vec![
+    let mut binding = vec![
         ("account_id".into(), text(&account.to_string())),
         ("target_world_id".into(), text(&character.world.to_string())),
         ("requested_name".into(), text(&character.name)),
         ("requested_sex".into(), text(character.sex.wire())),
-        ("requested_vocation".into(), text(character.vocation.wire())),
     ];
+    if let Some(vocation) = character.vocation {
+        binding.push(("requested_vocation".into(), text(vocation.wire())));
+    }
+    let version = if character.vocation.is_some() { 2 } else { 3 };
     let binding_json = encode(Value::Object(binding.clone()))?;
     let (revision, issued): (i64, i64) = sqlx::query_as(
         "INSERT INTO character_commands
@@ -237,7 +243,7 @@ async fn enqueue(
     }
 
     let mut intent = vec![
-        ("contract_version".into(), Value::Unsigned(2)),
+        ("contract_version".into(), Value::Unsigned(version)),
         ("command".into(), text(CREATE)),
         ("variant".into(), text("PLATFORM_USER_CREATE")),
         ("issuer_authority".into(), text(ISSUER)),

@@ -82,7 +82,7 @@ fn request_vectors_and_bad_input() -> TestResult {
     ] {
         assert_eq!(
             wire::request(&canonical::decode(raw.as_bytes(), 256, 2)?)?,
-            OP
+            (4, OP)
         );
     }
     for raw in [
@@ -127,7 +127,7 @@ fn v4_operation_id_must_be_rfc_uuidv7() -> TestResult {
 
 #[test]
 fn v3_read_request_is_rejected() -> TestResult {
-    for version in [1, 2, 3, 5] {
+    for version in [1, 2, 3, 6] {
         let raw = REQUEST.replace(
             "\"contract_version\":4",
             &format!("\"contract_version\":{version}"),
@@ -265,7 +265,7 @@ async fn db_golden_both_sexes_and_http_success() -> TestResult {
             .execute(&db.pool)
             .await?;
         let active = reader(db.pool.clone(), AccountState::Active);
-        assert_eq!(active.current(OP, 1790000001).await?, golden.as_bytes());
+        assert_eq!(active.current(4, OP, 1790000001).await?, golden.as_bytes());
         // Move the fixture clock to wall time for the real HTTP path.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -302,7 +302,7 @@ async fn db_every_vocation_is_served_from_the_wire() -> TestResult {
             .bind(vocation)
             .execute(&db.pool)
             .await?;
-        let served = active.current(OP, 1790000001).await?;
+        let served = active.current(4, OP, 1790000001).await?;
         assert_eq!(served, golden.as_bytes());
         assert_eq!(
             canonical::decode(&served, 4096, 3)?.get("requested_vocation"),
@@ -329,7 +329,7 @@ async fn db_stored_v3_intent_read_fails_closed() -> TestResult {
             .execute(&db.pool)
             .await?;
         assert_eq!(
-            active.current(OP, 1790000001).await,
+            active.current(4, OP, 1790000001).await,
             Err(Error::Unavailable),
             "{column:?}"
         );
@@ -338,7 +338,7 @@ async fn db_stored_v3_intent_read_fails_closed() -> TestResult {
     db.seed(&GOLDEN.replace("\"contract_version\":4", "\"contract_version\":3"))
         .await?;
     assert_eq!(
-        active.current(OP, 1790000001).await,
+        active.current(4, OP, 1790000001).await,
         Err(Error::Unavailable)
     );
     db.close().await
@@ -357,19 +357,24 @@ async fn db_unknown_accounts_expiry_and_missing_operation() -> TestResult {
         AccountState::Unavailable,
     ] {
         assert_eq!(
-            reader(db.pool.clone(), state).current(OP, 1790000001).await,
+            reader(db.pool.clone(), state)
+                .current(4, OP, 1790000001)
+                .await,
             Err(Error::Unavailable)
         );
     }
     let active = reader(db.pool.clone(), AccountState::Active);
-    assert_eq!(active.current(OP, 1790000060).await, Err(Error::NotFound));
     assert_eq!(
-        active.current(OP, 1789999999).await,
+        active.current(4, OP, 1790000060).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        active.current(4, OP, 1789999999).await,
         Err(Error::Unavailable)
     );
     assert_eq!(
         active
-            .current("01890f4e-7c00-7000-8000-000000000099", 1790000001)
+            .current(4, "01890f4e-7c00-7000-8000-000000000099", 1790000001)
             .await,
         Err(Error::NotFound)
     );
@@ -404,7 +409,7 @@ async fn db_corruption_rollback_and_retired_versions_deny() -> TestResult {
         db.seed(GOLDEN).await?;
         sqlx::raw_sql(sql).execute(&db.pool).await?;
         assert_eq!(
-            active.current(OP, 1790000001).await,
+            active.current(4, OP, 1790000001).await,
             Err(Error::Unavailable),
             "{sql}"
         );
@@ -439,7 +444,7 @@ async fn db_corruption_rollback_and_retired_versions_deny() -> TestResult {
     ] {
         db.seed(&invalid).await?;
         assert_eq!(
-            active.current(OP, 1790000001).await,
+            active.current(4, OP, 1790000001).await,
             Err(Error::Unavailable)
         );
     }
@@ -450,13 +455,13 @@ async fn db_corruption_rollback_and_retired_versions_deny() -> TestResult {
         ))
         .await?;
         assert_eq!(
-            active.current(OP, 1790000001).await,
+            active.current(4, OP, 1790000001).await,
             Err(Error::Unavailable)
         );
     }
     db.seed(GOLDEN).await?;
     sqlx::query("UPDATE character_bootstrap_intent_authority SET last_source_revision='43', last_issuer_decision_id='01890f4e-7c00-7000-8000-000000000005'").execute(&db.pool).await?;
-    assert_eq!(active.current(OP, 1790000001).await?, GOLDEN.as_bytes());
+    assert_eq!(active.current(4, OP, 1790000001).await?, GOLDEN.as_bytes());
     db.close().await
 }
 
@@ -526,7 +531,7 @@ fn v4_fixtures_match_the_serializer_and_validator() -> TestResult {
                     target_world_id: &text(fixed, "target_world_id")?,
                     requested_name: &text(fixed, "requested_name")?,
                     requested_sex: &text(case, "requested_sex")?,
-                    requested_vocation: &vocation,
+                    requested_vocation: Some(&vocation),
                     context: &context,
                     issued_at_source: &text(fixed, "issued_at_source")?,
                     expires_at_source: &text(fixed, "expires_at_source")?,
@@ -558,6 +563,75 @@ fn v4_fixtures_match_the_serializer_and_validator() -> TestResult {
     Ok(())
 }
 
+/// `docs/contracts/fixtures/character-bootstrap-intent-v5`: v4 without the vocation.
+#[test]
+fn v5_fixtures_match_the_serializer_and_validator() -> TestResult {
+    use std::collections::BTreeSet;
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/contracts/fixtures/character-bootstrap-intent-v5");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("manifest.json"))?)?;
+    let request = manifest["read_request"].as_str().ok_or("read_request")?;
+    let request = canonical::decode(request.as_bytes(), 256, 2)?;
+    assert_eq!(
+        wire::request(&request)?,
+        (5, "01890f4e-7c00-7000-8000-000000000011")
+    );
+    let mut listed = BTreeSet::new();
+    let mut sexes = BTreeSet::new();
+    for entry in manifest["files"].as_array().ok_or("files")? {
+        let name = entry["file"].as_str().ok_or("file")?;
+        let raw = std::fs::read(root.join(name))?;
+        assert_eq!(Some(raw.len() as u64), entry["bytes"].as_u64(), "{name}");
+        assert_eq!(
+            Some(hex::encode(Sha256::digest(&raw)).as_str()),
+            entry["sha256"].as_str(),
+            "{name}"
+        );
+        assert!(listed.insert(name.to_owned()), "{name}");
+        if entry["expected"] == "rejected" {
+            assert_eq!(wire::intent(&raw), Err(Error::Unavailable), "{name}");
+            continue;
+        }
+        assert_eq!(entry["expected"], "accepted", "{name}");
+        let value = wire::intent(&raw)?;
+        let context = value.get("interpretation_context").ok_or("context")?;
+        let text = |key| wire::string(&value, key);
+        let encoded = issue::Intent {
+            issuer_decision_id: text("issuer_decision_id")?,
+            source_revision: text("source_revision")?,
+            operation_id: text("operation_id")?,
+            account_id: text("account_id")?,
+            target_world_id: text("target_world_id")?,
+            requested_name: text("requested_name")?,
+            requested_sex: text("requested_sex")?,
+            requested_vocation: None,
+            context: &issue::Context {
+                profile_revision: wire::string(context, "profile_revision")?.into(),
+                ruleset_revision: wire::string(context, "ruleset_revision")?.into(),
+                content_revision: wire::string(context, "content_revision")?.into(),
+                starter_template_revision: wire::string(context, "starter_template_revision")?
+                    .into(),
+            },
+            issued_at_source: text("issued_at_source")?,
+            expires_at_source: text("expires_at_source")?,
+        }
+        .encode()?;
+        assert_eq!(raw, encoded, "{name} is the serializer's output");
+        sexes.insert(text("requested_sex")?.to_owned());
+    }
+    let mut on_disk = BTreeSet::new();
+    for entry in std::fs::read_dir(&root)? {
+        let name = entry?.file_name().into_string().map_err(|_| "file name")?;
+        if name != "manifest.json" && name != "README.md" {
+            on_disk.insert(name);
+        }
+    }
+    assert_eq!(listed, on_disk, "every vector is listed once");
+    assert_eq!(sexes, ["Female".to_owned(), "Male".to_owned()].into());
+    Ok(())
+}
+
 #[tokio::test]
 async fn r7_read_below_retained_revision() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -575,7 +649,7 @@ async fn r7_read_below_retained_revision() -> TestResult {
     assert!(
         matches!(
             reader(db.pool.clone(), AccountState::Active)
-                .current(op, 1790000001)
+                .current(4, op, 1790000001)
                 .await,
             Err(Error::Unavailable)
         ),

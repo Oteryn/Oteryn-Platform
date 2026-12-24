@@ -358,6 +358,7 @@ character-case-ownership-revision = Expected ownership revision
 character-case-name = Requested name
 character-case-sex = Sex
 character-case-vocation = Vocation
+character-case-vocation-in-game = Chosen in the game
 character-case-Female = Female
 character-case-Male = Male
 character-case-Knight = Knight

@@ -52,8 +52,7 @@ Governing references:
   `NativeAccountOverviewReadModel` and `CharacterCreationOutcome`
 - [Game wire contract, sections 4.2, 4.3, 6.1 and 7](https://github.com/Oteryn/Oteryn-Game/blob/857f15f376907c592bb28d854fccff18a15cdf87/docs/contracts/OTERYN_GAME_CHARACTER_AUTHORITY_COMMANDS_V1.md)
 
-In Newhaven the vocation is chosen at character creation, and no path creates a
-character without one (#1937). The form offers two required, server-rendered radio
+By default the vocation is chosen at character creation (#1937). The form offers two required, server-rendered radio
 groups: sex (`Female`, `Male`) and vocation (`Knight`, `Paladin`, `Sorcerer`,
 `Druid`, `Monk`). Option values are the exact case-sensitive wire names; only the
 labels are localized. A missing, empty or unknown value takes the same path as a bad
@@ -61,10 +60,16 @@ name: HTTP 302 back to the form with the input preserved and no command stored. 
 values go into the immutable command binding, so a retry of the same submission with
 another sex or vocation conflicts. They travel as create intent v2
 (`docs/contracts/fixtures/character-create-v2/`); outfit is not collected.
+With `OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED` on, a World whose Game policy leaves
+the vocation to the game creates without one (create intent v3). When every offered
+World does so the form has no vocation field; when Worlds differ it adds an explicit
+"chosen in the game" option naming them. A choice that does not match the World goes
+back to the form with its own message.
+
 The module reuses existing T22 golden fixtures without copying them.
 
 Focused tests: `cargo test --locked -p oteryn-characters create_web -- --nocapture`.
-Nine PostgreSQL tests use isolated schemas and read `PORTAL_TEST_DATABASE_URL`;
+Eleven PostgreSQL tests use isolated schemas and read `PORTAL_TEST_DATABASE_URL`;
 unset configuration prints a skip notice. They cover duplicate/concurrent submission,
 changed-input conflict, unknown/ineligible accounts, bad worlds, expiring reservations,
 shared limits, browser feedback, owner isolation, actual receipt publication, every

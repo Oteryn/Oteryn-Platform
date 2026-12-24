@@ -317,7 +317,7 @@ Public/account projections update from authoritative result/source projections; 
 
 #### Create intent v2 (Issue #1937)
 
-In Newhaven the vocation is chosen at character creation. No path may create a character without one.
+A World whose creation policy is `REQUIRED`, or that has none, takes the vocation at character creation. A World whose policy is `FORBIDDEN` leaves the choice to the game and uses create intent v3 (below).
 
 The create intent is canonical JSON with these members, in this order:
 
@@ -341,11 +341,28 @@ audience
 
 These are the v1 members, with `requested_sex` and then `requested_vocation` inserted right after `requested_name`. Both values are case-sensitive strings from the closed sets above. They have no default and no numeric form. A body with a missing, extra, reordered or differently cased member is invalid. The consumer decodes it with unknown fields denied, and its canonical re-encoding must equal the body.
 
-- Platform produces only v2. Both values are part of the immutable intent binding, so a retry of the same submission with another sex or vocation is an identity conflict.
+- Platform produces v2 whenever the create carries a vocation. Both values are part of the immutable intent binding, so a retry of the same submission with another sex or vocation is an identity conflict.
 - Create v1 is retired. A v1 create intent that Platform stored before this change and that is still pending fails closed. `pending` does not list it, and `read` answers 404 for it, so Game never receives a v1 create after this change. The row stays pending until it is reconciled. A v1 receipt for it is still accepted, because Game may have read it before the change.
 - The receipt is unchanged: `PublishCharacterCommandReceiptV1`. It does not echo sex or vocation.
 - Game consumer agreement (Game server lane, 2026-11-17): at `Oteryn/Oteryn-Game@e2152d050038cecdb3728c222af2ac184e1cac5a`, the consumer `crates/gameplay/durability/src/durability/character_command.rs` (`CreateWire`, lines 60-78, `deny_unknown_fields`, strict member order) pins create v1 at line 124. It moves to v2 in its own change. Until that change is deployed, the Game consumer does not accept a v2 create, so the Platform create flags stay off.
 - Vectors: `docs/contracts/fixtures/character-create-v2/`, checked byte for byte by `portal-rs/crates/characters/src/commands/create_v2_tests.rs`.
+
+#### Create intent v3 and the World creation policy
+
+Owner decision 2026-12-24: the player chooses the vocation in the game. Proposed on the Game side in `docs/contracts/OTERYN_GAME_CHARACTER_VOCATIONLESS_CREATION_V1_PROPOSAL.md` at `Oteryn/Oteryn-Game@ff158a318b59d33c0cd025fe9a12f918e10e4254`. The Platform side is behind `OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED` (default off) and stays off until the deployed Game accepts it.
+
+- Create v3 is create v2 with `contract_version` 3 and without `requested_vocation`. Absence is the only spelling: a null, empty or `None` value is invalid. v2 stays valid.
+- An operation is served in the version it was issued in and never converted. The same submission re-issued in the other version is an identity conflict.
+- `POST /internal/v1/game-auth/character-commands/world-policy` lets Game tell Platform which mode a World uses, in this member order:
+
+```json
+{"contract_version":1,"operation":"PublishWorldCreationPolicyV1","source_authority":"oteryn:character-authority:primary","world_id":"01934f10-7c02-7001-805b-3b1122334401","vocation_at_creation":"FORBIDDEN","policy_revision":"2","observed_at":"1790000000"}
+```
+
+- `vocation_at_creation` is `REQUIRED` or `FORBIDDEN`. A higher `policy_revision` replaces the held policy. The same revision with the same value succeeds without a change. A lower revision, or the same revision with another value, is `409`. An unknown World is `404` and a malformed body is `400`. Success is `{"contract_version":1,"result":"accepted","world_id":"…","policy_revision":"2"}`.
+- The policy only keeps Platform forms in step. Game decides each create itself and may answer the final result code `CHAR_CMD_VOCATION_MODE_MISMATCH` (create only). The player then starts a new creation with the matching form.
+- Rollback: Platform stops issuing create v3 and bootstrap v5 before an older Game starts.
+- Vectors: `docs/contracts/fixtures/character-create-v3/`, checked byte for byte by `portal-rs/crates/characters/src/commands/create_v3_tests.rs`.
 
 ### 2. Rename character
 

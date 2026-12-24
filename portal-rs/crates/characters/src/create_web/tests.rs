@@ -106,6 +106,7 @@ async fn pages_escape_input_localize_and_use_accessible_components() -> TestResu
                 name: "<world>".into(),
                 pvp: String::new(),
                 location: String::new(),
+                vocation_in_game: false,
             }],
             super::http::WorldFilters::default(),
         ))
@@ -306,6 +307,7 @@ impl Database {
             include_str!(
                 "../../../../migrations/20261125100001_gap01_create_requests_by_account.sql"
             ),
+            include_str!("../../../../migrations/20261224110000_character_creation_policies.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await?;
         }
@@ -381,7 +383,7 @@ fn input(world: Uuid) -> Submission {
         world,
         name: " aLDRIC   Stone ".into(),
         sex: crate::commands::Sex::Female,
-        vocation: crate::commands::Vocation::Druid,
+        vocation: Some(crate::commands::Vocation::Druid),
     }
 }
 #[tokio::test]
@@ -430,7 +432,7 @@ async fn db_caller_transaction_controls_pending_account_creation_and_replay() ->
                 &mut tx,
                 account,
                 Submission {
-                    vocation: crate::commands::Vocation::Monk,
+                    vocation: Some(crate::commands::Vocation::Monk),
                     ..input.clone()
                 }
             )
@@ -567,7 +569,7 @@ async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResul
         operation
     );
     let mut vocation = input.clone();
-    vocation.vocation = crate::commands::Vocation::Monk;
+    vocation.vocation = Some(crate::commands::Vocation::Monk);
     let mut sex = input.clone();
     sex.sex = crate::commands::Sex::Male;
     let mut changed = input;
@@ -1396,4 +1398,105 @@ async fn wait_for_browser_lock(db: &Database, blocker_pid: i32) -> TestResult {
     })
     .await??;
     Ok(())
+}
+
+fn vocationless() -> Settings {
+    let mut settings = settings();
+    settings.commands.vocationless_enabled = true;
+    settings
+}
+async fn chosen_in_game(db: &Database, world: Uuid) -> TestResult {
+    sqlx::query("INSERT INTO character_creation_policies(world_id,vocation_at_creation,policy_revision,observed_at) VALUES ($1,'FORBIDDEN',2,1790000000)")
+        .bind(world)
+        .execute(&db.pool)
+        .await?;
+    Ok(())
+}
+#[tokio::test]
+async fn db_world_policy_decides_whether_a_create_carries_a_vocation() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account("active").await?;
+    let hash = session_hash(account);
+    let (in_game, at_creation) = (db.world().await?, db.world().await?);
+    chosen_in_game(&db, in_game).await?;
+    let service = Creation::new(db.pool.clone(), vocationless());
+    let without = |world| Submission {
+        vocation: None,
+        ..input(world)
+    };
+    for mismatch in [input(in_game), without(at_creation)] {
+        assert!(matches!(
+            service.submit(account, &hash, mismatch).await,
+            Err(Error::VocationMode)
+        ));
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM character_commands")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    let accepted = without(in_game);
+    let operation = service.submit(account, &hash, accepted.clone()).await?;
+    let raw: String = sqlx::query_scalar("SELECT intent_json FROM character_commands WHERE id=$1")
+        .bind(operation)
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(raw.starts_with("{\"contract_version\":3,"));
+    assert!(!raw.contains("vocation"));
+    assert_eq!(service.status(account, operation).await?, Outcome::Pending);
+    // A replay keeps its decision even after the World rule changes.
+    sqlx::query("DELETE FROM character_creation_policies")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(service.submit(account, &hash, accepted).await?, operation);
+    db.close().await
+}
+#[tokio::test]
+async fn db_form_offers_the_vocation_only_where_the_world_asks_for_it() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account("active").await?;
+    let world = db.world().await?;
+    chosen_in_game(&db, world).await?;
+    let (off, _) = app(db.pool.clone(), settings(), Some(account));
+    let (on, _) = app(db.pool.clone(), vocationless(), Some(account));
+    let form = async |app: &Router| -> Result<String, Box<dyn std::error::Error>> {
+        let response = app
+            .clone()
+            .oneshot(Request::get("/en/account/characters/new").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        html(response).await
+    };
+    let base = |id: Uuid| format!("name=Aldric&world={world}&submission={id}&_csrf={CSRF}");
+    // Off: the stored policy changes nothing and a missing vocation is refused.
+    assert!(form(&off).await?.contains("value=\"Knight\" required"));
+    let refused = off
+        .clone()
+        .oneshot(post_with(&base(Uuid::now_v7()), "&sex=Male&vocation="))
+        .await?;
+    assert_eq!(refused.headers()["location"], "/en/account/characters/new");
+    // Every World leaves the choice to the game: no vocation field at all.
+    assert!(!form(&on).await?.contains("name=\"vocation\""));
+    let created = on
+        .clone()
+        .oneshot(post_with(&base(Uuid::now_v7()), "&sex=Male"))
+        .await?;
+    assert_eq!(created.status(), StatusCode::FOUND);
+    assert!(
+        created.headers()["location"]
+            .to_str()?
+            .contains("/characters/requests/")
+    );
+    // Mixed Worlds: the five vocations and the explicit in-game choice.
+    db.world().await?;
+    let mixed = form(&on).await?;
+    for value in ["Knight", "in-game"] {
+        assert!(mixed.contains(&format!("name=\"vocation\" value=\"{value}\"")));
+    }
+    db.close().await
 }

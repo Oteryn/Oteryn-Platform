@@ -119,6 +119,7 @@ const internalRoutes = [
   'game-auth/character-bootstrap-intents/read', 'game-auth/game-restore/notice',
   'game-auth/native-account-characters', 'game-auth/native-account-characters/watermark',
   'game-auth/character-commands/pending', 'game-auth/character-commands/read', 'game-auth/character-commands/receipt',
+  'game-auth/character-commands/world-policy',
   'game-auth/account-closure', 'game-auth/account-closure/watermark',
   'bazaar/commands/pending', 'bazaar/commands/read', 'bazaar/commands/reconcile',
   'bazaar/transferability', 'bazaar/status', 'bazaar/watermark', 'game-events',

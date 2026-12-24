@@ -103,6 +103,10 @@ impl Page {
         Sex::ALL
     }
 
+    fn vocationless(&self) -> bool {
+        oteryn_characters::commands::policy::enabled()
+    }
+
     fn vocations(&self) -> [Vocation; 5] {
         Vocation::ALL
     }

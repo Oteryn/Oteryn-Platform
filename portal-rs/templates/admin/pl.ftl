@@ -358,6 +358,7 @@ character-case-ownership-revision = Oczekiwana wersja własności
 character-case-name = Wnioskowana nazwa
 character-case-sex = Płeć
 character-case-vocation = Profesja
+character-case-vocation-in-game = Wybór w grze
 character-case-Female = Kobieta
 character-case-Male = Mężczyzna
 character-case-Knight = Rycerz

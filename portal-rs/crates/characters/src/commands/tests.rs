@@ -23,7 +23,7 @@ const REJECTED: &str = include_str!("fixtures/rejected-receipt.json");
 const CREATE_V2: &str = include_str!(
     "../../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
 );
-fn settings() -> Settings {
+pub(super) fn settings() -> Settings {
     Settings {
         enabled: true,
         create_enabled: true,
@@ -32,23 +32,23 @@ fn settings() -> Settings {
         ..Settings::default()
     }
 }
-fn create() -> Intent {
+pub(super) fn create() -> Intent {
     Intent::Create {
         account_id: Uuid::parse_str(ACCOUNT).unwrap(),
         world_id: Uuid::parse_str(WORLD).unwrap(),
         name: "Aldric".into(),
         sex: Sex::Male,
-        vocation: Vocation::Knight,
+        vocation: Some(Vocation::Knight),
     }
 }
 #[derive(Debug)]
-struct Accounts(AccountState);
+pub(super) struct Accounts(pub(super) AccountState);
 impl AccountStateReader for Accounts {
     async fn state(&self, _: Uuid) -> AccountState {
         self.0
     }
 }
-fn identities() -> Arc<IdentityMap> {
+pub(super) fn identities() -> Arc<IdentityMap> {
     Arc::new(
         IdentityMap::new(vec![
             Binding {
@@ -76,7 +76,7 @@ fn request(path: &str, body: &str, peer: Option<u8>) -> Request<Body> {
     }
     r
 }
-async fn response(
+pub(super) async fn response(
     app: axum::Router,
     path: &str,
     body: &str,
@@ -90,7 +90,7 @@ async fn response(
         String::from_utf8(to_bytes(r.into_body(), 8192).await.unwrap().to_vec()).unwrap(),
     )
 }
-async fn database() -> Option<(PgPool, PgPool, String)> {
+pub(super) async fn database() -> Option<(PgPool, PgPool, String)> {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("SKIPPED DB test: PORTAL_TEST_DATABASE_URL is unset");
         return None;
@@ -130,7 +130,7 @@ async fn database() -> Option<(PgPool, PgPool, String)> {
     .unwrap();
     Some((pool, admin, schema))
 }
-async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
+pub(super) async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

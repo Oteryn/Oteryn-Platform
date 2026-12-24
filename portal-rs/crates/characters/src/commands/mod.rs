@@ -4,6 +4,7 @@
 //! ID. Account state is rechecked through `AccountStateReader`; projections never
 //! establish ownership. Mount `router` only on the private verified TLS listener.
 pub(crate) mod http;
+pub mod policy;
 mod storage;
 mod wire;
 
@@ -73,8 +74,9 @@ impl Sex {
             .ok_or(Error::BadInput)
     }
 }
-/// Create intent v2 `requested_vocation`: in Newhaven the vocation is chosen at
-/// creation, so every create carries exactly one of these, with no default.
+/// Create intent v2 `requested_vocation`: exactly one of these, with no default.
+/// On a World whose policy leaves the choice to the game, create intent v3 omits
+/// the member instead; there is no wire name for "no vocation".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vocation {
     Knight,
@@ -110,13 +112,14 @@ impl Vocation {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Intent {
-    /// Serialized as create intent v2 (`contract_version` 2); v1 is retired.
+    /// Serialized as create intent v2 with a vocation and as v3 without one; v1 is
+    /// retired.
     Create {
         account_id: Uuid,
         world_id: Uuid,
         name: String,
         sex: Sex,
-        vocation: Vocation,
+        vocation: Option<Vocation>,
     },
     Transfer {
         character_id: Uuid,
@@ -168,6 +171,8 @@ impl Intent {
 pub struct Settings {
     pub enabled: bool,
     pub create_enabled: bool,
+    /// Create v3 and bootstrap v5 issuance, and the World policy route.
+    pub vocationless_enabled: bool,
     pub transfer_enabled: bool,
     pub source_authority: String,
     pub ttl_seconds: u16,
@@ -180,6 +185,7 @@ impl Default for Settings {
         Self {
             enabled: false,
             create_enabled: false,
+            vocationless_enabled: false,
             transfer_enabled: false,
             source_authority: String::new(),
             ttl_seconds: 300,
@@ -281,7 +287,10 @@ impl Commands {
     ) -> Result<(), Error> {
         if !self.settings.available()
             || !(match intent {
-                Intent::Create { .. } => self.settings.create_enabled,
+                Intent::Create { vocation, .. } => {
+                    self.settings.create_enabled
+                        && (vocation.is_some() || self.settings.vocationless_enabled)
+                }
                 Intent::Transfer { .. } => self.settings.transfer_enabled,
             })
         {
@@ -312,6 +321,10 @@ impl Commands {
 }
 #[cfg(test)]
 mod create_v2_tests;
+#[cfg(test)]
+mod create_v3_tests;
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod tests;
 

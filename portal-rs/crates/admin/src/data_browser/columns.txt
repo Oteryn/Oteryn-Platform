@@ -143,6 +143,7 @@ character_bootstrap_intent_authority [read-only]: id last_source_revision last_i
 character_bootstrap_intents [read-only]: operation_id issuer_decision_id source_revision account_id target_world_id requested_name requested_sex profile_revision ruleset_revision content_revision starter_template_revision issued_at_source expires_at_source intent_json intent_sha256 created_at updated_at requested_vocation
 character_commands [read-only]: id source_revision issuer_decision_id command account_id target_account_id binding_json intent_json receipt_json state created_at updated_at
 character_create_web_limits: account_id surface window_start requests
+character_creation_policies [read-only]: world_id vocation_at_creation policy_revision observed_at created_at updated_at
 character_placement_orders [read-only]: operation_id character_id reservation_id capture_id release_id compensate_id amount state character_revision refusal_code fenced
 character_placement_requests [read-only]: operation_id account_id request_id character_id source_world_id destination_world_id requested_sex expected_character_revision policy_revision expires_at created_at
 character_profile_events [read-only]: id account_id event_type created_at

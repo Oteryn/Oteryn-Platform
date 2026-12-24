@@ -1,4 +1,4 @@
-//! Private v4 reconciliation reads. The read interface never issues or changes an
+//! Private v4 and v5 reconciliation reads. The read interface never issues or changes an
 //! intent; operator issuance is the separate [`issue`] module.
 mod http;
 pub mod issue;
@@ -49,7 +49,9 @@ impl Reader {
     }
 
     /// Account authority is shared with LCFA; a projection cannot grant permission.
-    pub async fn current(&self, operation: &str, now: i64) -> Result<Vec<u8>, Error> {
+    /// A decision is served only in its own version: asking for v4 never returns a v5
+    /// decision nor the reverse, so the caller sees no intent at all.
+    pub async fn current(&self, version: u64, operation: &str, now: i64) -> Result<Vec<u8>, Error> {
         if !self.settings.enabled || now < 0 {
             return Err(Error::Unavailable);
         }
@@ -64,6 +66,9 @@ impl Reader {
             .bind(operation).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)?;
         let raw: String = row.try_get("intent_json")?;
         let payload = wire::stored(&row, raw.as_bytes())?;
+        if wire::version(&payload)? != version {
+            return Err(Error::NotFound);
+        }
         let high = wire::decimal(&row.try_get::<String, _>("last_source_revision")?, 0)?;
         let last_decision: Option<String> = row.try_get("last_issuer_decision_id")?;
         for (revision, decision) in [

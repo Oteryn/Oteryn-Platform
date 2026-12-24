@@ -23,6 +23,25 @@ const FIELDS: &[&str] = &[
     "expires_at_source",
     "audience",
 ];
+/// v5 is v4 without `requested_vocation`; absence is its only spelling.
+fn fields(version: u64) -> Result<Vec<&'static str>, Error> {
+    match version {
+        4 => Ok(FIELDS.to_vec()),
+        5 => Ok(FIELDS
+            .iter()
+            .copied()
+            .filter(|field| *field != "requested_vocation")
+            .collect()),
+        _ => Err(Error::Unavailable),
+    }
+}
+/// Versions 1-3 are retired: their stored intents are not current.
+pub(super) fn version(value: &Value) -> Result<u64, Error> {
+    match value.get("contract_version") {
+        Some(Value::Unsigned(version @ (4 | 5))) => Ok(*version),
+        _ => Err(Error::Unavailable),
+    }
+}
 const CONTEXT: &[&str] = &[
     "profile_revision",
     "ruleset_revision",
@@ -89,15 +108,14 @@ pub(super) fn revision(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
-pub(super) fn request(value: &Value) -> Result<&str, Error> {
+/// The requested intent version and operation id.
+pub(super) fn request(value: &Value) -> Result<(u64, &str), Error> {
     let parse = || {
         keys(value, &["contract_version", "operation_id"])?;
-        if value.get("contract_version") != Some(&Value::Unsigned(4)) {
-            return Err(Error::Unavailable);
-        }
+        let version = version(value)?;
         let operation = string(value, "operation_id")?;
         operation_id(operation)?;
-        Ok(operation)
+        Ok((version, operation))
     };
     parse().map_err(|_| Error::BadInput)
 }
@@ -122,7 +140,6 @@ pub(super) fn stored(row: &PgRow, raw: &[u8]) -> Result<Value, Error> {
         "target_world_id",
         "requested_name",
         "requested_sex",
-        "requested_vocation",
         "source_revision",
         "issued_at_source",
         "expires_at_source",
@@ -130,6 +147,17 @@ pub(super) fn stored(row: &PgRow, raw: &[u8]) -> Result<Value, Error> {
         if row.try_get::<String, _>(key)? != string(&value, key)? {
             return Err(Error::Unavailable);
         }
+    }
+    let vocation = match version(&value)? {
+        5 => None,
+        _ => Some(string(&value, "requested_vocation")?),
+    };
+    if row
+        .try_get::<Option<String>, _>("requested_vocation")?
+        .as_deref()
+        != vocation
+    {
+        return Err(Error::Unavailable);
     }
     let context = value
         .get("interpretation_context")
@@ -145,11 +173,8 @@ pub(super) fn stored(row: &PgRow, raw: &[u8]) -> Result<Value, Error> {
 /// field syntax, expiry bounds and the canonical compact encoding.
 pub(super) fn intent(raw: &[u8]) -> Result<Value, Error> {
     let value = canonical::decode(raw, 4096, 3).map_err(|_| Error::Unavailable)?;
-    keys(&value, FIELDS)?;
-    // Versions 1-3 are retired: their stored intents are not current.
-    if value.get("contract_version") != Some(&Value::Unsigned(4)) {
-        return Err(Error::Unavailable);
-    }
+    let version = version(&value)?;
+    keys(&value, &fields(version)?)?;
     for (key, expected) in [
         ("variant", "OPERATOR_CONTROL_PLANE_BOOTSTRAP"),
         ("issuer_authority", "OTERYN_PLATFORM_CHARACTER_AUTHORITY"),
@@ -171,7 +196,7 @@ pub(super) fn intent(raw: &[u8]) -> Result<Value, Error> {
     if !matches!(string(&value, "requested_sex")?, "Female" | "Male") {
         return Err(Error::Unavailable);
     }
-    if !vocation(string(&value, "requested_vocation")?) {
+    if version == 4 && !vocation(string(&value, "requested_vocation")?) {
         return Err(Error::Unavailable);
     }
     let context = value

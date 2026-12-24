@@ -31,23 +31,31 @@ fn submission(operation: Operation) -> Submission {
 #[test]
 fn the_five_profiles_require_their_exact_fields() {
     for operation in Operation::ALL {
-        assert!(submission(operation).validate().is_ok());
+        assert!(submission(operation).validate(false).is_ok());
     }
     let mut restore = submission(Operation::Restore);
     restore.schedule = None;
-    assert!(matches!(restore.validate(), Err(Error::Invalid)));
+    assert!(matches!(restore.validate(false), Err(Error::Invalid)));
     let mut repair = submission(Operation::Repair);
     repair.expected_revision = Some(0);
-    assert!(matches!(repair.validate(), Err(Error::Invalid)));
+    assert!(matches!(repair.validate(false), Err(Error::Invalid)));
     let mut rename = submission(Operation::Rename);
     rename.destination = Some(Uuid::now_v7());
-    assert!(matches!(rename.validate(), Err(Error::Invalid)));
+    assert!(matches!(rename.validate(false), Err(Error::Invalid)));
     let mut create = submission(Operation::Create);
     create.vocation = Some("paladin".into());
-    assert!(matches!(create.validate(), Err(Error::Invalid)));
+    assert!(matches!(create.validate(false), Err(Error::Invalid)));
     let mut create = submission(Operation::Create);
     create.name = Some(" gm ".into());
-    assert!(matches!(create.validate(), Err(Error::Invalid)));
+    assert!(matches!(create.validate(false), Err(Error::Invalid)));
+    let mut create = submission(Operation::Create);
+    create.vocation = Some("in-game".into());
+    assert!(matches!(create.validate(false), Err(Error::Invalid)));
+    assert!(
+        create
+            .validate(true)
+            .is_ok_and(|profile| profile.vocation.is_none())
+    );
     assert!(serde_json::from_value::<Operation>(json!("finalize")).is_err());
     assert!(bounded(&"a".repeat(161), 160).is_err());
 }

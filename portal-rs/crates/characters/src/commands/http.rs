@@ -37,13 +37,16 @@ pub(crate) fn router_with_inner(
         commands: commands.clone(),
     };
     let mut router = Router::new();
-    for (path, handler, limit) in [
-        ("pending", post(pending), 512),
-        ("read", post(read), 512),
-        ("receipt", post(receipt), 1024),
+    let available = commands.settings.available();
+    let policies = available && commands.settings.vocationless_enabled;
+    for (path, handler, limit, enabled) in [
+        ("pending", post(pending), 512, available),
+        ("read", post(read), 512, available),
+        ("receipt", post(receipt), 1024, available),
+        ("world-policy", post(world_policy), 512, policies),
     ] {
         let policy = RoutePolicy {
-            enabled: commands.settings.available(),
+            enabled,
             group: GROUP.into(),
             max_body_bytes: limit,
             max_json_depth: 4,
@@ -137,6 +140,9 @@ async fn pending(State(state): State<HttpState>, body: Bytes) -> Response {
 }
 async fn read(State(state): State<HttpState>, body: Bytes) -> Response {
     answer(state.commands.read(&body).await)
+}
+async fn world_policy(State(state): State<HttpState>, body: Bytes) -> Response {
+    answer(state.commands.publish_policy(&body).await)
 }
 async fn receipt(State(state): State<HttpState>, body: Bytes) -> Response {
     answer(
