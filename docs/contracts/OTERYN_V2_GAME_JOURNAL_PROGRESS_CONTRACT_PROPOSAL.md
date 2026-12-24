@@ -1,4 +1,4 @@
-Status: ACCEPTED revision 4 by the game owner (coordinator), 2026-11-12; revision 3 accepted 2026-11-07. Revision 3 proposed by Platform; the game owner accepted it through the coordinator with the clarifications in the acceptance record (revision 3), which this text applies. Acceptance covers the wire and semantics only; open questions stay open for the Game producer lanes, and producer delivery, consumer qualification and production activation remain separate gates.
+Status: ACCEPTED revision 5 by the coordinator, 2026-12-24; revision 4 accepted 2026-11-12; revision 3 accepted 2026-11-07. Revision 3 proposed by Platform; the game owner accepted it through the coordinator with the clarifications in the acceptance record (revision 3), which this text applies. Acceptance covers the wire and semantics only; open questions stay open for the Game producer lanes, and producer delivery, consumer qualification and production activation remain separate gates.
 
 # G-11 private game journal: progress and events
 
@@ -11,6 +11,10 @@ Coordinator verdict on 2026-11-07: **ACCEPT**, with three clarifications:
 - **(iii) Windows:** every other rev 2 seven-day window is unchanged.
 
 Open questions are resolved in the Game producer lanes and do not block this acceptance. Acceptance does not start Game producers.
+
+## Revision 5: revision of a lost item (coordinator decision, 2026-12-24)
+
+Proposed by Game after its verification of mapping question 10, agreed by Platform. A loss in `death_recap` (§5.6) carries the required member `item_definition_revision` after `item_key`, because a definition resolves only by key and revision. No Game producer exists and Platform refuses the family (503), so no stored or sent record changes. Every other byte of revision 4 is unchanged.
 
 ## Revision 4: terminal subject refusals (coordinator decision, 2026-11-12)
 
@@ -322,8 +326,12 @@ Payload fields in order:
 | `window_ms` | JSON integer `0` in v1 |
 | `actions` | empty array `[]` in v1; populated actions are rejected |
 
-Loss fields: `loss_index` (JSON integer 0–255), `item_key` (`key`), `quantity`
-(JSON integer 1–65535). Export item type/count only; no item-instance identifiers,
+Loss fields: `loss_index` (JSON integer 0–255), `item_key` (`key`),
+`item_definition_revision` (`revision`), `quantity` (JSON integer 1–65535).
+`item_key` and `item_definition_revision` are the definition of the lost instance
+at the moment of death, taken from the item audit written in the death
+transaction, never read back from the instance later (it may have changed its
+definition since). Export item type/count only; no item-instance identifiers,
 container tree, inscriptions or trading provenance. Losses must be complete; over
 bound → no record accepted. Blessing effect is the committed before/after set;
 unknown calculation details cannot be presented as a verified percentage reduction.
@@ -714,7 +722,7 @@ requests; envelope subject/scope/entity rules remain mandatory.
 ```
 
 ```json
-{"death_occurrence_id":"01934f10-7c04-7001-805b-3b1122334412","level_before":20,"level_after":19,"experience_lost":"1000","blessings_before":["blessing/example"],"blessings_after":[],"lost_items":[{"loss_index":0,"item_key":"item/example","quantity":1}],"recap_state":"UNAVAILABLE","window_ms":0,"actions":[]}
+{"death_occurrence_id":"01934f10-7c04-7001-805b-3b1122334412","level_before":20,"level_after":19,"experience_lost":"1000","blessings_before":["blessing/example"],"blessings_after":[],"lost_items":[{"loss_index":0,"item_key":"item/example","item_definition_revision":"r1","quantity":1}],"recap_state":"UNAVAILABLE","window_ms":0,"actions":[]}
 ```
 
 ```json

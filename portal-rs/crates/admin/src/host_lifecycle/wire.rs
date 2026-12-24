@@ -188,6 +188,10 @@ pub enum HostError {
     Internal,
 }
 impl HostError {
+    /// Game answers these without a receipt; the same command may be sent again.
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::Busy | Self::TargetUnavailable | Self::Internal)
+    }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InvalidFrame => "invalid-frame",
@@ -234,9 +238,34 @@ pub struct Receipt {
     pub audit_id: String,
     /// Impact belongs to dry runs, which are not issued here.
     pub impact: (),
+    /// The host's consumed sequence; on every rejected receipt and on no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_consumed_seq: Option<u64>,
     pub recorded_at: u64,
     pub signer_key_id: String,
     pub signature: String,
+}
+
+impl Receipt {
+    /// A rejected receipt says that nothing ran and names the last sequence the
+    /// host consumed. No other receipt carries that number.
+    fn is_consistent(&self) -> bool {
+        match (self.status, self.last_consumed_seq) {
+            (ReceiptStatus::Rejected, Some(last)) => {
+                last <= MAX_NUMBER
+                    && self.state == HostState::Unknown
+                    && self.safe_point == SafePoint::BeforeEffect
+                    && match self.error {
+                        None => false,
+                        Some(HostError::Replay) => self.seq <= last,
+                        Some(HostError::OutOfOrder) => self.seq > last + 1,
+                        Some(error) => !error.is_retryable(),
+                    }
+            }
+            (ReceiptStatus::Rejected, None) | (_, Some(_)) => false,
+            (_, None) => true,
+        }
+    }
 }
 
 /// A direct operator command carries no delegation, approval, preview or dry
@@ -313,6 +342,7 @@ pub fn decode_receipt(bytes: &[u8]) -> Option<(Receipt, Value)> {
         .into_iter()
         .all(|id| valid_id(id))
         && receipt.seq <= MAX_NUMBER
-        && receipt.recorded_at <= MAX_NUMBER;
+        && receipt.recorded_at <= MAX_NUMBER
+        && receipt.is_consistent();
     bounded.then_some((receipt, value))
 }

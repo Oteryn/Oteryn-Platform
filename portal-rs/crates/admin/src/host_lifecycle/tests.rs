@@ -18,7 +18,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use oteryn_internal_api::guard::{Identity, VerifiedClient};
 use oteryn_web::{ratelimit::RateLimiter, session::BrowserSession};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{
     collections::HashMap, io::Write, net::SocketAddr, os::unix::fs::OpenOptionsExt, sync::Arc,
@@ -115,6 +115,59 @@ fn published_vectors_are_byte_compatible() -> TestResult {
             &tampered.signature,
             &public
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn published_receipt_vectors_decode_only_when_valid() -> TestResult {
+    let keys: Value = serde_json::from_str(include_str!("fixtures/test-keys.json"))?;
+    let public: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(keys["receipt_public_key"].as_str().ok_or("public key")?)?
+        .try_into()
+        .map_err(|_| "public key length")?;
+    let public = VerifyingKey::from_bytes(&public)?;
+    for source in [
+        include_str!("fixtures/receipt-succeeded-valid.json"),
+        include_str!("fixtures/receipt-rejected-expired-valid.json"),
+        include_str!("fixtures/receipt-rejected-replay-valid.json"),
+        include_str!("fixtures/receipt-rejected-out-of-order-valid.json"),
+        include_str!("fixtures/receipt-rejected-without-last-seq-invalid.json"),
+        include_str!("fixtures/receipt-succeeded-with-last-seq-invalid.json"),
+        include_str!("fixtures/receipt-ops-key-invalid.json"),
+    ] {
+        let vector: Value = serde_json::from_str(source)?;
+        let decoded = wire::decode_receipt(&serde_json::to_vec(&vector["receipt"])?);
+        let answer = match &decoded {
+            None => "invalid-params",
+            Some((receipt, value))
+                if !wire::signature_valid(value, &receipt.signature, &public) =>
+            {
+                "bad-signature"
+            }
+            Some(_) => "valid",
+        };
+        assert_eq!(vector["expected"], answer, "{source}");
+    }
+    // A refusal must agree with the sequence it names and with its own error.
+    let replay: Value =
+        serde_json::from_str(include_str!("fixtures/receipt-rejected-replay-valid.json"))?;
+    for (member, value) in [
+        ("last_consumed_seq", json!(6)),
+        ("last_consumed_seq", Value::Null),
+        ("last_consumed_seq", json!(wire::MAX_NUMBER + 1)),
+        ("error", Value::Null),
+        ("error", json!("busy")),
+        ("error", json!("out-of-order")),
+        ("state", json!("running")),
+        ("safe_point", json!("reconciled")),
+    ] {
+        let mut changed = replay["receipt"].clone();
+        changed[member] = value;
+        assert!(
+            wire::decode_receipt(&serde_json::to_vec(&changed)?).is_none(),
+            "{changed}"
+        );
     }
     Ok(())
 }
@@ -495,26 +548,52 @@ fn receipt_at(
     state: HostState,
     recorded_at: u64,
 ) -> TestResult<String> {
-    let mut receipt = Receipt {
-        contract: wire::CONTRACT.into(),
-        command_id: envelope.command_id.clone(),
-        host_id: envelope.host_id.clone(),
-        node_id: envelope.node_id.clone(),
-        seq: envelope.seq,
-        request_digest: wire::request_digest(envelope)?,
-        status,
-        state,
-        safe_point: wire::SafePoint::Reconciled,
-        error,
-        audit_id: "audit-test".into(),
-        impact: (),
-        recorded_at,
-        signer_key_id: "test-supervisor".into(),
-        signature: String::new(),
-    };
+    sign_receipt(
+        Receipt {
+            contract: wire::CONTRACT.into(),
+            command_id: envelope.command_id.clone(),
+            host_id: envelope.host_id.clone(),
+            node_id: envelope.node_id.clone(),
+            seq: envelope.seq,
+            request_digest: wire::request_digest(envelope)?,
+            status,
+            state,
+            safe_point: wire::SafePoint::Reconciled,
+            error,
+            audit_id: "audit-test".into(),
+            impact: (),
+            last_consumed_seq: None,
+            recorded_at,
+            signer_key_id: "test-supervisor".into(),
+            signature: String::new(),
+        },
+        seed,
+    )
+}
+
+fn sign_receipt(mut receipt: Receipt, seed: u8) -> TestResult<String> {
     let signature = SigningKey::from_bytes(&[seed; 32]).sign(&wire::signed_bytes(&receipt)?);
     receipt.signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
     Ok(serde_json::to_string(&receipt)?)
+}
+
+/// The host's refusal before admission: nothing ran, `last` is what it consumed.
+fn refusal(envelope: &Envelope, error: HostError, last: u64) -> TestResult<String> {
+    let (mut receipt, _) = wire::decode_receipt(
+        receipt(
+            envelope,
+            ReceiptStatus::Failed,
+            Some(error),
+            SUPERVISOR_SEED,
+        )?
+        .as_bytes(),
+    )
+    .ok_or("receipt")?;
+    receipt.status = ReceiptStatus::Rejected;
+    receipt.state = HostState::Unknown;
+    receipt.safe_point = wire::SafePoint::BeforeEffect;
+    receipt.last_consumed_seq = Some(last);
+    sign_receipt(receipt, SUPERVISOR_SEED)
 }
 
 #[tokio::test]
@@ -639,23 +718,18 @@ async fn expiry_withdrawal_and_rejection_keep_the_sequence_honest() -> TestResul
     let settings = ready(&config)?;
     let admin = db.account(true).await?;
 
-    // A rejected command consumes nothing; `replay` proves consumption.
-    for (error, next) in [(HostError::Busy, 1), (HostError::Replay, 2)] {
+    // A refused command consumes nothing; the refusal names what the host consumed.
+    for (error, next) in [(HostError::Expired, 1), (HostError::Replay, 2)] {
         db.request(settings, admin, STATUS, None).await?;
         let envelope = db.collect(settings).await?;
         assert_eq!(envelope.seq, 1);
-        let rejected = receipt(
-            &envelope,
-            ReceiptStatus::Rejected,
-            Some(error),
-            SUPERVISOR_SEED,
-        )?;
+        let rejected = refusal(&envelope, error, next - 1)?;
         store::receive(&db.pool, settings, rejected.as_bytes()).await?;
         let consumed: i64 =
             sqlx::query_scalar("SELECT consumed_seq FROM admin_host_lifecycle_hosts")
                 .fetch_one(&db.pool)
                 .await?;
-        assert_eq!(consumed + 1, next);
+        assert_eq!(consumed + 1, i64::try_from(next)?);
     }
 
     db.step_up(admin).await?;
@@ -1033,12 +1107,7 @@ async fn a_withdrawn_envelope_is_offered_again_and_its_receipt_closes_the_next()
     let next = db.collect(settings).await?;
     assert_eq!(next.seq, open.seq + 1);
     // The closed command's receipt is still recorded and touches nothing else.
-    let refused = receipt(
-        &open,
-        ReceiptStatus::Rejected,
-        Some(HostError::Replay),
-        SUPERVISOR_SEED,
-    )?;
+    let refused = refusal(&open, HostError::Replay, open.seq)?;
     store::receive(&db.pool, settings, refused.as_bytes()).await?;
     assert_eq!(db.state_of(&next).await?, "pending");
     db.close().await
@@ -1057,12 +1126,7 @@ async fn a_replay_of_the_withdrawn_command_leaves_the_next_one_open() -> TestRes
     let open: Envelope = serde_json::from_str(&second)?;
     db.lapse().await?;
 
-    let refused = receipt(
-        &withdrawn,
-        ReceiptStatus::Rejected,
-        Some(HostError::Replay),
-        SUPERVISOR_SEED,
-    )?;
+    let refused = refusal(&withdrawn, HostError::Replay, withdrawn.seq)?;
     store::receive(&db.pool, settings, refused.as_bytes()).await?;
     assert_eq!(db.consumed().await?, i64::try_from(withdrawn.seq)?);
     // The host may have executed the open command, so its receipt is still asked for.
@@ -1086,12 +1150,7 @@ async fn the_next_commands_receipt_may_arrive_before_the_withdrawn_one() -> Test
     let withdrawn: Envelope = serde_json::from_str(&first)?;
     let open: Envelope = serde_json::from_str(&second)?;
 
-    let refused = receipt(
-        &open,
-        ReceiptStatus::Rejected,
-        Some(HostError::Replay),
-        SUPERVISOR_SEED,
-    )?;
+    let refused = refusal(&open, HostError::Replay, open.seq)?;
     store::receive(&db.pool, settings, refused.as_bytes()).await?;
     assert_eq!(db.consumed().await?, i64::try_from(withdrawn.seq)?);
     let done = receipt(&withdrawn, ReceiptStatus::Succeeded, None, SUPERVISOR_SEED)?;
@@ -1102,6 +1161,69 @@ async fn the_next_commands_receipt_may_arrive_before_the_withdrawn_one() -> Test
     assert_eq!(db.audit_count("admin.host.command.withdrawn").await?, 1);
     db.request(settings, admin, STATUS, None).await?;
     assert_eq!(db.collect(settings).await?.seq, open.seq + 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn one_refusal_restores_a_lost_sequence_and_never_lowers_it() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    db.request(settings, admin, STATUS, None).await?;
+    let envelope = db.collect(settings).await?;
+    let done = receipt(&envelope, ReceiptStatus::Succeeded, None, SUPERVISOR_SEED)?;
+    store::receive(&db.pool, settings, done.as_bytes()).await?;
+    db.request(settings, admin, STATUS, None).await?;
+    let envelope = db.collect(settings).await?;
+    assert_eq!(envelope.seq, 2);
+    // The host is far ahead, as after a Platform restore.
+    let refused = refusal(&envelope, HostError::Replay, 40)?;
+    store::receive(&db.pool, settings, refused.as_bytes()).await?;
+    assert_eq!(db.state_of(&envelope).await?, "final");
+    assert_eq!(db.consumed().await?, 40);
+    // A refusal does not hide the state the host reported before it.
+    let overview = store::overview(&db.pool, &settings.host_id).await?;
+    assert_eq!(
+        overview.observed.map(|(state, _)| state).as_deref(),
+        Some("running")
+    );
+
+    db.request(settings, admin, STATUS, None).await?;
+    let envelope = db.collect(settings).await?;
+    assert_eq!(envelope.seq, 41);
+    let refused = refusal(&envelope, HostError::OutOfOrder, 7)?;
+    store::receive(&db.pool, settings, refused.as_bytes()).await?;
+    assert_eq!(db.consumed().await?, 40);
+    db.close().await
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_withdrawn_start_allows_the_next_start() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    db.step_up(admin).await?;
+    db.request(settings, admin, START, Some("node-test"))
+        .await?;
+    let start = db.collect(settings).await?;
+    db.lapse().await?;
+    db.withdraw(settings, admin, &start.command_id).await?;
+    assert!(matches!(
+        db.request(settings, admin, START, Some("node-test")).await,
+        Err(Error::Unresolved)
+    ));
+    // The refusal is final: the host never admits these bytes.
+    let refused = refusal(&start, HostError::Expired, start.seq - 1)?;
+    store::receive(&db.pool, settings, refused.as_bytes()).await?;
+    db.request(settings, admin, START, Some("node-test"))
+        .await?;
+    assert_eq!(db.collect(settings).await?.seq, start.seq);
     db.close().await
 }
 

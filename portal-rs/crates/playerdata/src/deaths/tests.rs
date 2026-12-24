@@ -19,6 +19,7 @@ fn record(family: Family) -> Record {
             lost_items: vec![Loss {
                 loss_index: 0,
                 item_key: "item/example".into(),
+                item_definition_revision: "r1".into(),
                 quantity: 1,
             }],
             recap_state: "UNAVAILABLE".into(),
@@ -140,6 +141,7 @@ fn refuses_unproven_actions_losses_and_blessings() {
         .map(|loss_index| Loss {
             loss_index,
             item_key: "item/example".into(),
+            item_definition_revision: "r1".into(),
             quantity: 65535,
         })
         .collect();
@@ -149,6 +151,14 @@ fn refuses_unproven_actions_losses_and_blessings() {
     };
     d.lost_items[0].quantity = 0;
     assert!(r.validate().is_err());
+    for revision in ["", "r 1", &"r".repeat(129)] {
+        let Some(Payload::Death(d)) = r.payload.as_mut() else {
+            unreachable!()
+        };
+        d.lost_items[0].quantity = 1;
+        d.lost_items[0].item_definition_revision = revision.into();
+        assert!(r.validate().is_err(), "{revision}");
+    }
 }
 #[test]
 fn pvp_and_skull_are_game_assigned() {

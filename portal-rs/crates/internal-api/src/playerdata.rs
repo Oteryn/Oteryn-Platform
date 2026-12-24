@@ -468,11 +468,12 @@ fn progress_payload(scope: &Scope, entity: &str, p: &Value) -> Result<()> {
             require(sets[1].iter().all(|x| sets[0].contains(x)))?;
             let mut last = None;
             for t in progress_array(get(p, "lost_items")?, 0, 256)? {
-                fields(t, "loss_index item_key quantity")?;
+                fields(t, "loss_index item_key item_definition_revision quantity")?;
                 let n = num(t, "loss_index", 0, 255)?;
                 require(last.is_none_or(|l| l < n))?;
                 last = Some(n);
                 progress_key(s(t, "item_key")?, 512)?;
+                revision(t, "item_definition_revision")?;
                 num(t, "quantity", 1, 65535)?;
             }
             require(s(p, "recap_state")? == "UNAVAILABLE")?;

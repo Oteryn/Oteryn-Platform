@@ -66,7 +66,13 @@ old at signing.
 ## `POST /internal/v1/host-commands/receipts`
 
 Request: the signed `HostReceipt` unchanged, at most 65536 bytes. Every member
-of the ADM-03 schema is present; `impact` is `null`.
+of the ADM-03 schema is present; `impact` is `null`. `last_consumed_seq` is
+present on every `rejected` receipt and on no other.
+
+A `rejected` receipt answers a command that the supervisor authenticated but
+refused before admission. Its state is `unknown`, its safe point is
+`before-effect` and its error is not a retryable one. It is final: the host never
+admits the same bytes later, and the next attempt is a new command.
 
 Only final statuses are accepted: `succeeded`, `failed`, `rejected`,
 `cancelled`. Identity is `(host_id, command_id)`.
@@ -82,17 +88,20 @@ A receipt that arrives after `expires_at`, or after the command was withdrawn,
 is still recorded. If it shows that the host executed the command, another one
 still open with the same number can only be refused: the Platform withdraws it in
 the same transaction and audits it. Its own receipt is still accepted later. A
-`replay` rejection does not say which command took the number, so it leaves the
-other command open.
+refusal does not say which command took a number, so it leaves the other command
+open.
 
 The page reports the host state only from a receipt whose `recorded_at` is recent
-and at most 30 seconds ahead of both the current time and the time it arrived.
+and at most 30 seconds ahead of both the current time and the time it arrived. A
+`rejected` receipt observes nothing and does not replace an earlier report.
 
 ## Sequence and unknown outcomes
 
-The Platform signs the last consumed sequence plus one. `succeeded`, `failed`,
-`cancelled` and a `rejected` receipt with `replay` mark the sequence consumed;
-other rejections do not.
+The Platform signs the last consumed sequence plus one. `succeeded`, `failed` and
+`cancelled` mark the command's sequence consumed. A `rejected` receipt consumes
+nothing; its `last_consumed_seq` is what the host has consumed, so one refusal is
+enough to catch up after a Platform restore. The Platform keeps the highest value
+it has seen and never goes back: a late receipt can only name an older one.
 
 After `expires_at` without a receipt the command stays open and is shown as
 waiting for the host's answer. A host command may run for up to 330 seconds, so
@@ -105,13 +114,12 @@ withdrawn command the host did execute is reconciled as described under
 
 ## Open points
 
-- A refusal before admission (for example `expired`, `replay` or
-  `out-of-order`) carries no receipt today, because only the supervisor holds
-  the receipt key and it signs none for it. Game should sign these refusals as
-  `rejected` receipts. Until then staff must withdraw such a command, and if the
-  host did consume a sequence whose receipt is permanently lost (the supervisor
-  no longer holds it either), the Platform cannot learn it and later commands
-  stay unanswered.
-- ADM-03 defines no way to read the supervisor's last consumed sequence. After a
-  Platform restore each `replay` rejection advances the Platform by one only.
-- No receipt test vector or receipt test key is published.
+- The supervisor sends no receipt for a refusal that is not final or not
+  provable: a retryable error, a command that is not valid yet, an idempotency
+  conflict, a refusal before or at the signature check or by policy, local trust
+  or target, and any refusal while it holds 256 unexpired ones. Such a command
+  stays open until staff withdraw it.
+- The consumed number never goes back. A host that lost its own state, for example
+  after a reinstall, refuses every later command as `out-of-order` until an
+  operator restores its state or resets the Platform's number for that host.
+- Game has not built the relay process that calls these routes.

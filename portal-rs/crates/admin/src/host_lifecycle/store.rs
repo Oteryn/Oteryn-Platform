@@ -519,29 +519,32 @@ pub async fn receive(pool: &PgPool, settings: &Settings, bytes: &[u8]) -> Result
         .bind(&receipt.command_id)
         .execute(&mut *tx)
         .await?;
-    // A rejected command consumes no sequence, except that `replay` proves the
-    // host has already consumed this one.
-    if receipt.status != ReceiptStatus::Rejected || receipt.error == Some(HostError::Replay) {
-        sqlx::query(
-            "UPDATE admin_host_lifecycle_hosts SET consumed_seq=GREATEST(consumed_seq,$2)
-              WHERE host_id=$1",
-        )
-        .bind(&receipt.host_id)
-        .bind(seq)
-        .execute(&mut *tx)
-        .await?;
-        // When the host executed this command, another one still open at its number
-        // can only be refused. A `replay` does not say which command took the
-        // number, so the open one stays and is still offered. The receipt's own
+    // A refusal consumes no sequence but names the last one the host consumed. A
+    // refusal that arrives late names an older one, so the number never goes back.
+    let consumed = match receipt.last_consumed_seq {
+        Some(last) => i64::try_from(last).map_err(|_| Error::Malformed)?,
+        None => seq,
+    };
+    sqlx::query(
+        "UPDATE admin_host_lifecycle_hosts SET consumed_seq=GREATEST(consumed_seq,$2)
+          WHERE host_id=$1",
+    )
+    .bind(&receipt.host_id)
+    .bind(consumed)
+    .execute(&mut *tx)
+    .await?;
+    if receipt.status != ReceiptStatus::Rejected {
+        // The host executed this command, so another one still open at its number
+        // can only be refused. A refusal does not say which command took a number,
+        // so it leaves the open one, which is still offered. The receipt's own
         // command is already final.
         let stranded: Vec<String> = sqlx::query_scalar(
             "UPDATE admin_host_lifecycle_commands SET state='withdrawn'
-              WHERE host_id=$1 AND state='pending' AND seq<=$2 AND $3
+              WHERE host_id=$1 AND state='pending' AND seq<=$2
              RETURNING command_id",
         )
         .bind(&receipt.host_id)
         .bind(seq)
-        .bind(receipt.status != ReceiptStatus::Rejected)
         .fetch_all(&mut *tx)
         .await?;
         for command_id in stranded {
@@ -562,6 +565,7 @@ pub async fn receive(pool: &PgPool, settings: &Settings, bytes: &[u8]) -> Result
         &receipt.command_id,
         json!({
             "host_id": receipt.host_id,
+            "last_consumed_seq": receipt.last_consumed_seq,
             "status": receipt.status.as_str(),
             "state": receipt.state.as_str(),
             "error": receipt.error.map(HostError::as_str),
@@ -603,10 +607,11 @@ pub async fn overview(pool: &PgPool, host_id: &str) -> Result<Overview, Error> {
     expire(&mut tx, host_id, at).await?;
     // Out-of-range times are dropped before the limit, so that one receipt with
     // a future time cannot hide the reports that follow it. A time ahead of the
-    // receipt's own arrival stays wrong after the clock catches up with it.
+    // receipt's own arrival stays wrong after the clock catches up with it. A
+    // refusal observes nothing, so it does not replace an earlier report.
     let observed: Option<(String, i64)> = sqlx::query_as(
         "SELECT state,recorded_at FROM admin_host_lifecycle_receipts
-          WHERE host_id=$1 AND recorded_at BETWEEN $2 AND $3
+          WHERE host_id=$1 AND status<>'rejected' AND recorded_at BETWEEN $2 AND $3
             AND recorded_at<=received_at+$4
           ORDER BY recorded_at DESC,received_at DESC LIMIT 1",
     )

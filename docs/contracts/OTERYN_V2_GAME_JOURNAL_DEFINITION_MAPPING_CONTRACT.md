@@ -209,6 +209,14 @@ Verified against Game `29eb08d3` with no drift: the item family is `Item` (the G
 10. `death_recap` losses require a revision; without one the reference fails closed. (The `lost_item_ids` binding is re-verified on the Game side.)
 11. Depot `town_id` is unresolved until Game exports a town table. (Re-verified on the Game side.)
 
+### 7.2 Game row verification (2026-12-24)
+
+Read by the Game session from its code at `b16fc3ac9c07a451cc67bed7912d441668a4ff47` (a branch, not merged). The families stay 503 until the conditions below hold.
+
+- **Q1, confirmed for items, creatures and NPCs.** `content_key` is the Game identity key unchanged and the revision is `data.definition_revision`. A key or revision that does not fit the wire form, or an ambiguous key, is left out and that capability becomes `partial`; hidden identities are never exported. Spells are renamed on export, but no journal family refers to a spell. Only the pre-production and testing exports carry entities; the production export has every capability `unsupported`.
+- **Q10, confirmed with a condition.** `item_key` is the lost instance's production key as it was at death. An instance can change its definition later, so Game takes family, key and revision from the item audit of the death transaction. G-11 revision 5 adds the revision to the loss; `(item_key, item_definition_revision)` then resolves as an item (§5.1).
+- **Q11, confirmed.** `town_id` is the town id of the World map. The table of ids and names is `tools/content-schema/area-authoring/samples/crystal-world-towns-00ce02a5.json` in the Game repository (35 towns; depots exist for 24). It is not in the catalogue export, so depots stay unresolved until Game exports it or Platform pins that file by its SHA-256.
+
 ## 8. Fixture
 
 `docs/contracts/fixtures/game-journal-definition-mapping-v1/mapping.json` holds a small sample per family, built only from keys and revisions present at Game `29eb08d3`, plus negative cases that must not resolve. Its README names the repository, SHA, paths and the SHA-256 of each source file read. The fixture is a mapping sample, not a catalogue snapshot and not a wire golden.
