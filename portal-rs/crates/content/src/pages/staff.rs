@@ -510,6 +510,7 @@ async fn preview(
         preview_notice: preview::notice(&lang),
         unpublished_notice: String::new(),
         faq_label: String::new(),
+        faq: None,
         lang,
         tickets_label: String::new(),
         password_label: String::new(),

@@ -7,9 +7,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use url::Url;
+mod faq;
 pub mod legal;
 mod staff;
 #[cfg(test)]
@@ -103,7 +103,14 @@ struct Page {
     tickets_label: String,
     password_label: String,
     faq_label: String,
+    faq: Option<faq::Place>,
 }
+impl Page {
+    fn t(&self, key: &str) -> String {
+        text(&self.lang, key)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct PublicActions {
     login: bool,
@@ -217,7 +224,7 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
                 &format!("/{lang}/faq"),
                 get(
                     move |State(state): State<PublicPages>, Query(query)| async move {
-                        faq_index(&state.pool, lang, query).await
+                        faq::index(&state, lang, query).await
                     },
                 ),
             )
@@ -273,112 +280,6 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
         origin,
     })
     .layer(axum::middleware::from_fn(public_headers))
-}
-
-#[derive(Deserialize)]
-struct FaqQuery {
-    #[serde(default)]
-    page: u32,
-}
-
-#[derive(Template)]
-#[template(path = "pages/faq.html", config = "src/pages/askama.toml")]
-struct FaqIndex<'a> {
-    lang: &'a str,
-    title: String,
-    empty: String,
-    previous_label: String,
-    next_label: String,
-    previous: Option<u32>,
-    next: Option<u32>,
-    groups: Vec<FaqGroup>,
-}
-
-struct FaqGroup {
-    heading: String,
-    entries: Vec<(String, String)>,
-}
-
-/// Headings in display order. The query in [`faq_index`] numbers the topics.
-const FAQ_TOPICS: [&str; 7] = [
-    "faq-topic-account",
-    "faq-topic-characters",
-    "faq-topic-bazaar",
-    "faq-topic-payments",
-    "faq-topic-game",
-    "faq-topic-technical",
-    "faq-topic-help",
-];
-
-/// Splits questions sorted by topic into one group per topic.
-fn faq_groups(lang: &str, entries: &[(i32, String, String)]) -> Vec<FaqGroup> {
-    FAQ_TOPICS
-        .iter()
-        .zip(0_i32..)
-        .filter_map(|(heading, topic)| {
-            let entries: Vec<_> = entries
-                .iter()
-                .filter(|entry| entry.0 == topic)
-                .map(|(_, slug, question)| (slug.clone(), question.clone()))
-                .collect();
-            (!entries.is_empty()).then(|| FaqGroup {
-                heading: text(lang, heading),
-                entries,
-            })
-        })
-        .collect()
-}
-
-async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
-    const PAGE_SIZE: u32 = 100;
-    const MAX_PAGE: u32 = 1_000;
-    if query.page > MAX_PAGE {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let result = sqlx::query_as::<_, (i32, String, String)>(
-        "SELECT CASE split_part(p.slug, '-', 2)
-                    WHEN 'account' THEN 0
-                    WHEN 'character' THEN 1
-                    WHEN 'bazaar' THEN 2
-                    WHEN 'coins' THEN 3
-                    WHEN 'premium' THEN 3
-                    WHEN 'game' THEN 4
-                    WHEN 'client' THEN 5
-                    ELSE 6
-                END AS topic, substring(p.slug FROM 5), e.title
-           FROM pages p
-           JOIN editorial_pages e ON e.page_id = p.id
-           JOIN editorial_pages source ON source.page_id = p.id AND source.locale = 'en'
-          WHERE p.slug LIKE 'faq-%' AND e.locale = $1
-            AND e.published_at <= now() AND source.published_at <= now()
-            AND (e.expires_at IS NULL OR now() < e.expires_at)
-            AND (source.expires_at IS NULL OR now() < source.expires_at)
-            AND (e.locale = 'en' OR e.source_revision = source.revision)
-          ORDER BY topic, p.slug LIMIT $2 OFFSET $3",
-    )
-    .bind(lang)
-    .bind(i64::from(PAGE_SIZE + 1))
-    .bind(i64::from(query.page) * i64::from(PAGE_SIZE))
-    .fetch_all(pool)
-    .await;
-    let Ok(mut entries) = result else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    if query.page != 0 && entries.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let more = entries.len() > PAGE_SIZE as usize && query.page < MAX_PAGE;
-    entries.truncate(PAGE_SIZE as usize);
-    oteryn_web::render(&FaqIndex {
-        lang,
-        title: text(lang, "faq-title"),
-        empty: text(lang, "faq-empty"),
-        previous_label: text(lang, "faq-previous"),
-        next_label: text(lang, "faq-next"),
-        previous: query.page.checked_sub(1),
-        next: more.then_some(query.page + 1),
-        groups: faq_groups(lang, &entries),
-    })
 }
 
 async fn custom(
@@ -546,6 +447,15 @@ async fn show_page(
             ticket_notice,
         });
     }
+    let faq = match slug.strip_prefix(FAQ_PREFIX) {
+        Some(question) if status == StatusCode::OK => {
+            match faq::place(&state.pool, lang, question, actions.tickets).await {
+                Ok(place) => Some(place),
+                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        }
+        _ => None,
+    };
     let mut response = oteryn_web::render(&Page {
         lang: lang.to_owned(),
         title: match (unpublished, nav_title) {
@@ -568,11 +478,12 @@ async fn show_page(
             "help-password",
             help_links && state.actions.password_reset,
         ),
-        faq_label: if slug.starts_with(FAQ_PREFIX) {
-            text(lang, "faq-back")
-        } else {
-            String::new()
-        },
+        faq_label: fallback_label(
+            lang,
+            "faq-back",
+            slug.starts_with(FAQ_PREFIX) && faq.is_none(),
+        ),
+        faq,
     });
     if response.status() == StatusCode::OK {
         *response.status_mut() = status;
