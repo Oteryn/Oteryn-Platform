@@ -424,14 +424,11 @@ impl Runtime {
             };
             let row = candidate.row;
             let owner = actor == Some(row.owner);
-            let (refused, consent, cancelling): (bool, bool, bool) = sqlx::query_as(
-                "SELECT refusal_code IS NOT NULL,publication_consent,cancel_requested
-                 FROM bazaar_authority_assets WHERE listing_id=$1",
-            )
-            .bind(row.id)
-            .fetch_one(&mut *tx)
-            .await?;
-            let controls = if owner && listing.is_some() {
+            let refused = candidate.refused;
+            let cancelling = candidate.cancelling;
+            let consent = candidate.publication_consent == Some(true);
+            let controls = if owner && listing.is_some() && candidate.publication_consent.is_some()
+            {
                 ListingControls::read(&mut tx, &row).await?
             } else {
                 ListingControls::default()
@@ -534,11 +531,12 @@ impl Runtime {
             };
             let mut snapshot = None;
             let mut publication = None;
-            let (quantity, unusual_price) = if row.kind == Kind::Item {
-                item_pricing(&mut tx, &row).await?
-            } else {
-                (0, false)
-            };
+            let (quantity, unusual_price) =
+                if row.kind == Kind::Item && candidate.publication_consent.is_some() {
+                    item_pricing(&mut tx, &row).await?
+                } else {
+                    (0, false)
+                };
             let name = if visible && row.kind == Kind::Character {
                 use crate::characters::CharacterEvidence;
                 let approved = self
@@ -2340,6 +2338,12 @@ struct Candidate {
     row: Listing,
     created_at: OffsetDateTime,
     #[sqlx(default)]
+    publication_consent: Option<bool>,
+    #[sqlx(default)]
+    refused: bool,
+    #[sqlx(default)]
+    cancelling: bool,
+    #[sqlx(default)]
     payment_buyer: Option<Uuid>,
     #[sqlx(default)]
     payment_deadline: Option<OffsetDateTime>,
@@ -2374,7 +2378,8 @@ async fn candidate_page(
     cursor: Option<(OffsetDateTime, Uuid)>,
 ) -> Result<Vec<Candidate>, Error> {
     Ok(sqlx::query_as(
-        "SELECT l.*,p.buyer AS payment_buyer,p.deadline AS payment_deadline,
+        "SELECT l.*,a.publication_consent,a.refusal_code IS NOT NULL AS refused,
+                COALESCE(a.cancel_requested,false) AS cancelling,p.buyer AS payment_buyer,p.deadline AS payment_deadline,
                 CASE WHEN p.listing_id IS NOT NULL THEN GREATEST(p.price-p.original_reserve,0) END AS payment_due,
                 CASE WHEN p.listing_id IS NOT NULL THEN LEAST(p.price,p.original_reserve) END AS payment_applied,
                 CASE WHEN p.listing_id IS NOT NULL THEN GREATEST(p.original_reserve-p.price,0) END AS payment_released,
@@ -2383,12 +2388,13 @@ async fn candidate_page(
                 l.listing_deposit_waived AS deposit_waived,
                 EXISTS(SELECT 1 FROM wallet_operations w
                        WHERE w.reference_id=l.id AND w.reason='bazaar-listing-deposit-refund') AS deposit_refunded
-         FROM bazaar_listings l JOIN bazaar_authority_assets a ON a.listing_id=l.id
+         FROM bazaar_listings l LEFT JOIN bazaar_authority_assets a ON a.listing_id=l.id
          LEFT JOIN bazaar_auction_payment_windows p ON p.listing_id=l.id
          LEFT JOIN bazaar_auction_annulments n ON n.listing_id=l.id
          LEFT JOIN bazaar_auction_funding_failures f ON f.listing_id=l.id
          LEFT JOIN bazaar_funding_reversals v ON v.listing_id=l.id
          WHERE ($1::uuid IS NULL OR l.id=$1)
+           AND (a.listing_id IS NOT NULL OR (l.kind='item' AND l.owner=$3 AND ($2 OR $1 IS NOT NULL)))
            AND (NOT $2 OR l.owner=$3 OR p.buyer=$3)
            AND ((l.state='active' AND p.listing_id IS NULL) OR l.owner=$3 OR p.buyer=$3 OR f.buyer=$3
                 OR EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=l.id AND s.buyer=$3)

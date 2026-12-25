@@ -146,22 +146,18 @@ impl Cleanup for Worker {
     }
 }
 
-pub(crate) async fn payment_delivery(
-    pool: &PgPool,
-    mail: Uuid,
-) -> Result<(Option<outbox::Transaction<'static, outbox::Postgres>>, bool)> {
-    let listing: Option<Uuid> =
-        outbox::query_scalar("SELECT bazaar_payment_listing FROM email_outbox WHERE id=$1")
-            .bind(mail)
-            .fetch_one(pool)
-            .await?;
-    let Some(listing) = listing else {
-        return Ok((None, true));
-    };
-    let mut tx = pool.begin().await?;
-    oteryn_db::mutation_budget(&mut tx).await?;
-    let open = payment_open(&mut tx, listing, None).await?;
-    Ok((Some(tx), open))
+pub(crate) async fn payment_delivery(pool: &PgPool, mail: Uuid) -> Result<bool> {
+    // A payment may cross dispatch. Release the connection before contacting SMTP.
+    Ok(outbox::query_scalar(
+        "SELECT m.bazaar_payment_listing IS NULL OR EXISTS (
+            SELECT FROM bazaar_open_payment_windows p
+            WHERE p.listing_id=m.bazaar_payment_listing
+              AND p.ends_at<=statement_timestamp() AND statement_timestamp()<p.deadline
+         ) FROM email_outbox m WHERE m.id=$1",
+    )
+    .bind(mail)
+    .fetch_one(pool)
+    .await?)
 }
 
 async fn payment_open(
@@ -169,7 +165,7 @@ async fn payment_open(
     listing: Uuid,
     as_of: Option<OffsetDateTime>,
 ) -> Result<bool> {
-    // Serialize the final eligibility read and dispatch with the payment transaction.
+    // Serialize the scanner’s notification inserts with payment.
     outbox::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
         .bind(listing)
         .fetch_one(&mut **tx)

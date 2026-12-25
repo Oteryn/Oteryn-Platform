@@ -347,3 +347,53 @@ async fn paid_auction_suppresses_queued_payment_mail() -> Result<()> {
     })
     .await
 }
+
+#[derive(Debug)]
+struct PayDuringSend {
+    pool: PgPool,
+    listing: Uuid,
+}
+
+impl crate::EmailSender for PayDuringSend {
+    fn send<'a>(&'a self, _: &'a crate::Email) -> NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            outbox::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR UPDATE NOWAIT")
+                .bind(self.listing)
+                .fetch_one(&mut *tx)
+                .await?;
+            let paid = outbox::query("UPDATE bazaar_listings SET state='awaiting_delivery' WHERE id=$1 AND state='active'")
+                .bind(self.listing).execute(&mut *tx).await?;
+            assert_eq!(paid.rows_affected(), 1);
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn payment_commits_during_mail_dispatch() -> Result<()> {
+    in_database(|pool| async move {
+        let now = OffsetDateTime::now_utc();
+        let buyer = account(&pool, "buyer@example.invalid", "en", None).await?;
+        let seller = account(&pool, "seller@example.invalid", "en", None).await?;
+        let listing = auction(&pool, buyer, seller, now + Duration::from_secs(3600)).await?;
+        let worker = Worker::from_lookup(pool.clone(), |_| Some("true".into()));
+        assert_eq!(worker.scan_at(Some(now)).await?, 2);
+        let service = Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(Recipients(pool.clone())),
+            unsubscribe: Unsubscribe::new(vec![42;32], "https://example.invalid/unsubscribe".into())?,
+        };
+        let jobs = outbox::claim(&pool, 32, 60).await?;
+        assert_eq!(jobs.len(), 2);
+        let sender = PayDuringSend {pool: pool.clone(), listing};
+        for job in jobs {
+            service.deliver(&job, &sender).await?;
+        }
+        let sent: i64 = outbox::query_scalar("SELECT count(*) FROM email_outbox WHERE bazaar_payment_listing=$1 AND delivered_at IS NOT NULL")
+            .bind(listing).fetch_one(&pool).await?;
+        assert_eq!(sent,1);
+        Ok(())
+    }).await
+}

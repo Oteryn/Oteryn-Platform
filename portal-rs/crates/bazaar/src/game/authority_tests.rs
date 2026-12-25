@@ -2766,6 +2766,45 @@ async fn postgres_browser_typed_bans_unknown_states_and_lifted_expired_bids() {
     );
 }
 #[tokio::test]
+async fn postgres_owner_items_without_assets_render_without_unit_prices() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = BrowserFixture::new().await;
+    let owner = uid("11");
+    let cookie = character_sale_session(&db, owner).await;
+    let app = db.runtime.browser_router();
+    let listings: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         SELECT uuidv7(),$1,'item','auction','coins',123,false,state,now()+interval '1 day'
+         FROM unnest(enum_range(NULL::bazaar_state)) AS states(state)
+         RETURNING id",
+    )
+    .bind(owner)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let (status, html) = character_sale_get(&app, "/en/account/bazaar".into(), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(html.contains("10000 Coins each"));
+    let (_, public) = db.get("/en/bazaar").await;
+    assert!(!listings.is_empty());
+    for listing in listings {
+        let marker = format!(r#"data-listing="{listing}""#);
+        let card = html
+            .split_once(&marker)
+            .unwrap()
+            .1
+            .split_once("</article>")
+            .unwrap()
+            .0;
+        assert!(card.contains("123 Coins"));
+        assert!(!card.contains(" each"));
+        assert!(!card.contains("differs by more than 25%"));
+        assert!(!public.contains(&marker));
+    }
+    db.end().await;
+}
+
+#[tokio::test]
 async fn postgres_browser_approved_item_attributes_quantity_and_deadline() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let started = std::time::Instant::now();
