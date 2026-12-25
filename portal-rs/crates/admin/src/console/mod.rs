@@ -60,6 +60,20 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Builds advertised by the current channel owners, keyed by World.
+pub async fn current_world_builds(
+    pool: &PgPool,
+) -> Result<std::collections::HashMap<String, String>, crate::control::Error> {
+    let store = crate::control::Store::new(pool.clone(), crate::control::Config { enabled: true });
+    let mut builds = std::collections::HashMap::new();
+    for agent in store.current_channel_agents(pool).await? {
+        for world in agent.served_worlds {
+            builds.insert(world, agent.build.clone());
+        }
+    }
+    Ok(builds)
+}
+
 fn trusted_navigation(headers: &HeaderMap) -> bool {
     let mut sites = headers.get_all("sec-fetch-site").iter();
     matches!(

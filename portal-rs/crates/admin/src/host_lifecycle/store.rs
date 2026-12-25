@@ -579,6 +579,7 @@ pub async fn receive(pool: &PgPool, settings: &Settings, bytes: &[u8]) -> Result
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct HistoryRow {
+    pub node_id: String,
     pub verb: String,
     pub reason: String,
     pub requester: Uuid,
@@ -599,7 +600,7 @@ pub struct Overview {
     pub history: Vec<HistoryRow>,
 }
 
-pub async fn overview(pool: &PgPool, host_id: &str) -> Result<Overview, Error> {
+pub async fn overview(pool: &PgPool, host_id: &str, node_id: &str) -> Result<Overview, Error> {
     let mut tx = pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
     lock_host(&mut tx, host_id).await?;
@@ -610,15 +611,17 @@ pub async fn overview(pool: &PgPool, host_id: &str) -> Result<Overview, Error> {
     // receipt's own arrival stays wrong after the clock catches up with it. A
     // refusal observes nothing, so it does not replace an earlier report.
     let observed: Option<(String, i64)> = sqlx::query_as(
-        "SELECT state,recorded_at FROM admin_host_lifecycle_receipts
-          WHERE host_id=$1 AND status<>'rejected' AND recorded_at BETWEEN $2 AND $3
+        "SELECT r.state,recorded_at FROM admin_host_lifecycle_receipts r
+           JOIN admin_host_lifecycle_commands c USING(command_id)
+          WHERE r.host_id=$1 AND c.node_id=$5 AND status<>'rejected' AND recorded_at BETWEEN $2 AND $3
             AND recorded_at<=received_at+$4
-          ORDER BY recorded_at DESC,received_at DESC LIMIT 1",
+          ORDER BY recorded_at DESC,received_at DESC,c.seq DESC LIMIT 1",
     )
     .bind(host_id)
     .bind(at - STATE_FRESH_SECONDS)
     .bind(at + CLOCK_SKEW_SECONDS)
     .bind(CLOCK_SKEW_SECONDS)
+    .bind(node_id)
     .fetch_optional(&mut *tx)
     .await?
     .map(|(state, recorded_at): (String, i64)| (state, at.saturating_sub(recorded_at).max(0)));
@@ -635,7 +638,7 @@ pub async fn overview(pool: &PgPool, host_id: &str) -> Result<Overview, Error> {
     .await?;
     // `unanswered` is derived: the lifetime ended and no receipt has come.
     let history = sqlx::query_as(
-        "SELECT c.verb,c.reason,c.requester,
+        "SELECT c.node_id,c.verb,c.reason,c.requester,
                 CASE WHEN c.state='pending' AND c.expires_at<=$2 THEN 'unanswered'
                      ELSE c.state END AS state,
                 c.requested_at,r.status,r.error

@@ -845,6 +845,22 @@ impl Page {
             },
         }
     }
+    fn policy_result(
+        &mut self,
+        result: Result<Option<PolicySnapshot>, Error>,
+        manages_roles: bool,
+    ) -> Result<Option<PolicySnapshot>, Error> {
+        match result {
+            Err(Error::Waiting) => {
+                self.waiting.push("policy");
+                Ok(None)
+            }
+            Err(Error::Unavailable | Error::Read(..)) if manages_roles => Ok(None),
+            Err(Error::Read(error, _)) => Err(Error::Read(error, self.lang)),
+            other => other,
+        }
+    }
+
     pub fn show_approvals(&mut self) {
         self.approvals = Some(tr(self.lang, "approvals"));
     }
@@ -979,13 +995,7 @@ pub(crate) async fn page<B: Backend>(
     let policy = if backend.permitted(actor, "game.ops.read").await
         && backend.advertised("admin.policy.get").await
     {
-        match backend.policy(actor).await {
-            Err(Error::Waiting) => {
-                page.waiting.push("policy");
-                None
-            }
-            other => other?,
-        }
+        page.policy_result(backend.policy(actor).await, manages_roles)?
     } else {
         None
     };
@@ -1189,4 +1199,28 @@ fn game_freshness_renders_unavailable_for_missing_snapshot() -> Result<(), askam
     assert!(html.contains(&format!("Partial · Observed at {observed_at}")));
     assert!(!html.contains("<p>0</p>"));
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn policy_errors_follow_page_language_and_role_access() {
+    for lang in ["pl", "en"] {
+        let mut page = Page::new(lang, "access");
+        assert!(matches!(
+            page.policy_result(Err(Error::Unavailable), true),
+            Ok(None)
+        ));
+        assert!(matches!(
+            page.policy_result(Err(Error::Unavailable), false),
+            Err(Error::Unavailable)
+        ));
+        let error = Error::Read(super::GameReadError::InvalidTarget, "en");
+        assert!(
+            matches!(page.policy_result(Err(error), false), Err(Error::Read(_, actual)) if actual == lang)
+        );
+        assert!(matches!(
+            page.policy_result(Err(Error::Denied), true),
+            Err(Error::Denied)
+        ));
+    }
 }

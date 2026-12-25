@@ -3617,3 +3617,93 @@ async fn catalog_read_forms_dispatch_and_render_signed_results()
     oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_policy_completed_during_admission_is_rendered()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let fixture = stored_console_fixture().await?;
+    let reads = reads_router(&fixture.pool, fixture.actor, &fixture.channel);
+    let path = "/admin/console/access?lang=en";
+    browser_get(&reads, &fixture.cookie, path).await?;
+    let request = poll(&fixture.internal).await?.pop().ok_or_else(missing)?;
+    assert_eq!(request.operation, "admin.policy.get");
+    let mut holder = fixture.pool.begin().await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(fixture.actor)
+        .execute(&mut *holder)
+        .await?;
+    let reconcile = async {
+        // Wait for admission to reach its account lock after the first lookup.
+        loop {
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *holder)
+                .await?;
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity
+                 WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *holder)
+            .await?;
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let policy = json!({"operations":[{
+            "operation":"world.list",
+            "min_risk_class":"R0",
+            "allowed_permissions":["game.world.read"],
+            "worlds":["world-a"]
+        }]});
+        answer(&fixture.internal, &fixture.agent_key, request, policy).await?;
+        holder.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (html, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::try_join!(browser_get(&reads, &fixture.cookie, path), reconcile)
+    })
+    .await??;
+    assert!(html.contains("world.list · R0"));
+    assert!(poll(&fixture.internal).await?.is_empty());
+    fixture.pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&fixture.root, &fixture.schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_access_keeps_roles_when_policy_is_unavailable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let mut fixture = stored_console_fixture().await?;
+    // The live agent advertises policy but admission has no signer.
+    fixture.channel.signer = None;
+    let reads = reads_router(&fixture.pool, fixture.actor, &fixture.channel);
+    for lang in ["en", "pl"] {
+        let path = format!("/admin/console/access?lang={lang}");
+        let html = browser_get(&reads, &fixture.cookie, &path).await?;
+        assert!(html.contains(&format!("<h2>{}</h2>", access::tr(lang, "roles"))));
+        assert!(html.contains(&access::tr(lang, "unavailable")));
+    }
+    let views: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.viewed'
+        AND target='access' AND after @> jsonb_build_object('platform',true,'policy',false)",
+    )
+    .bind(fixture.actor)
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_eq!(views, 2);
+    sqlx::query(
+        "DELETE FROM role_permissions WHERE permission='admin.roles.manage' AND role_id IN
+        (SELECT role_id FROM account_roles WHERE account_id=$1)",
+    )
+    .bind(fixture.actor)
+    .execute(&fixture.pool)
+    .await?;
+    let response =
+        browser_response(&reads, &fixture.cookie, "/admin/console/access?lang=pl").await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    fixture.pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&fixture.root, &fixture.schema).await?;
+    Ok(())
+}
