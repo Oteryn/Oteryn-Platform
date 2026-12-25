@@ -1536,8 +1536,9 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         // Only undecided records change: an earlier refusal stays a refusal.
         let shown = sqlx::query(
             "INSERT INTO world_visibility(kind,key,allowed)
-             SELECT kind,key,true FROM world_entities
-             WHERE version_id=$1 AND kind=$2 AND publishable
+             SELECT e.kind,e.key,true FROM world_entities e
+             WHERE e.version_id=$1 AND e.kind=$2 AND e.publishable
+               AND NOT EXISTS (SELECT FROM world_visibility v WHERE v.kind=e.kind AND v.key=e.key)
              ON CONFLICT(kind,key) DO NOTHING",
         )
         .bind(form.version)

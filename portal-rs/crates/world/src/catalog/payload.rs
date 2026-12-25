@@ -16,8 +16,10 @@ pub(super) fn validate(snapshot: &Snapshot, entities: &BTreeMap<&str, &str>) -> 
     if snapshot.content_profile_id != PROFILE {
         return Ok(());
     }
-    if snapshot.authority_epoch != "preproduction-unallocated"
-        || !states_every_capability(snapshot)
+    if !matches!(
+        snapshot.authority_epoch.as_str(),
+        "preproduction-unallocated" | super::TESTING_EPOCH
+    ) || !states_every_capability(snapshot)
         || !snapshot.tombstones.is_empty()
     {
         return Err(Error::InvalidInput);
