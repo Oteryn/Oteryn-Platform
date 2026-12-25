@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="{{ locale.0 }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ locale.text("statement") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-stack">
+  <a href="/{{ locale.0 }}/panel/payments">{{ locale.text("payments") }}</a>
+  <h1>{{ locale.text("statement") }}</h1>
+  <form class="op-card op-stack" method="get">
+    <label>{{ locale.text("statement-from") }} <input class="op-input" type="date" name="from" required value="{{ range.from }}"></label>
+    <label>{{ locale.text("statement-to") }} <input class="op-input" type="date" name="to" required value="{{ range.to }}"></label>
+    <label>{{ locale.text("statement-kind") }}
+      <select class="op-input" name="kind">
+      {% for (key, name) in kinds %}
+        <option value="{{ key }}"{% if *key == range.kind %} selected{% endif %}>{{ name }}</option>
+      {% endfor %}
+      </select>
+    </label>
+    <div class="op-row">
+      <button class="op-button" type="submit">{{ locale.text("statement-filter") }}</button>
+      <button class="op-button op-button--secondary" type="submit" name="csv" value="true">{{ locale.text("statement-download") }}</button>
+    </div>
+  </form>
+  {% for row in rows %}
+  <article class="op-card op-stack">
+    <h2>{{ row.kind }}</h2>
+    <dl>
+      <dt>{{ locale.text("date") }}</dt><dd>{{ row.date }}</dd>
+      <dt>{{ locale.text("statement-reference") }}</dt><dd><small>{{ row.reference }}</small></dd>
+      {% if !row.amount.is_empty() %}
+      <dt>{{ locale.text("statement-payment") }}</dt><dd>{{ row.amount }}</dd>
+      <dt>{{ locale.text("status") }}</dt><dd>{{ row.status }}</dd>
+      {% if !row.credit.is_empty() %}<dt>{{ locale.text("sandbox-coins") }}</dt><dd>{{ row.credit }}</dd>{% endif %}
+      {% else %}
+      <dt>{{ locale.text("statement-change") }}</dt><dd>{{ row.available }}</dd>
+      <dt>{{ locale.text("statement-reserved") }}</dt><dd>{{ row.reserved }}</dd>
+      {% endif %}
+      {% if let Some(order) = row.order %}
+      <dt>{{ locale.text("order") }}</dt><dd>{% if order_links %}<a href="/{{ locale.0 }}/account/store-orders/{{ order }}">{{ order }}</a>{% else %}{{ order }}{% endif %}</dd>
+      {% endif %}
+    </dl>
+    {% if let Some(receipt) = row.receipt %}
+    <a href="/{{ locale.0 }}/panel/payments/receipts/{{ receipt }}">{{ locale.text("receipt") }}</a>
+    {% endif %}
+  </article>
+  {% else %}<p>{{ locale.text("statement-empty") }}</p>{% endfor %}
+  {% if let Some(cursor) = next %}
+  <a rel="next" href="?from={{ range.from }}&amp;to={{ range.to }}&amp;kind={{ range.kind }}&amp;before={{ cursor }}">{{ locale.text("next") }}</a>
+  {% endif %}
+</main>
+</body>
+</html>

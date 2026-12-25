@@ -2074,6 +2074,27 @@ mod tests {
                 450
             )
         );
+        let (payer_op, seller_op): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT r.id,a.debit_operation_id FROM coin_purchase_reversals r
+             JOIN bazaar_chargeback_allocations a ON a.reversal_id=r.id WHERE r.order_id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&pool)
+        .await?;
+        let keys = [payer_op, seller_op, Uuid::nil()];
+        let payer_names = oteryn_store::web::history_view::adjustments(&pool, payer, &keys).await?;
+        let seller_names =
+            oteryn_store::web::history_view::adjustments(&pool, seller, &keys).await?;
+        assert_eq!(payer_names.len(), usize::from(payer_debit > 0));
+        assert_eq!(
+            payer_names.get(&payer_op).map(String::as_str),
+            (payer_debit > 0).then_some("payment_reversal")
+        );
+        assert_eq!(seller_names.len(), 1);
+        assert_eq!(
+            seller_names.get(&seller_op).map(String::as_str),
+            Some("seller_reversal")
+        );
         assert_eq!(ledger.balance(payer).await?.available, 0);
         assert_eq!(ledger.balance(seller).await?.available, 0);
         let reversed = service.order(payer, order.request_id).await?;

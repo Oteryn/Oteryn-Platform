@@ -31,14 +31,14 @@
 | [MONEY-29](#money-29-player-payment-and-receipt-detail) | Player payment and receipt detail | important | M | No | Yes, tax and billing requirements |
 | [MONEY-30](#money-30-player-payment-alerts-and-support) | Player payment alerts and support | important | M | No | Yes, refund policy and communications |
 | [MONEY-31](#money-31-staff-payment-exception-queue) | Staff payment exception queue | important | M | No | Yes, role and cases |
-| [MONEY-32](#money-32-filtered-player-money-history-and-export) | Filtered player money history and export | nice-to-have | M | No | No |
+| [MONEY-32](#money-32-filtered-player-money-history-and-export) | Filtered player money history and export · **DONE** ([implementation](../../crates/payments/src/account/statement.rs)) | nice-to-have | M | No | No |
 | [MONEY-33](#money-33-provider-and-game-activation-test-gaps) | Provider and Game activation test gaps | blocker-for-launch | L | Yes | Yes, release approval |
-| [MONEY-34](#money-34-reversal-and-debt-history-labels) | Reversal and debt history labels | important | S | No | No |
+| [MONEY-34](#money-34-reversal-and-debt-history-labels) | Reversal and debt history labels · **DONE** ([implementation](../../crates/store/src/web_history.rs)) | important | S | No | No |
 | [MONEY-35](#money-35-store-restore-and-reversal-contract-drift) | Store restore and reversal contract drift | important | S | Yes, amend shared contract | No |
 | [MONEY-36](#money-36-payment-readme-drift) | Payment README drift | important | S | No | No |
 | [MONEY-37](#money-37-reversal-migrations-break-clean-install-and-upgrade) | Reversal migrations break clean install and upgrade · **DONE** on `093f215b18e781deb160bc413dd69891746990c3` ([PostgreSQL 18.6 evidence](#money-37-reversal-migrations-break-clean-install-and-upgrade)) | blocker-for-launch | S | No | No |
 | [MONEY-38](#money-38-browser-transfer-recovery-guard) | Browser transfer recovery guard<br>DONE 194a38c0 ([locked guard and proof](../../crates/wallet/src/ledger.rs#L229), [shared deadline](../../crates/wallet/src/outgoing.rs#L39), [browser refusal](../../crates/store/src/web.rs#L989), [proof PG case](../../crates/wallet/src/op_auth.rs#L464), [deadline PG case](../../crates/wallet/tests/debt.rs#L834)) | blocker-for-launch | M | No | No |
-| [MONEY-39](#money-39-browser-held-payment-recovery) | Browser held payment recovery | important | M | No | No |
+| [MONEY-39](#money-39-browser-held-payment-recovery) | Browser held payment recovery · **DONE** ([implementation](../../crates/payments/src/account.rs)) | important | M | No | No |
 | [MONEY-40](#money-40-premium-grant-product-validation) | Premium grant product validation | important | S | For catalogue qualification | No |
 | [MONEY-41](#money-41-premium-renewal-and-provider-managed-subscriptions) | Premium renewal and provider-managed subscriptions | nice-to-have | L | No | Yes, subscription model |
 | [MONEY-42](#money-42-store-maturity-rollback-classification-and-regression) | Store maturity rollback classification and regression · DONE 1d77ce2be7f348999ad5cf7ab46d78b79f3b1a1e (`crates/store/src/purchase_repository.rs:350`, `crates/store/src/web.rs:711`, `crates/payments/src/coin_store.rs:852`, `crates/store/src/purchase_tests.rs:2446`) | blocker-for-launch | M | No | No |
@@ -241,9 +241,9 @@ PostgreSQL 18.6 tests use mocked Stripe responses for matching, missing records 
 
 ### MONEY-32 Filtered player money history and export
 
-**Evidence.** `portal-rs/crates/payments/src/account.rs:348` returns an offset page filtered only by owner; `portal-rs/crates/store/src/web_history.rs:41` enriches wallet entries with fulfilment details. The pages have independent paging and lack date, kind or status filters, cross-links from a wallet credit to its payment, and a self-serve money statement download. `rg -n 'csv|export|statement' portal-rs/crates/{wallet,store,payments}/src` finds no commerce statement route.
+**DONE.** The signed-in owner can open one statement from Payments or Shop history when `PANEL_PREMIUM_PAYMENTS` is enabled. It includes payments and each individual wallet entry, with matching receipt and store order references. The default period is the last 30 UTC dates including today. Both endpoints of a date range are inclusive, up to 366 days. The type filter and date range apply before paging by timestamp, ID and source. CSV includes all matching rows or asks the player to narrow the filters above 1,000 results.
 
-**Implementation.** Own stable cursor/filter semantics and authorized CSV export in `portal-rs/crates/{wallet,store,payments}/src/`, with readable order/receipt joins in the account templates. Limit range and rows, preserve all ledger entries, safely encode export cells and ensure pagination, malformed filters and account privacy are tested.
+`postgres_statement_owner_filters_cursor_and_concurrent_export` covers account isolation, tied timestamps, a concurrent download, invalid input and the export bound. `statement_filters_and_cells` covers the date and CSV rules.
 
 ### MONEY-33 Provider and Game activation test gaps
 
@@ -253,9 +253,9 @@ PostgreSQL 18.6 tests use mocked Stripe responses for matching, missing records 
 
 ### MONEY-34 Reversal and debt history labels
 
-**Evidence.** `portal-rs/crates/store/src/purchase_repository.rs:563` identifies a provider clawback only when a reversal's outcome is `debited`. A payer debit with a shortfall is recorded as `held` by `portal-rs/crates/payments/src/coin_store.rs:1623`, so that debit can project as `OPERATOR_ADJUSTMENT`. `portal-rs/crates/store/src/web_history.rs:101` renders top-ups, debt settlement and several reversal types under the generic operation label. The Game history test at `purchase_tests.rs:2042` covers a fully debited package reversal; it does not cover the partial Wallet recovery with debt.
+**DONE.** Shop history and the statement name each wallet kind in English and Polish. Payer and Bazaar seller debits match the recorded operation, account and recovered amount, including partial recovery. Debt repayments keep their separate wallet rows. The existing Game reader in `crates/store/src/purchase_repository.rs` already checks positive debits regardless of the outcome. Its wire values are unchanged.
 
-**Implementation.** Own history classification in `portal-rs/crates/store/src/{purchase_repository,web_history}.rs` using the exact immutable payment, reversal and debt bindings. Preserve legacy wire enums and expose richer labels and references on browser/v2 projections. Add PG cases for zero, partial and full recovery and seller liability, including ordinary staff adjustments and malformed lookup inputs as controls.
+`wallet_history_names` covers the translations. The payment tests for partial recovery and for full recovery with zero and nonzero payer debits also check the browser classification.
 
 ### MONEY-35 Store restore and reversal contract drift
 
@@ -281,9 +281,9 @@ PostgreSQL 18.6 tests use mocked Stripe responses for matching, missing records 
 
 ### MONEY-39 Browser held payment recovery
 
-**Evidence.** `portal-rs/crates/payments/src/coin_http.rs:212` exposes local held-credit reconciliation to the native bearer flow. `:307` only handles pay/fail in the hosted page. `portal-rs/crates/payments/templates/coin/checkout.html:20` shows a review message with no recovery action. `portal-rs/crates/payments/src/account.rs:354` projects the payment intent state, so a verified capture can show succeeded without showing the order's held credit state. A browser test-bank job can also end in the dead-letter path at `portal-rs/bin/oteryn-portal/src/wallet_topup.rs:37`; the refund reconciler at `portal-rs/crates/admin/src/commerce/reconcile.rs:45` targets refund jobs exclusively.
+**DONE.** Payment history, receipts and statements distinguish a successful payment from coins still pending, held for review or added to the wallet. Held orders link back to the matching checkout when available. The two coin pages explain the hold. The existing session and CSRF retry in `crates/payments/src/coin_http.rs` and staff requeue in `crates/admin/src/commerce/topup_recovery.rs` retain their existing authorization, evidence checks and replay behavior.
 
-**Implementation.** Own payer-scoped payment-to-order/Wallet status joins and a browser session/CSRF retry in `portal-rs/crates/payments/src/{account,coin_http,coin_store}.rs` and the checkout template. Add a permitted staff recovery operation for dead credits that verifies the capture, entitlement to credit, capacity and the original operation key before replaying the same job. Exercise success after a hold clears, refusal for an outstanding dispute or wrong payer, and malformed requests.
+`postgres_round_three_sandbox_checkout_retries_held_credit_with_owner_and_csrf` checks the owner view before and after recovery. `postgres_statement_browser_credit_and_receipt` covers pending and held browser credits.
 
 ### MONEY-40 Premium grant product validation
 

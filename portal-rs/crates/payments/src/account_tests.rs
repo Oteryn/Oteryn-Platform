@@ -47,6 +47,7 @@ async fn anonymous_redirects_and_default_flag_hides_routes() -> TestResult {
     for path in [
         "/en/panel/premium",
         "/en/panel/payments?page=bad",
+        "/en/panel/payments/statement?csv=true",
         "/en/panel/payments/receipts/bad",
     ] {
         let response = router(pool.clone(), Flags::default())
@@ -96,6 +97,8 @@ async fn refund_checkout_link_preserves_locale() -> TestResult {
             date: "2026-01-01".into(),
             receipt: None,
             payment: None,
+            credit: None,
+            held_checkout: None,
             refund_checkout: Some(format!("{path}?lang={lang}")),
         });
         let html = page.render()?;
@@ -813,4 +816,169 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
         false,
     );
     pool.finish().await
+}
+
+async fn statement_session(
+    pool: &PgPool,
+    account: Uuid,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let session = cookie(pool, account).await?;
+    sqlx::query(
+        "UPDATE web_sessions s SET authorization_generation=a.native_security_generation
+        FROM accounts a WHERE a.id=s.account_id AND a.id=$1",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    Ok(session)
+}
+
+#[tokio::test]
+async fn postgres_statement_owner_filters_cursor_and_concurrent_export() -> TestResult {
+    let db = database().await?.ok_or("database required")?;
+    let owner = Uuid::now_v7();
+    let session = statement_session(&db, owner).await?;
+    let stranger = Uuid::now_v7();
+    let other = statement_session(&db, stranger).await?;
+    let (foreign, _) = seed(&db, stranger).await?;
+    let (intent, receipt) = seed(&db, owner).await?;
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(owner)
+        .execute(&*db)
+        .await?;
+    sqlx::query(
+        "WITH ops AS (
+           INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+           SELECT CASE WHEN n=1 THEN $2 ELSE uuidv7() END,
+                  CASE WHEN n=1 THEN 'top_up' ELSE 'adjustment' END,$1,25,$1,
+                  CASE WHEN n=1 THEN 'wallet-top-up:'||$2::uuid::text ELSE 'coin-purchase-reversal' END
+           FROM generate_series(1,21) n RETURNING id
+         )
+         INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+         SELECT uuidv7(),id,$1,25,0 FROM ops"
+    ).bind(owner).bind(intent).execute(&*db).await?;
+    let path = "/en/panel/payments/statement";
+    let first = request(&db, &session, path).await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()[header::CACHE_CONTROL], "private, no-store");
+    let first = String::from_utf8(to_bytes(first.into_body(), 65536).await?.to_vec())?;
+    assert_eq!(first.matches("<article").count(), 20);
+    let cursor = first
+        .split_once("before=")
+        .ok_or("next")?
+        .1
+        .split('"')
+        .next()
+        .ok_or("cursor")?;
+    let (recent, _) = seed(&db, owner).await?;
+    let next = request(&db, &session, &format!("{path}?before={cursor}")).await?;
+    let next = String::from_utf8(to_bytes(next.into_body(), 65536).await?.to_vec())?;
+    assert_eq!(next.matches("<article").count(), 2);
+    assert!(!next.contains(&recent.to_string()));
+    let both = format!("{first}{next}");
+    assert!(!both.contains(&foreign.to_string()));
+    assert_eq!(
+        both.matches(&format!("/payments/receipts/{receipt}"))
+            .count(),
+        2
+    );
+    assert!(both.contains("Coins added"));
+    assert!(both.contains("Balance adjustment"));
+    let export = format!("{path}?kind=top_up&csv=true");
+    let (left, right) = tokio::try_join!(
+        request(&db, &session, &export),
+        request(&db, &session, &export)
+    )?;
+    assert_eq!(left.status(), StatusCode::OK);
+    assert_eq!(
+        left.headers()[header::CONTENT_TYPE],
+        "text/csv; charset=utf-8"
+    );
+    let csv = to_bytes(left.into_body(), 65536).await?;
+    assert_eq!(csv, to_bytes(right.into_body(), 65536).await?);
+    let csv = std::str::from_utf8(&csv)?;
+    assert_eq!(csv.lines().count(), 2);
+    assert!(csv.contains(&receipt.to_string()));
+    assert!(!csv.contains(&foreign.to_string()));
+    for (cookie, query) in [
+        (&other, "kind=top_up"),
+        (&session, "from=2000-01-01&to=2000-01-01"),
+    ] {
+        let response = request(&db, cookie, &format!("{path}?{query}&csv=true")).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            std::str::from_utf8(&to_bytes(response.into_body(), 65536).await?)?
+                .lines()
+                .count(),
+            1
+        );
+    }
+    for query in [
+        "kind=unknown",
+        "account_id=1",
+        "before=bad",
+        "csv=true&csv=false",
+        "from=2024-01-01&to=2026-01-01",
+    ] {
+        assert_eq!(
+            request(&db, &session, &format!("{path}?{query}"))
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+        SELECT uuidv7(),$1,'test',n::text,10,'PLN','pending' FROM generate_series(1,1000) n")
+        .bind(owner).execute(&*db).await?;
+    assert_eq!(
+        request(&db, &session, &format!("{path}?csv=true"))
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    sqlx::query("UPDATE web_sessions SET authorization_generation=NULL WHERE account_id=$1")
+        .bind(owner)
+        .execute(&*db)
+        .await?;
+    assert_eq!(
+        request(&db, &session, &export).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    db.finish().await
+}
+
+#[tokio::test]
+async fn postgres_statement_browser_credit_and_receipt() -> TestResult {
+    let db = database().await?.ok_or("database required")?;
+    let owner = Uuid::now_v7();
+    let session = statement_session(&db, owner).await?;
+    let (intent, invoice) = seed(&db, owner).await?;
+    sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id)
+                 VALUES(uuidv7(),$1,'coins',25,1234,'PLN',$2)").bind(owner).bind(intent).execute(&*db).await?;
+    let path = format!("/en/panel/payments/receipts/{invoice}");
+    for (state, expected) in [
+        ("pending", "Waiting for coins"),
+        ("dead", "Coins are on hold"),
+    ] {
+        sqlx::query(
+            "INSERT INTO outbox(kind,payload,idempotency_key,state)
+                     VALUES('wallet.top_up',jsonb_build_object('intent_id',$1::text),$1,$2)
+                     ON CONFLICT(kind,idempotency_key) DO UPDATE SET state=excluded.state",
+        )
+        .bind(intent.to_string())
+        .bind(state)
+        .execute(&*db)
+        .await?;
+        for url in [
+            path.as_str(),
+            "/en/panel/payments",
+            "/en/panel/payments/statement?csv=true",
+        ] {
+            let response = request(&db, &session, url).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let text = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(text.contains("Paid") && text.contains(expected));
+        }
+    }
+    db.finish().await
 }
