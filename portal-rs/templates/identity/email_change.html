@@ -48,6 +48,7 @@
     <h2>{{ change.title }}</h2>
     <p>{{ change.email }}</p>
     <p>{{ change.status }}</p>
+    <p>{% if lang == "pl" %}Termin{% else %}Deadline{% endif %}: {{ change.deadline }} UTC</p>
     {% call manage_form("cancel", change.id, cancel) %}{% endcall %}
   </section>
   {% endfor %}

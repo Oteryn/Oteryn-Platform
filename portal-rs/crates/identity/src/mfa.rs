@@ -127,6 +127,46 @@ impl std::fmt::Debug for ManagementResult {
     }
 }
 
+async fn queue_code_notice(tx: &mut Tx<'_>, id: AccountId) -> Result<(), sqlx::Error> {
+    let (recipient, locale): (String, String) =
+        sqlx::query_as("SELECT email,coalesce(mail_locale,locale) FROM accounts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let (subject, body) = if locale == "pl" {
+        (
+            "Nowe kody zapasowe",
+            "Na Twoim koncie utworzono nowe kody zapasowe. Poprzednie kody już nie działają.",
+        )
+    } else {
+        (
+            "New backup codes",
+            "New backup codes were created for your account. Your previous codes no longer work.",
+        )
+    };
+    sqlx::query(
+        "INSERT INTO notifications(account_id,category,subject,body) VALUES($1,'security',$2,$3)",
+    )
+    .bind(id)
+    .bind(subject)
+    .bind(body)
+    .execute(&mut **tx)
+    .await?;
+    let mail: Uuid = sqlx::query_scalar("INSERT INTO email_outbox(account_id,category,recipient,subject,text_body,html_body) VALUES($1,'security',$2,$3,$4,$5) RETURNING id")
+        .bind(id).bind(recipient).bind(subject).bind(body).bind(format!("<p>{body}</p>"))
+        .fetch_one(&mut **tx).await?;
+    oteryn_db::outbox::enqueue(
+        tx,
+        oteryn_notify::EMAIL_JOB,
+        &serde_json::Value::String(mail.to_string()).to_string(),
+        &mail.to_string(),
+        sqlx::types::time::OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    Ok(())
+}
+
 impl Mfa {
     pub fn pool(&self) -> PgPool {
         self.pool.clone()
@@ -590,6 +630,7 @@ impl Mfa {
             }
             ManagementAction::RotateCodes => {
                 let codes = Self::new_codes(&mut tx, id).await?;
+                queue_code_notice(&mut tx, id).await?;
                 (ManagementResult::Codes(codes), "mfa.recovery_codes_rotated")
             }
         };
@@ -1107,6 +1148,14 @@ impl Mfa {
         id: AccountId,
         grant: &str,
     ) -> Result<bool, sqlx::Error> {
+        Self::current_grant(tx, id, grant).await
+    }
+
+    async fn current_grant(
+        tx: &mut Tx<'_>,
+        id: AccountId,
+        grant: &str,
+    ) -> Result<bool, sqlx::Error> {
         let valid = Self::valid(tx, grant, "grant")
             .await?
             .is_some_and(|v| v.0 == id);
@@ -1208,6 +1257,21 @@ impl Mfa {
     /// Safe identifiers only; bearer material is never listed.
     pub async fn devices(&self, id: AccountId) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar("SELECT encode(COALESCE(parent_hash,token_hash),'hex') FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND expires_at>clock_timestamp() ORDER BY created_at DESC,token_hash LIMIT 50").bind(id).fetch_all(&self.pool).await
+    }
+
+    pub async fn remembered_browser_dates(
+        pool: &PgPool,
+        id: AccountId,
+        grant: &str,
+    ) -> Result<Option<Vec<String>>, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        if !Self::current_grant(&mut tx, id, grant).await? {
+            return Ok(None);
+        }
+        let rows = sqlx::query_scalar("SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI') FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND expires_at>clock_timestamp() ORDER BY created_at DESC,token_hash LIMIT 50")
+            .bind(id).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(rows))
     }
     pub async fn remove_device(
         &self,

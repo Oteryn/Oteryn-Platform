@@ -3642,6 +3642,11 @@ async fn postgres_enrolled_owner_replaces_recovery_codes_in_both_locales()
             .body(axum::body::Body::from(body))
     };
     for (step, lang) in ["en", "pl"].into_iter().enumerate() {
+        sqlx::query("UPDATE accounts SET mail_locale=$2 WHERE id=$1")
+            .bind(id)
+            .bind(lang)
+            .execute(&db.pool)
+            .await?;
         // The owner signs in with a saved recovery code and replaces the set.
         let page = app
             .clone()
@@ -3739,6 +3744,11 @@ async fn postgres_enrolled_owner_replaces_recovery_codes_in_both_locales()
     .bind(id)
     .fetch_one(&db.pool)
     .await?;
+    let notices: Vec<String> = sqlx::query_scalar(
+        "SELECT e.subject FROM email_outbox e JOIN outbox o ON o.kind='notify.email' AND o.payload=to_jsonb(e.id::text)
+         WHERE e.account_id=$1 AND e.category='security' AND e.subject IN ('New backup codes','Nowe kody zapasowe') ORDER BY e.subject",
+    ).bind(id).fetch_all(&db.pool).await?;
+    assert_eq!(notices, ["New backup codes", "Nowe kody zapasowe"]);
     assert_eq!(audits, 2);
     db.close().await
 }
