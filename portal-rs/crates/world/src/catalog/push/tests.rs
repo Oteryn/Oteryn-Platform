@@ -517,6 +517,119 @@ fn the_testing_epoch_is_refused_in_production_and_unstated_environments() {
     assert!(crate::catalog::epoch_admitted("native-epoch-1", false));
 }
 
+fn testing_public_content(revision: char) -> Fixture {
+    let mut source = catalog_fixture::supported_source();
+    source["authority_epoch"] = "testing-1".into();
+    source["source_revision"] = revision.to_string().repeat(40).into();
+    source["content_profile_id"] = "oteryn:profile.public-content-view-v1".into();
+    source["required_capabilities"] = json!(["spell", "town"]);
+    let mut support = Vec::new();
+    let mut completeness = Vec::new();
+    for name in crate::catalog::CAPABILITIES {
+        let present = matches!(name, "spell" | "town");
+        support.push(
+            json!({"capability_id":name,"support":if present {"supported"} else {"unsupported"}}),
+        );
+        completeness
+            .push(json!({"capability_id":name,"state":if present {"complete"} else {"unknown"}}));
+    }
+    source["capability_manifest"] = support.into();
+    source["completeness_manifest"] = completeness.into();
+    source["entities"] = json!([
+        {"type":"spell","capability_id":"spell","content_key":"oteryn:spell.light_healing",
+         "data":{"payload_revision":1,"definition_revision":"definition-r1","name":"Light Healing",
+           "carrier":"instant","words":"exura","vocations":["druid"],"level":8,"soul":0,
+           "cooldown_ms":1000,"premium":false,"wheel_unlock":false,
+           "groups":[{"group":"healing","cooldown_ms":1000}]}},
+        {"type":"town","capability_id":"town","content_key":"oteryn:town.newhaven",
+         "data":{"payload_revision":1,"definition_revision":"definition-r1","town_id":1,"name":"Newhaven"}}
+    ]);
+    catalog_fixture::emit(source)
+}
+
+#[test]
+fn testing_public_content_verifies_towns_and_spells() {
+    let artifact = testing_public_content('a');
+    let source = pinned(&artifact);
+    let mut provenance = Provenance {
+        source_revision: &source.fence.source_revision,
+        authority_epoch: &source.fence.authority_epoch,
+        ruleset_id: &source.fence.ruleset_id,
+        content_profile_id: &source.fence.content_profile_id,
+        snapshot_id: None,
+        non_production: true,
+    };
+    let verify = |scope: &Provenance<'_>| {
+        verify_provenance(&artifact.bytes, artifact.sha256().as_bytes(), scope)
+    };
+    verify(&provenance).unwrap();
+    provenance.non_production = false;
+    assert_eq!(verify(&provenance).unwrap_err(), Error::ProvenanceConflict);
+}
+
+#[tokio::test]
+async fn testing_public_content_projects_both_kinds_and_rechecks_retained_bytes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let artifact = testing_public_content('a');
+    let mut entries = publishers("testing-1");
+    entries[0]["content_profile_id"] = artifact.text("content_profile_id").into();
+    let mut config = values();
+    config.insert(PUBLISHERS, entries.to_string());
+    let settings = load(&config).unwrap().unwrap();
+    let store = CatalogStore::published_by_push(db.pool.clone(), settings.primary_scope().clone());
+    let app = router(db.pool.clone(), settings.clone()).unwrap();
+    let declared = declared(&artifact, &[PRIMARY], 100);
+    let (status, bytes) = call(
+        &app,
+        request(SAN, &declared, Body::from(artifact.bytes.clone())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
+        "activated"
+    );
+    let (version, kinds) = store.active_kinds().await.unwrap().unwrap();
+    assert_eq!(kinds, ["Spell", "Town"]);
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM world_entities WHERE version_id=$1 ORDER BY kind")
+            .bind(version)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, kinds);
+    let expected = if crate::catalog::epoch_admitted_here("testing-1") {
+        Ok(())
+    } else {
+        Err(Error::ProvenanceConflict)
+    };
+    assert_eq!(
+        crate::catalog::refresh::read_source(&db.pool, &pinned(&artifact), true)
+            .await
+            .map(|_| ()),
+        expected
+    );
+    let newer = testing_public_content('b');
+    assert_eq!(
+        db.push(&settings, &newer, &[PRIMARY], 101).await,
+        Ok(Outcome::Activated)
+    );
+    let source = pinned_source(&db.pool).await.unwrap().unwrap();
+    let target = CatalogStore::rollback_target(&db.pool, &source, version)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.snapshot_id, artifact.text("snapshot_id"));
+    assert_eq!(
+        CatalogStore::validate_retained(&db.pool, &target.snapshot_id).await,
+        expected
+    );
+    db.close().await;
+}
+
 fn testing_epoch_artifact() -> Fixture {
     let mut source = catalog_fixture::supported_source();
     source["authority_epoch"] = "testing-1".into();

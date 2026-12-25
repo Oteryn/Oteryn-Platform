@@ -173,6 +173,19 @@ struct NodeRef<'a> {
 }
 
 impl NodeRef<'_> {
+    // Dispatch can supply a World for a node-only selection.
+    fn admitted(self, target: &control::Target) -> Option<NodeRef<'_>> {
+        let at = NodeRef {
+            world: target.world_id.as_deref(),
+            node: target.node_id.as_deref()?,
+        };
+        (self.node == at.node
+            && self.world.is_none_or(|world| Some(world) == at.world)
+            && target.character_id.is_none()
+            && target.account_ref.is_none())
+        .then_some(at)
+    }
+
     fn target(self) -> control::Target {
         control::Target {
             world_id: self.world.map(str::to_owned),
@@ -180,6 +193,15 @@ impl NodeRef<'_> {
             ..Default::default()
         }
     }
+}
+
+async fn series_target(
+    channel: &StoredChannel,
+    actor: CheckContext,
+    id: Uuid,
+) -> Option<control::Target> {
+    let request = channel.store.get(id).await.ok()??;
+    (request.actor == actor.account && request.operation == SERIES).then_some(request.target.0)
 }
 
 fn selection_url(lang: &str, at: NodeRef<'_>, request: Option<Uuid>) -> Result<String, Error> {
@@ -378,6 +400,14 @@ async fn page<P: Permissions>(
             world: selection.world.as_deref(),
             node,
         };
+        let admitted = match selection.request {
+            Some(id) => series_target(&console.channel, actor, id).await,
+            None => None,
+        };
+        let scope = admitted.as_ref().and_then(|target| at.admitted(target));
+        let series_request = selection.request.filter(|_| scope.is_some());
+        let at = scope.unwrap_or(at);
+        page.world = at.world.map(str::to_owned);
         let target = at.target();
         let live = console
             .channel
@@ -426,7 +456,7 @@ async fn page<P: Permissions>(
                     &console.pool,
                     actor,
                     result.request_id,
-                    node,
+                    at,
                     result.observed_at.into(),
                 )
                 .await?;
@@ -436,23 +466,6 @@ async fn page<P: Permissions>(
 
         let now = OffsetDateTime::now_utc();
         let mut series_metric = None;
-        let mut series_request = None;
-        if let Some(id) = selection.request
-            && console
-                .channel
-                .store
-                .get(id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|request| {
-                    request.actor == actor.account
-                        && request.operation == SERIES
-                        && request.target.0 == target
-                })
-        {
-            series_request = Some(id);
-        }
         let series_at = if !selection.unavailable
             && let Some(id) = series_request
         {
@@ -473,7 +486,7 @@ async fn page<P: Permissions>(
             }) = receipt
                 && let Some((metric, points)) = scoped_series(at, &answered, &params, &value)
             {
-                record_observation(&console.pool, actor, id, node, completed).await?;
+                record_observation(&console.pool, actor, id, at, completed).await?;
                 page.apply_series(metric, points, completed, OffsetDateTime::now_utc());
                 series_metric = Some(metric.to_owned());
                 Some(completed)
@@ -483,7 +496,7 @@ async fn page<P: Permissions>(
         } else {
             None
         };
-        let last_observation = last_verified(&console.pool, actor, node, None).await;
+        let last_observation = last_verified(&console.pool, actor, at, None).await;
 
         (page.fields, page.updated) = resources(
             lang,
@@ -503,7 +516,7 @@ async fn page<P: Permissions>(
         if page.series_updated.is_none()
             && let Some(id) = series_request
         {
-            page.series_updated = last_verified(&console.pool, actor, node, Some(id))
+            page.series_updated = last_verified(&console.pool, actor, at, Some(id))
                 .await
                 .and_then(|at| at.format(&Rfc3339).ok());
         }
@@ -519,7 +532,7 @@ async fn record_observation(
     pool: &PgPool,
     actor: CheckContext,
     request: Uuid,
-    node: &str,
+    at: NodeRef<'_>,
     verified_at: OffsetDateTime,
 ) -> Result<(), Error> {
     record_console_view(
@@ -527,7 +540,7 @@ async fn record_observation(
         actor,
         request,
         OBSERVATION,
-        json!({"node": node, "verified_at": verified_at.unix_timestamp()}),
+        json!({"node": at.node, "world": at.world, "verified_at": verified_at.unix_timestamp()}),
     )
     .await
     .map_err(|_| Error::Unavailable)
@@ -536,18 +549,20 @@ async fn record_observation(
 async fn last_verified(
     pool: &PgPool,
     actor: CheckContext,
-    node: &str,
+    at: NodeRef<'_>,
     request: Option<Uuid>,
 ) -> Option<OffsetDateTime> {
     let stamp: Option<i64> = sqlx::query_scalar(
         "SELECT max((after->>'verified_at')::bigint) FROM audit_log
          WHERE actor=$1 AND action='console.viewed' AND target=$2 AND after->>'node'=$3
+           AND (after->>'world') IS NOT DISTINCT FROM $5::text
            AND ($4::uuid IS NULL OR request_id=$4)",
     )
     .bind(actor.account)
     .bind(OBSERVATION)
-    .bind(node)
+    .bind(at.node)
     .bind(request)
+    .bind(at.world)
     .fetch_one(pool)
     .await
     .ok()?;
@@ -609,7 +624,13 @@ async fn submit<P: Permissions>(
         )
         .await;
     let url = match result {
-        Ok(request) => selection_url(&form.lang, at, Some(request))?,
+        Ok(request) => {
+            let target = series_target(&console.channel, actor, request)
+                .await
+                .ok_or(Error::Unavailable)?;
+            let admitted = at.admitted(&target).ok_or(Error::Unavailable)?;
+            selection_url(&form.lang, admitted, Some(request))?
+        }
         Err(Error::Unavailable) => {
             format!("{}&unavailable=true", selection_url(&form.lang, at, None)?)
         }

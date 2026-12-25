@@ -388,7 +388,7 @@ pub(crate) async fn publish_artifact(
         let (snapshot, artifact_sha256) =
             verify_provenance(&artifact, digest.as_bytes(), &provenance)?;
         Ok::<_, Error>(Candidate {
-            snapshot,
+            snapshot: snapshot.into(),
             artifact,
             artifact_sha256,
         })
