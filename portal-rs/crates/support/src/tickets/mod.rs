@@ -483,8 +483,19 @@ impl Tickets {
     }
     pub async fn list(&self, account: Uuid, staff: bool, page: u32) -> Result<Vec<Ticket>> {
         self.enabled()?;
-        sqlx::query_as("SELECT * FROM tickets WHERE ($1 OR account_id=$2) ORDER BY last_message_at DESC,id DESC LIMIT 20 OFFSET $3")
-            .bind(staff).bind(account).bind(i64::from(page)*20).fetch_all(&self.pool).await.map_err(Into::into)
+        let query = if staff {
+            sqlx::query_as("SELECT * FROM tickets
+                ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+                         staff_wait_since ASC NULLS LAST,created_at,id LIMIT 20 OFFSET $1")
+        } else {
+            sqlx::query_as(
+                "SELECT * FROM tickets WHERE account_id=$2
+                ORDER BY last_message_at DESC,id DESC LIMIT 20 OFFSET $1",
+            )
+        };
+        let query = query.bind(i64::from(page) * 20);
+        let query = if staff { query } else { query.bind(account) };
+        query.fetch_all(&self.pool).await.map_err(Into::into)
     }
     pub async fn show(
         &self,
