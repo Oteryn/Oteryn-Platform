@@ -697,6 +697,7 @@ host-step-up-code = Authenticator code
 host-step-up-confirm = Confirm your identity
 host-history = Command history
 host-history-empty = No commands yet.
+host-history-node = Node
 host-history-time = Requested
 host-history-action = Action
 host-history-requester = Requester

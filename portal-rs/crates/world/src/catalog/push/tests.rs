@@ -454,6 +454,24 @@ async fn deployments_order_publications_and_move_the_wiki() {
     assert_eq!(statuses[0].build, Some("c".repeat(40)));
     assert_eq!(statuses[2].publisher_id.as_deref(), Some("two"));
     assert_eq!(statuses[2].build, None);
+    // A recently replaced owner still has a fresh heartbeat.
+    sqlx::query(
+        "INSERT INTO admin_control_agents(agent_id,build,catalog_digest,advertised_operations,
+        served_worlds,served_nodes,owner_epoch)
+        SELECT 'replacement',$1,catalog_digest,advertised_operations,served_worlds,served_nodes,2
+        FROM admin_control_agents WHERE agent_id='node'",
+    )
+    .bind("c".repeat(40))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE admin_control_agents SET build=$1 WHERE agent_id='node'")
+        .bind("b".repeat(40))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let replaced = world_statuses(&db.pool, &settings).await.unwrap();
+    assert_eq!(replaced[0].build, Some("c".repeat(40)));
     db.close().await;
 }
 
@@ -793,4 +811,61 @@ async fn only_unused_older_candidates_are_dropped() {
         assert_eq!(found.into_iter().collect::<BTreeSet<_>>(), kept, "{table}");
     }
     db.close().await;
+}
+
+#[tokio::test]
+async fn primary_declaration_checks_epoch_after_staging() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    for rollback in [false, true] {
+        let Some(db) = Database::open().await else {
+            return;
+        };
+        let mut settings = settings();
+        let a = fixture('a');
+        if rollback {
+            let earlier = fixture('b');
+            assert_eq!(
+                db.push(&settings, &earlier, &[PRIMARY], 10).await,
+                Ok(Outcome::Activated)
+            );
+            assert_eq!(
+                db.push(&settings, &fixture('c'), &[PRIMARY], 20).await,
+                Ok(Outcome::Activated)
+            );
+            sqlx::query(
+                "UPDATE world_catalog_publication
+                 SET snapshot_id=$1,rollback_selected=true,rollback_token=uuidv7() WHERE singleton",
+            )
+            .bind(earlier.text("snapshot_id"))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        // Commit retirement between the initial check and the publication lock.
+        sqlx::raw_sql(
+            "CREATE FUNCTION retire_staged_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO world_catalog_retired_epochs(authority_epoch) VALUES(NEW.authority_epoch);
+            RETURN NEW;
+        END; $$;
+        CREATE TRIGGER retire_staged AFTER INSERT ON world_catalog_candidates
+        FOR EACH ROW EXECUTE FUNCTION retire_staged_epoch()",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        settings.publication = rollback;
+        assert_eq!(
+            db.push(&settings, &a, &[PRIMARY], 100).await,
+            Err(Error::ProvenanceConflict)
+        );
+        let sequence: Option<i64> =
+            sqlx::query_scalar("SELECT sequence FROM world_content_deployments WHERE world_id=$1")
+                .bind(id(PRIMARY))
+                .fetch_optional(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(sequence, rollback.then_some(20));
+        db.close().await;
+    }
 }

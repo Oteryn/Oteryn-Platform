@@ -356,6 +356,22 @@ async fn prune_candidates(db: &PgPool) -> Result<()> {
     tx.commit().await.map_err(|_| Error::Unavailable)
 }
 
+async fn check_epoch<'e>(db: impl PgExecutor<'e>, primary: bool, epoch: &str) -> Result<()> {
+    if primary {
+        let retired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_epochs WHERE authority_epoch=$1)",
+        )
+        .bind(epoch)
+        .fetch_one(db)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if retired {
+            return Err(Error::ProvenanceConflict);
+        }
+    }
+    Ok(())
+}
+
 /// Verify the bytes against the publisher's fence, record what its worlds run and,
 /// for the primary world, move the wiki. A refusal stores nothing. A selected
 /// staff rollback always wins. Returns the outcome and the snapshot id.
@@ -399,18 +415,7 @@ pub(crate) async fn publish_artifact(
     let primary = declared.worlds.contains(&settings.primary);
     // A record-only push never activates, so a world whose server is on an epoch
     // that the primary world left can still report what it runs.
-    if primary {
-        let retired: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM world_catalog_retired_epochs WHERE authority_epoch=$1)",
-        )
-        .bind(&publisher.scope.authority_epoch)
-        .fetch_one(db)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-        if retired {
-            return Err(Error::ProvenanceConflict);
-        }
-    }
+    check_epoch(db, primary, &publisher.scope.authority_epoch).await?;
     let before = standing(db, declared, &id).await?;
     if before == Standing::Superseded {
         return Ok((Outcome::Superseded, id));
@@ -439,6 +444,7 @@ pub(crate) async fn publish_artifact(
     let cut = review::cut(&mut *tx, true)
         .await
         .map_err(|_| Error::Unavailable)?;
+    check_epoch(&mut *tx, primary, &publisher.scope.authority_epoch).await?;
     let locked = standing(&mut *tx, declared, &id).await?;
     if locked == Standing::Superseded {
         return Ok((Outcome::Superseded, id));
@@ -531,6 +537,7 @@ pub(crate) struct WorldStatus {
     pub publisher_id: Option<String>,
     pub published: Option<String>,
     pub wiki: Option<String>,
+    #[sqlx(skip)]
     pub build: Option<String>,
 }
 
@@ -548,8 +555,7 @@ pub(crate) async fn world_statuses(
                 .map(move |world| (*world, publisher.publisher_id.clone()))
         })
         .unzip();
-    // Connected means the same 30 seconds as the admin control panel.
-    sqlx::query_as(
+    let mut statuses: Vec<WorldStatus> = sqlx::query_as(
         "WITH configured AS (
              SELECT * FROM unnest($1::uuid[],$2::text[]) AS c(world_id,publisher_id)
          ), worlds AS (
@@ -561,15 +567,21 @@ pub(crate) async fn world_statuses(
          )
          SELECT w.world_id, w.publisher_id, w.published,
                 (SELECT c.source_revision FROM world_catalog_publication p
-                 JOIN world_catalog_candidates c USING(snapshot_id) WHERE p.singleton) AS wiki,
-                (SELECT string_agg(DISTINCT a.build, ', ') FROM admin_control_agents a
-                 WHERE w.world_id::text=ANY(a.served_worlds)
-                   AND a.last_seen_at>clock_timestamp()-interval '30 seconds'
-                   AND a.last_seen_at<=clock_timestamp()) AS build
+                 JOIN world_catalog_candidates c USING(snapshot_id) WHERE p.singleton) AS wiki
          FROM worlds w ORDER BY w.world_id",
     )
     .bind(worlds)
     .bind(publishers)
     .fetch_all(db)
-    .await
+    .await?;
+    let builds = oteryn_admin::console::current_world_builds(db)
+        .await
+        .map_err(|error| match error {
+            oteryn_admin::control::Error::Storage(source) => source,
+            other => sqlx::Error::Protocol(other.to_string()),
+        })?;
+    for status in &mut statuses {
+        status.build = builds.get(&status.world_id.to_string()).cloned();
+    }
+    Ok(statuses)
 }
