@@ -32,9 +32,9 @@
 | [ADMIN-28](#admin-28) | Permanent sanction review lacks an ordinary refusal action | important | S | Game no. Owner no. | `portal-rs/crates/support/src/sanctions/store.rs:194`<br>`portal-rs/crates/support/src/sanctions/store.rs:275` |
 | [ADMIN-29](#admin-29) | Disabling an active enforcement profile can drop the revoke handoff | important | M | Game yes for rollback qualification. Owner decides drain policy. | `portal-rs/crates/support/src/sanctions/store.rs:910`<br>`portal-rs/crates/support/src/sanctions/store.rs:942` |
 | [ADMIN-30](#admin-30) | Generic report targets and dispositions are not linked to moderated objects | important | L | Game yes for in-client reporting/evidence. Owner approves handling and retention. | `portal-rs/crates/support/src/reports/web.rs:124`<br>`portal-rs/crates/support/src/reports.rs:83` |
-| [ADMIN-31](#admin-31) | Ticket triage has no assignment, priority or search | important | M | Game no. Owner decides routing and SLA policy. | `portal-rs/crates/support/src/tickets/mod.rs:48`<br>`portal-rs/crates/support/src/tickets/staff.rs:223` |
+| [ADMIN-31](#admin-31) | Ticket assignment, priority and queue search | Implemented | M | Platform only | `portal-rs/crates/support/src/tickets/staff.rs:460` |
 | [ADMIN-32](#admin-32) | Ticket retention does not cover indefinitely active records | important | M | Game no. Owner sets retention/hold rules. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:319`<br>`portal-rs/crates/support/src/tickets/mod.rs:484` |
-| [ADMIN-33](#admin-33) | Support help and bug reporting have incomplete contextual entry | important | S | Game no. Owner no. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:175`<br>`portal-rs/crates/content/src/pages.rs:263` |
+| [ADMIN-33](#admin-33) | Contextual help and bug reporting | Implemented | S | Platform only | `portal-rs/crates/content/src/pages.rs:465` |
 | [ADMIN-34](#admin-34) | Players lack support case follow-up tools | nice-to-have | M | Game no. Owner sets messaging and satisfaction policy. | `portal-rs/crates/support/src/tickets/page.html:7`<br>`portal-rs/crates/support/src/tickets/web.rs:111` |
 | [ADMIN-35](#admin-35) | Cross-case staff player history is fragmentary | important | M | Game yes if adding Game context. Owner decides data visibility. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:239`<br>`portal-rs/crates/admin/src/players/mod.rs:308` |
 | [ADMIN-36](#admin-36) | Catalog activation lacks a second approver and staff review | blocker-for-launch | M | Game no for workflow. Owner no; plan specifies independent approval. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:246`<br>`portal-rs/bin/oteryn-portal/src/catalog_cli.rs:41` |
@@ -336,13 +336,11 @@ The generic player/content/guild form accepts a free text target and evidence su
 Own portal-rs/crates/support/src/reports/, portal-rs/crates/admin/src/support_web.rs and the owning profile/guild/content entry points. Add verified target-specific reporting plus authorized staff handoff to a case/action, normalized evidence and deduplication. Qualify Game-sourced report evidence separately from the existing website reports.
 
 <a id="admin-31"></a>
-### ADMIN-31 · Ticket triage has no assignment, priority or search
+### ADMIN-31 · Ticket assignment, priority and queue search
 
-**Evidence.** `portal-rs/crates/support/src/tickets/mod.rs:48`, `portal-rs/crates/support/src/tickets/staff.rs:223`, `portal-rs/crates/support/src/tickets/web.rs:451`, `portal-rs/crates/admin/src/support.rs:83`, `portal-rs/migrations/20261105220218_t33_tickets.sql:1`.
+**Evidence.** `portal-rs/crates/support/src/tickets/staff.rs:460`, `portal-rs/crates/support/src/tickets/staff.rs:610`, `portal-rs/migrations/20261226020000_ticket_triage.sql:1`.
 
-Staff can reply, leave internal notes and transition status, and both lists paginate. The store has no assignee, priority, policy clock or escalation field, and the staff queue sorts all tickets by message recency. Absent search rg -ni 'assign|priority|sla|escalat|saved.filter' portal-rs/crates/support/src/tickets and inspection of the admin commands and schema.
-
-Own portal-rs/crates/support/src/tickets/, portal-rs/crates/admin/src/support{,_web}.rs and additive migrations. Add permission-bound assignment and escalation history, bounded search and status/category/age filters, and staff queue alerts. Test transferred ownership, concurrent changes, permission loss and malformed filters.
+Staff can assign tickets and change their priority with a reason recorded in audit history. The queue supports status, category, priority, assignee and minimum age, plus reference, account and subject search. Within each priority it shows the longest staff wait first.
 
 <a id="admin-32"></a>
 ### ADMIN-32 · Ticket retention does not cover indefinitely active records
@@ -354,13 +352,11 @@ The plan sets 180-day support retention. Cleanup removes terminal rows older tha
 Own portal-rs/crates/support/src/tickets/mod.rs, portal-rs/crates/support/src/tickets/staff.rs, the worker registry and additive migrations. Get owner signoff on open-case exceptions, legal holds and the retention anchor, then make terminal timestamps stable and implement overdue classification plus bounded cleanup covering attachments and notifications where appropriate.
 
 <a id="admin-33"></a>
-### ADMIN-33 · Support help and bug reporting have incomplete contextual entry
+### ADMIN-33 · Contextual help and bug reporting
 
-**Evidence.** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:175`, `portal-rs/crates/content/src/pages.rs:263`, `portal-rs/templates/pages/editorial.html:1`, `portal-rs/crates/support/src/tickets/web.rs:112`, `portal-rs/crates/support/src/navigation.rs:5`.
+**Evidence.** `portal-rs/crates/content/src/pages.rs:465`, `portal-rs/crates/support/src/tickets/web.rs:508`.
 
-The help and bug pages show a generic ticket link only with the unpublished fallback. The published page relies on editorial body content. The link sends users to the ordinary ticket form without a bug category or reproduction fields. Account navigation exposes tickets, but the contextual help handoff is partial.
-
-Own portal-rs/crates/content/src/pages.rs, portal-rs/templates/pages/editorial.html and portal-rs/crates/support/src/tickets/web.rs. Keep dedicated, flag-aware Help and Report a Bug actions on published and fallback pages and prefill structured bug details as editable fields. Cover signed-out redirect, flag-off and successful submission through the normal route.
+Published and fallback pages offer ticket actions when available. Report a Bug opens the ticket form with the technical category and editable steps, expected result and actual result. These details are saved in the ordinary ticket conversation.
 
 <a id="admin-34"></a>
 ### ADMIN-34 · Players lack support case follow-up tools

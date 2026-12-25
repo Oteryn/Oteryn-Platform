@@ -36,3 +36,6 @@ screenshot-invalid = Choose a valid PNG, JPEG or WebP screenshot.
 screenshot-size = The screenshot must be 8 MiB or smaller.
 screenshot-busy = Screenshot processing is busy. Try again shortly.
 reason = Staff reason (8–500 characters)
+steps = What did you do before the problem appeared?
+expected = What did you expect to happen?
+actual = What happened instead?

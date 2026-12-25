@@ -12,6 +12,14 @@
 <option value="">{{ queue.all }}</option>
 {% for choice in queue.filters.category.choices %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}
 </select></label></p>
+<p><label>{{ queue.filters.priority.label }}<br><select class="op-input" name="priority">
+<option value="">{{ queue.all }}</option>
+{% for choice in queue.filters.priority.choices %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}
+</select></label></p>
+<p><label>{{ queue.filters.assignee_label }}<br><input class="op-input" name="assignee" value="{{ queue.filters.assignee }}" list="staff-choices" maxlength="36"></label>
+<datalist id="staff-choices"><option value="unassigned">{{ queue.filters.unassigned }}</option></datalist></p>
+<p><label>{{ queue.filters.age_label }}<br><input class="op-input" type="number" name="age" value="{{ queue.filters.age }}" min="0" max="3650"></label></p>
+<p><label>{{ queue.filters.search_label }}<br><input class="op-input" type="search" name="q" value="{{ queue.filters.search }}" maxlength="120"></label></p>
 <button class="op-button" type="submit">{{ queue.filter }}</button></form>
 {% if let Some(href) = queue.previous %}<a href="{{ href }}">{{ queue.previous_label }}</a>{% endif %}
 <ul>

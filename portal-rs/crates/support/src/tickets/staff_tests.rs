@@ -13,6 +13,15 @@ async fn postgres_configured_staff_support_domain_actions() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_ticket_priority_and_filtered_queue() -> TestResult {
+    configured_staff_fixture(
+        "postgres_ticket_priority_and_filtered_queue",
+        Some("priority"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_staff_report_notes_and_appeal_review() -> TestResult {
     configured_staff_fixture(
         "postgres_staff_report_notes_and_appeal_review",
@@ -261,7 +270,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?;
     let path = schema.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(if scenario == Some("appeals") { 8 } else { 1 })
+        .max_connections(match scenario { Some("appeals") => 8, Some("priority") => 2, _ => 1 })
         .after_connect(move |c, _| {
             let path = path.clone();
             Box::pin(async move {
@@ -885,6 +894,78 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         let csrf = csrf.clone();
         async move { staff_post(app, &host, &cookie, &csrf, area, id, &form).await }
     };
+    if scenario == Some("priority") {
+        let set = |priority: &str| {
+            post(
+                "support/tickets",
+                ticket,
+                format!(
+                    "lock_version=1&action=ticket_priority&priority={priority}&reason=Queue+review"
+                ),
+            )
+        };
+        assert_eq!(
+            staff_post(
+                app.clone(),
+                &host,
+                &cookie,
+                "invalid",
+                "support/tickets",
+                ticket,
+                "lock_version=1&action=ticket_priority&priority=urgent&reason=Queue+review"
+            )
+            .await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(set("unknown").await?, StatusCode::UNPROCESSABLE_ENTITY);
+        let (left, right) = tokio::try_join!(set("urgent"), set("urgent"))?;
+        assert!(
+            [
+                (StatusCode::SEE_OTHER, StatusCode::CONFLICT),
+                (StatusCode::CONFLICT, StatusCode::SEE_OTHER)
+            ]
+            .contains(&(left, right))
+        );
+        assert_eq!(set("high").await?, StatusCode::CONFLICT);
+        let history:Vec<(String,String)>=sqlx::query_as("SELECT before->>'priority',after->>'priority' FROM audit_log WHERE action='support.ticket_priority_changed' AND target=$1")
+            .bind(ticket.to_string()).fetch_all(&pool).await?;
+        assert_eq!(history, vec![("normal".to_owned(), "urgent".to_owned())]);
+        sqlx::query("INSERT INTO tickets(account_id,request_key,category,subject,priority,created_at)
+                     VALUES ($1,uuidv7(),'account','Earlier ticket','urgent',now()-interval '2 days'),($1,uuidv7(),'account','Normal ticket','normal',now()-interval '3 days')")
+            .bind(owner).execute(&pool).await?;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/admin/support/tickets?q=ticket")
+                    .header("host", &host)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+        assert!(
+            html.find("Earlier ticket")
+                .ok_or("missing earlier ticket")?
+                < html
+                    .find("Existing ticket")
+                    .ok_or("missing existing ticket")?
+        );
+        assert!(
+            html.find("Existing ticket")
+                .ok_or("missing existing ticket")?
+                < html.find("Normal ticket").ok_or("missing normal ticket")?
+        );
+        for (priority, visible) in [("urgent", true), ("low", false)] {
+            let response=app.clone().oneshot(Request::get(format!("/admin/support/tickets?status=open&priority={priority}&category=account&age=0&assignee=unassigned&q={owner}")).header("host",&host).header("cookie",&cookie).body(Body::empty())?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+            assert_eq!(html.contains("Existing ticket"), visible);
+        }
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+        root.close().await;
+        return Ok(());
+    }
     if scenario == Some("duration") {
         check_timed_sanction(&pool, &app, &host, &cookie, &csrf, owner).await?;
         pool.close().await;
@@ -907,6 +988,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         "action=ticket_status&status=resolved",
         "action=ticket_status&status=closed",
         "action=assign_ticket&assignee=",
+        "action=ticket_priority&priority=high",
     ] {
         for reason in ["", "&reason=++", "&reason=short", "&reason=valid%00reason"] {
             assert_eq!(

@@ -462,7 +462,23 @@ async fn show_page(
             (true, Some(key)) => oteryn_ui::text(lang, key),
             _ => title,
         },
-        body,
+        body: match slug {
+            "report-a-bug" if actions.tickets => format!(
+                r#"<p><a href="/{lang}/support/tickets/create?entry=bug">{}</a></p>{body}"#,
+                text(lang, "report-a-bug")
+            ),
+            "support"
+                if actions.tickets
+                    && !unpublished
+                    && !body.contains(&format!(r#"href="/{lang}/support/tickets/create""#)) =>
+            {
+                format!(
+                    r#"<p><a href="/{lang}/support/tickets/create">{}</a></p>{body}"#,
+                    text(lang, "help-tickets")
+                )
+            }
+            _ => body,
+        },
         version,
         draft_notice,
         unpublished_notice: if unpublished && nav_title.is_some() {

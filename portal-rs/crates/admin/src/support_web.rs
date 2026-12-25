@@ -533,6 +533,14 @@ struct QueueFilter {
 struct QueueFilters {
     status: QueueFilter,
     category: QueueFilter,
+    priority: QueueFilter,
+    assignee: String,
+    assignee_label: String,
+    unassigned: String,
+    age: String,
+    age_label: String,
+    search: String,
+    search_label: String,
 }
 
 struct QueueChoice {
@@ -588,10 +596,20 @@ fn render_ticket_queue(
     let path = base(Area::Tickets);
     let page_url = |number| {
         let mut url = format!("{path}?page={number}");
-        // Both values have already passed the ticket filter allowlist.
-        for (name, value) in [("status", &filter.status), ("category", &filter.category)] {
-            if !value.is_empty() {
-                url.push_str(&format!("&{name}={value}"));
+        // Encode each value so search text stays in a single query parameter.
+        for (name, value) in [
+            ("status", &filter.status),
+            ("category", &filter.category),
+            ("priority", &filter.priority),
+            ("assignee", &filter.assignee),
+            ("age", &filter.age),
+            ("q", &filter.q),
+        ] {
+            if !value.is_empty()
+                && let Ok(pair) = serde_urlencoded::to_string([(name, value)])
+            {
+                url.push('&');
+                url.push_str(&pair);
             }
         }
         url
@@ -626,6 +644,17 @@ fn render_ticket_queue(
                     label: text(lang, "status"),
                     choices: choices(TICKET_STATUSES, &filter.status),
                 },
+                priority: QueueFilter {
+                    label: text(lang, "priority"),
+                    choices: choices(PRIORITIES, &filter.priority),
+                },
+                assignee: filter.assignee.clone(),
+                assignee_label: text(lang, "filter-assignee"),
+                unassigned: text(lang, "filter-unassigned"),
+                age: filter.age.clone(),
+                age_label: text(lang, "filter-age"),
+                search: filter.q.clone(),
+                search_label: text(lang, "filter-q"),
                 category: QueueFilter {
                     label: text(lang, "category"),
                     choices: choices(TICKET_CATEGORIES, &filter.category),
@@ -968,6 +997,13 @@ async fn render_record(
             escape(&web::text(lang, "character-case-title")),
         ));
     }
+    if let Some(priority) = &details.priority {
+        body.push_str(&format!(
+            "<p>{} · {}</p>",
+            text(lang, "priority"),
+            text(lang, priority)
+        ));
+    }
     if let Some(assignee) = details.assigned_to {
         body.push_str(&format!(
             "<p>{} <code>{assignee}</code></p>",
@@ -1101,6 +1137,7 @@ async fn render_record(
             "open" | "waiting_staff" | "waiting_user"
         )
     {
+        actions.push(("ticket_priority", &["priority", "reason"]));
         actions.push(("assign_ticket", &["assignee", "reason"]));
     }
     if can_verify {
@@ -1144,6 +1181,7 @@ async fn render_record(
         }
         for field in *fields {
             let choices: &[&str] = match (*field, area) {
+                ("priority", Area::Tickets) => PRIORITIES,
                 ("status", Area::Tickets) => &[
                     "open",
                     "waiting_staff",
@@ -1167,8 +1205,10 @@ async fn render_record(
                 ("profile", _) => &["MUTE", "JAIL"],
                 _ => &[],
             };
+            let current_priority = details.priority.as_deref().unwrap_or("normal");
             let details = record.enforcement.as_ref();
             let value = match (*field, details) {
+                ("priority", _) => current_priority.to_owned(),
                 ("target", Some(details)) => details.target.to_string(),
                 ("category", Some(details)) => details.category.clone(),
                 ("character_id", _) => character
@@ -1645,6 +1685,33 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    fn ticket_triage_filters_bound_search_and_age() {
+        for (query, valid) in [
+            (
+                "age=3650&priority=urgent&q=hello%26world&assignee=unassigned",
+                true,
+            ),
+            ("age=3651", false),
+            ("priority=medium", false),
+            ("assignee=no", false),
+            ("q=%00", false),
+        ] {
+            assert_eq!(
+                serde_urlencoded::from_str::<TicketFilter>(query)
+                    .unwrap()
+                    .valid(),
+                valid
+            );
+        }
+        assert!(
+            !TicketFilter {
+                q: "a".repeat(121),
+                ..Default::default()
+            }
+            .valid()
+        );
     }
     #[test]
     fn localized_labels_and_escaping() {
