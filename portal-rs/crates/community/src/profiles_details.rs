@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Default)]
 pub struct Visibility {
+    pub status: bool,
     pub guild: bool,
     pub house: bool,
     pub skills: bool,
@@ -51,31 +52,39 @@ pub trait PublicDetails: Send + Sync {
 /// Default-off, independently gated reads of the accepted G-4 stores.
 #[derive(Clone, Default)]
 pub(super) struct Config {
+    pub(super) online: crate::online::Config,
     authority: String,
     guild: bool,
+    pub(super) inline_skills: bool,
     skills: bool,
     deaths: bool,
 }
 
 impl Config {
     pub(super) fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        let online = crate::online::Config::from_env(&get);
         let on = |key| get(key).as_deref() == Some("true");
         let authority = get("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY").unwrap_or_default();
         if !oteryn_core::restricted_environment(&get)
             || !on("PORTAL_PUBLIC_PROJECTIONS_ENABLED")
-            || !on("PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED")
             || !(1..=128).contains(&authority.len())
             || !authority
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
         {
-            return Self::default();
+            return Self {
+                online,
+                ..Self::default()
+            };
         }
+        let inline = on("PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED");
         Self {
+            online,
             authority,
-            guild: crate::world_directories::guilds_enabled(&get),
+            inline_skills: inline,
+            guild: inline && crate::world_directories::guilds_enabled(&get),
             skills: on("PORTAL_G4_SKILLS_SERVING_ENABLED"),
-            deaths: on("PORTAL_DEATHS_ENABLED"),
+            deaths: inline && on("PORTAL_DEATHS_ENABLED"),
         }
     }
 

@@ -9,12 +9,41 @@
 <nav class="op-row forum-nav" aria-label="{{ self.tr("forum") }}">
   {% if staff %}<a href="/admin">{{ self.tr("staff-panel") }}</a>{% endif %}
   <a href="{{ base }}{{ self.query() }}">{{ self.tr("boards") }}</a>
+  <a href="{{ base }}/search?lang={{ lang }}&amp;view=recent">{{ self.tr("recent") }}</a>
+  <a href="{{ base }}/search?lang={{ lang }}&amp;view=unanswered">{{ self.tr("unanswered") }}</a>
   {% if let Some(b) = board %}<a href="{{ base }}/boards/{{ b.id }}{{ self.query() }}">{{ b.name(lang) }}</a>{% endif %}
   {% if signed_in %}<a href="{{ base }}/preferences{{ self.query() }}">{{ self.tr("preferences") }}</a>{% endif %}
   {% if staff && self.permitted("support.reports.manage") %}<a href="/admin/moderation/reports">{{ self.tr("reports") }}</a>{% endif %}
 </nav>
 <h1>{{ title }}</h1>
+{% if screen == Screen::Index || screen == Screen::Discovery %}
+<form class="op-row" method="get" action="{{ base }}/search">
+  {% if staff %}<input type="hidden" name="lang" value="{{ lang }}">{% endif %}
+  <label class="op-field">{{ self.tr("search-forum") }}
+    <input class="op-input" type="search" name="q" value="{{ search }}" minlength="2" maxlength="80">
+  </label>
+  <label class="op-field">{{ self.tr("topics") }}
+    <select class="op-input" name="view">
+      <option value="recent">{{ self.tr("recent") }}</option>
+      <option value="unanswered"{% if view == "unanswered" %} selected{% endif %}>{{ self.tr("unanswered") }}</option>
+    </select>
+  </label>
+  <button class="op-button" type="submit">{{ self.tr("find") }}</button>
+</form>
+{% endif %}
 {% match screen %}
+{% when Screen::Discovery %}
+  {% if matches.is_empty() %}<p>{{ self.tr("no-results") }}</p>{% endif %}
+  <ul class="forum-list op-stack">
+  {% for result in matches %}
+    <li class="op-panel op-stack">
+      <a href="{{ base }}/posts/{{ result.post }}{{ self.query() }}">{{ result.title }}</a>
+      <span>{{ result.board }} · {{ self.tr("reply-count") }} {{ result.replies }}</span>
+      <p>{{ result.snippet }}</p>
+    </li>
+  {% endfor %}
+  </ul>
+  {% include "forum/paging.html" %}
 {% when Screen::Index %}
   {% include "forum/index.html" %}
 {% when Screen::Board %}

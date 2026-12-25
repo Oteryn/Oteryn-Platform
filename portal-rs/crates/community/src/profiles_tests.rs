@@ -5,6 +5,26 @@ use axum::{
 };
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+#[tokio::test]
+async fn profile_localized_presence_and_vocation() -> TestResult {
+    for (en, expected, online) in [(true, "No vocation", "Yes"), (false, "Bez profesji", "Tak")] {
+        let c = Character {
+            name: "Aldric".into(),
+            world: Some("North".into()),
+            online: Some(true),
+            vocation: 6,
+            skills_link: true,
+            ..Default::default()
+        };
+        let response = page(en, StatusCode::OK, "", Some(c));
+        let html = String::from_utf8(to_bytes(response.into_body(), 20000).await?.to_vec())?;
+        assert!(html.contains(expected) && html.contains("North"));
+        assert!(html.contains(&format!("<dd>{online}</dd>")));
+        assert!(html.contains("/characters/Aldric/skills"));
+    }
+    Ok(())
+}
+
 struct Visible(bool);
 impl Privacy for Visible {
     fn visible<'a>(&'a self, _: &'a str) -> DecisionFuture<'a> {
@@ -12,6 +32,17 @@ impl Privacy for Visible {
     }
 }
 struct DetailedPrivacy;
+impl crate::families::SkillsPrivacy for DetailedPrivacy {
+    fn allows_skills<'a>(
+        &'a self,
+        character: &'a str,
+        epoch: &'a str,
+    ) -> crate::families::PrivacyFuture<'a> {
+        Box::pin(
+            async move { Ok(epoch == "1" && character == "01934f10-7c04-7001-805b-3b1122334401") },
+        )
+    }
+}
 impl Privacy for DetailedPrivacy {
     fn visible<'a>(&'a self, _: &'a str) -> DecisionFuture<'a> {
         Box::pin(async { Ok(true) })
@@ -22,6 +53,7 @@ impl Privacy for DetailedPrivacy {
     ) -> Pin<Box<dyn Future<Output = Result<details::Visibility, Unavailable>> + Send + 'a>> {
         Box::pin(async {
             Ok(details::Visibility {
+                status: true,
                 guild: true,
                 house: true,
                 skills: true,
@@ -176,6 +208,8 @@ async fn postgres_profile_success_privacy_fences_and_name_handoff() -> TestResul
     assert_eq!(r.status(), StatusCode::OK);
     let body = String::from_utf8(to_bytes(r.into_body(), 20000).await?.to_vec())?;
     assert!(body.contains("412"));
+    assert!(body.contains("Paladin") && body.contains("World</dt><dd>Unavailable"));
+    assert!(body.contains("Online now</dt><dd>Unavailable"));
     assert!(!body.contains("subject-fixture") && !body.contains("world-fixture"));
     let public_id = uuid::Uuid::now_v7();
     sqlx::query(
@@ -445,7 +479,8 @@ async fn postgres_profile_joins_only_current_public_details() -> TestResult {
     let configuration = |key: &str| match key {
         "OTERYN_ENV" | "APP_ENV" => Some("testing".into()),
         "PORTAL_PUBLIC_PROJECTIONS_AUTHORITY" => Some(authority.into()),
-        "PORTAL_PUBLIC_PROJECTIONS_ENABLED"
+        "PORTAL_ONLINE_ENABLED"
+        | "PORTAL_PUBLIC_PROJECTIONS_ENABLED"
         | "PORTAL_PUBLIC_PROFILE_DETAILS_ENABLED"
         | "PORTAL_GUILDS_ENABLED"
         | "PORTAL_G4_SKILLS_SERVING_ENABLED"
@@ -458,11 +493,58 @@ async fn postgres_profile_joins_only_current_public_details() -> TestResult {
         details: DetailSource::Stored(config),
     };
     let config = details::Config::from_env(configuration);
-    let app = directory(config.clone(), Arc::new(DetailedPrivacy)).router(true);
+    let app = directory(config.clone(), Arc::new(DetailedPrivacy))
+        .router(true)
+        .merge(crate::families::router(
+            db.clone(),
+            Arc::new(DetailedPrivacy),
+            crate::families::ServingConfig {
+                skills: true,
+                source_authority: authority.into(),
+                ..Default::default()
+            },
+            oteryn_web::session::SessionLayer::new(db.clone()),
+        ));
+    sqlx::query("INSERT INTO world_status(id,name) VALUES ($1::uuid,'Northern Isles')")
+        .bind(world)
+        .execute(db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+         VALUES ('world_online',$1,false,1,1,$2,$3),('world_online','',true,1,1,$2,'null')",
+    )
+    .bind(world)
+    .bind(now)
+    .bind(serde_json::json!({"characters":[{"name":"Aldric","level":"412","vocation":4}]}))
+    .execute(db)
+    .await?;
+    let pl = send(app.clone(), "/pl/characters/Aldric").await?;
+    let html = String::from_utf8(to_bytes(pl.into_body(), 20000).await?.to_vec())?;
+    for value in [
+        "Northern Isles",
+        "Paladyn",
+        "Teraz w grze</dt><dd>Tak",
+        "/pl/characters/Aldric/skills",
+    ] {
+        assert!(html.contains(value), "{value}");
+    }
+    let href = html
+        .split("href=\"")
+        .filter_map(|s| s.split_once('"'))
+        .map(|(link, _)| link)
+        .find(|link| link.ends_with("/skills"))
+        .ok_or("missing skills link")?;
+    assert_eq!(send(app.clone(), href).await?.status(), StatusCode::OK);
+    let hidden_status =
+        profile_html(directory(config.clone(), Arc::new(Visible(true))).router(true)).await?;
+    assert!(hidden_status.contains("Online now</dt><dd>Unavailable"));
+    sqlx::query("UPDATE public_snapshots SET watermark=watermark-31 WHERE family='world_online' AND is_watermark").execute(db).await?;
     let guild_detail = "Red Rose · Leader";
     let skill_detail = "Distance fighting</dt><dd>90";
     let death_detail = " · 413";
     let body = profile_html(app.clone()).await?;
+    assert!(body.contains("Online now</dt><dd>Unavailable"));
+    assert!(body.contains("/en/characters/Aldric/skills"));
     for detail in [guild_detail, skill_detail, death_detail] {
         assert!(body.contains(detail), "missing eligible detail {detail}");
     }
@@ -491,6 +573,10 @@ async fn postgres_profile_joins_only_current_public_details() -> TestResult {
             }
         });
         let body = profile_html(directory(config, Arc::new(DetailedPrivacy)).router(true)).await?;
+        assert_eq!(
+            body.contains("/skills"),
+            disabled != "PORTAL_G4_SKILLS_SERVING_ENABLED"
+        );
         for detail in [guild_detail, skill_detail, death_detail] {
             assert_eq!(
                 body.contains(detail),
@@ -501,6 +587,7 @@ async fn postgres_profile_joins_only_current_public_details() -> TestResult {
     }
     let private_fields =
         profile_html(directory(config.clone(), Arc::new(Visible(true))).router(true)).await?;
+    assert!(!private_fields.contains("/skills"));
     for detail in [guild_detail, skill_detail, death_detail] {
         assert!(!private_fields.contains(detail));
     }
@@ -567,6 +654,7 @@ async fn postgres_profile_joins_only_current_public_details() -> TestResult {
     for (change, absent) in cases {
         sqlx::query(sqlx::AssertSqlSafe(change)).execute(db).await?;
         let body = profile_html(app.clone()).await?;
+        assert_eq!(body.contains("/skills"), absent != skill_detail);
         for detail in [guild_detail, skill_detail, death_detail] {
             assert_eq!(
                 body.contains(detail),

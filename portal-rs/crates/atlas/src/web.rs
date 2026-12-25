@@ -107,6 +107,7 @@ pub fn router(viewer: Viewer) -> Router {
             response
         }))
         .with_state(Arc::new(viewer))
+        .merge(oteryn_web::redirects::atlas_entries::<Coordinates>())
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]

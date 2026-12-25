@@ -16,6 +16,21 @@
         {% endfor %}
       </select>
     </div>
+    <label class="op-field">{{ labels[4] }}
+      <select class="op-input" name="town">
+        <option value="">{{ labels[16] }}</option>
+        {% for (id, name) in towns %}<option value="{{ id }}"{% if id.as_str() == filters.town.as_str() %} selected{% endif %}>{{ name }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="op-field">{{ labels[17] }} <input class="op-input" name="min_size" type="number" min="1" value="{{ filters.min_size }}"></label>
+    <label class="op-field">{{ labels[18] }} <input class="op-input" name="max_size" type="number" min="1" value="{{ filters.max_size }}"></label>
+    <label class="op-field">{{ labels[19] }}
+      <select class="op-input" name="availability">
+        <option value="">{{ labels[20] }}</option>
+        <option value="VACANT"{% if filters.availability == "VACANT" %} selected{% endif %}>{{ labels[21] }}</option>
+        <option value="AUCTION"{% if filters.availability == "AUCTION" %} selected{% endif %}>{{ labels[22] }}</option>
+      </select>
+    </label>
     <div><button class="op-button" type="submit">{{ labels[12] }}</button></div>
   </form>
 {% endif %}
@@ -24,5 +39,6 @@
 {% for h in houses %}<article class="op-card op-stack"><h2>{{ h.name }}</h2>{% if !detail && !h.world_name.is_empty() %}<p>{{ h.world_name }}</p>{% endif %}
 <dl><dt>{{ labels[3] }}</dt><dd>{{ h.kind }}</dd><dt>{{ labels[4] }}</dt><dd>{{ h.town }}</dd><dt>{{ labels[5] }}</dt><dd>{{ h.size }} m²</dd><dt>{{ labels[6] }}</dt><dd>{{ h.beds }}</dd><dt>{{ labels[7] }}</dt><dd>{{ h.rent }}</dd><dt>{{ labels[8] }}</dt><dd>{{ h.status }}</dd>{% for (key,value) in h.extras %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
 {% if !detail %}<a class="op-button" href="/{{ lang }}/houses/{{ h.key }}?world={{ h.world }}">{{ labels[9] }}: {{ h.name }}</a>{% endif %}</article>{% endfor %}
+{% endif %}
 {% if !detail %}<nav class="op-row" aria-label="{{ labels[0] }}">{% if !previous.is_empty() %}<a rel="prev" href="{{ previous }}">{{ labels[14] }}</a>{% endif %} {% if !next.is_empty() %}<a rel="next" href="{{ next }}">{{ labels[15] }}</a>{% endif %}</nav>{% endif %}
-{% endif %}</main></body></html>
+</main></body></html>

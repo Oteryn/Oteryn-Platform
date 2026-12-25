@@ -1107,7 +1107,36 @@ fn town_label_reads_area_keys_and_keeps_other_values() {
 
 #[tokio::test]
 async fn postgres_house_town_names_follow_published_world_content() -> TestResult {
-    const STORED: &str = "oteryn:content.area.city.ab_dendriel";
+    let d = town_fixture().await?;
+    let keys = [STORED.to_owned(), NAMED.to_owned()];
+    let names = town_names(&d.db, &keys).await;
+    assert_eq!(names.get(NAMED).map(String::as_str), Some("Newhaven"));
+    assert_eq!(
+        names.get(STORED).map(String::as_str),
+        Some("Ab'Dendriel City")
+    );
+    sqlx::query("UPDATE world_visibility SET allowed=false WHERE kind='Town' AND key=$1")
+        .bind(TOWN)
+        .execute(&d.db)
+        .await?;
+    assert_eq!(town_names(&d.db, &keys).await.get(NAMED), None);
+
+    // The page shows a readable town rather than the raw key.
+    register_world(&d.db).await?;
+    let a = app(d.db.clone(), true);
+    open_feed(&a).await;
+    seed_houses(&d.db, WORLD, 1).await?;
+    refresh(&d.db).await?;
+    let html = listing(&a, "/en/houses").await?;
+    assert!(html.contains("<dd>Liberty Bay</dd>"));
+    assert!(!html.contains(CITY));
+    d.close().await
+}
+
+const STORED: &str = "oteryn:content.area.city.ab_dendriel";
+const NAMED: &str = "oteryn:content.area.subregion.island_port";
+const TOWN: &str = "oteryn:town.newhaven";
+async fn town_fixture() -> crate::audit06_test_db::Result<crate::audit06_test_db::Database> {
     let d = crate::audit06_test_db::Database::new().await?;
     let version = "01934f10-7c02-7001-805b-3b1122334499";
     sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1::uuid,repeat('a',40),'ready')")
@@ -1140,8 +1169,7 @@ async fn postgres_house_town_names_follow_published_world_content() -> TestResul
 
     // A town of the published Game catalogue names its area, once allowed. Its key and
     // the area's slug need not match the name.
-    const NAMED: &str = "oteryn:content.area.subregion.island_port";
-    const TOWN: &str = "oteryn:town.newhaven";
+
     let snapshot = format!("sha256:{}", "b".repeat(64));
     let catalog = "01934f10-7c02-7001-805b-3b1122334498";
     sqlx::query("INSERT INTO world_catalog_candidates(snapshot_id,artifact_sha256,source_revision,authority_epoch,ruleset_id,content_profile_id,artifact) VALUES($1,repeat('b',64),repeat('b',40),'epoch','ruleset','profile','x')")
@@ -1181,26 +1209,139 @@ async fn postgres_house_town_names_follow_published_world_content() -> TestResul
         .bind(&snapshot)
         .execute(&d.db)
         .await?;
-    let names = town_names(&d.db, &keys).await;
-    assert_eq!(names.get(NAMED).map(String::as_str), Some("Newhaven"));
+
+    Ok(d)
+}
+
+#[tokio::test]
+async fn postgres_house_town_priority_and_key_order() -> TestResult {
+    let d = town_fixture().await?;
+    sqlx::query(
+        "INSERT INTO world_entities(version_id,kind,key,data,publishable)
+        SELECT version_id,kind,'oteryn:town.a',data || jsonb_build_object('name','First'),true
+        FROM world_entities WHERE key='oteryn:town.ab_dendriel'",
+    )
+    .execute(&d.db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO world_visibility(kind,key,allowed) VALUES ('Town','oteryn:town.a',true)",
+    )
+    .execute(&d.db)
+    .await?;
+    let keys = [STORED.to_owned(), STORED.to_owned()];
+    for _ in 0..2 {
+        let names = town_names(&d.db, &keys).await;
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[STORED], "First");
+    }
+    d.close().await
+}
+
+#[tokio::test]
+async fn postgres_house_world_outage_links() -> TestResult {
+    let d = crate::audit06_test_db::Database::new().await?;
+    let a = app(d.db.clone(), true);
+    let key = "oteryn:content.house.h00001";
+    let detail = format!("/en/houses/{key}?world={WORLD}");
     assert_eq!(
-        names.get(STORED).map(String::as_str),
-        Some("Ab'Dendriel City")
+        get(a.clone(), &detail).await.status(),
+        StatusCode::NOT_FOUND
     );
-    sqlx::query("UPDATE world_visibility SET allowed=false WHERE kind='Town' AND key=$1")
-        .bind(TOWN)
+    sqlx::query("ALTER TABLE world_status RENAME TO unavailable_worlds")
         .execute(&d.db)
         .await?;
-    assert_eq!(town_names(&d.db, &keys).await.get(NAMED), None);
+    for (path, alternate, link) in [
+        (
+            detail,
+            format!("/pl/houses/{key}?world={WORLD}"),
+            format!("/en/houses?world={WORLD}"),
+        ),
+        (
+            format!("/pl/houses?page=3&world={WORLD}"),
+            format!("/en/houses?world={WORLD}&page=3"),
+            format!("/pl/houses?page=2&world={WORLD}"),
+        ),
+    ] {
+        let r = get(a.clone(), &path).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            r.extensions()
+                .get::<AlternateUrl>()
+                .ok_or("missing alternate")?
+                .0,
+            alternate
+        );
+        let html = String::from_utf8(to_bytes(r.into_body(), 100000).await?.to_vec())?;
+        assert!(
+            html.replace("&#38;", "&")
+                .replace("&amp;", "&")
+                .contains(&link)
+        );
+    }
+    d.close().await
+}
 
-    // The page shows a readable town rather than the raw key.
+#[tokio::test]
+async fn postgres_house_filtered_pages() -> TestResult {
+    let d = crate::audit06_test_db::Database::new().await?;
     register_world(&d.db).await?;
     let a = app(d.db.clone(), true);
     open_feed(&a).await;
-    seed_houses(&d.db, WORLD, 1).await?;
-    refresh(&d.db).await?;
-    let html = listing(&a, "/en/houses").await?;
-    assert!(html.contains("<dd>Liberty Bay</dd>"));
-    assert!(!html.contains(CITY));
+    seed_houses(&d.db, WORLD, 301).await?;
+    let filters = "town=~city.liberty_bay&min_size=24&max_size=24&availability=VACANT";
+    let path = format!("/en/houses?{filters}");
+    let pages = walk(&a, &d.db, "en", &path).await?;
+    assert_eq!(pages.concat(), expected(WORLD, 301));
+    let first = listing(&a, &path).await?;
+    let next = pager(&first, "next").ok_or("missing cursor link")?;
+    assert!(next.contains(filters) && next.contains("cursor=n"));
+    let second = listing(&a, &next).await?;
+    let back = pager(&second, "prev").ok_or("missing previous page")?;
+    assert_eq!(listed(&listing(&a, &back).await?, "en"), pages[0]);
+    let response = get(a.clone(), &next).await;
+    let alternate = &response
+        .extensions()
+        .get::<AlternateUrl>()
+        .ok_or("missing alternate")?
+        .0;
+    assert_eq!(listed(&listing(&a, alternate).await?, "pl"), pages[1]);
+    assert_eq!(
+        get(a.clone(), "/en/houses?cursor=bad").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let (world, key) = &pages[1][0];
+    let detail = listing(&a, &format!("/pl/houses/{key}?world={world}")).await?;
+    assert!(detail.contains("House 00051"));
+    for filter in [
+        "town=elsewhere",
+        "min_size=25",
+        "max_size=23",
+        "availability=AUCTION",
+    ] {
+        assert!(listed(&listing(&a, &format!("/pl/houses?{filter}")).await?, "pl").is_empty());
+    }
+    let (one, two) = tokio::join!(listing(&a, &path), listing(&a, &path));
+    assert_eq!(one?, two?);
+    sqlx::query("UPDATE public_houses_v2_watermark SET complete_through=0")
+        .execute(&d.db)
+        .await?;
+    assert_eq!(
+        get(a, &path).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     d.close().await
+}
+
+#[test]
+fn house_filter_bounds() {
+    for q in [
+        "town=bad%26",
+        "min_size=0",
+        "max_size=-1",
+        "min_size=5&max_size=4",
+        "availability=OWNED",
+        "cursor=bad",
+    ] {
+        assert!(!serde_urlencoded::from_str::<Query>(q).is_ok_and(|q| q.valid()));
+    }
 }
