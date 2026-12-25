@@ -168,6 +168,9 @@ class StaticContract(unittest.TestCase):
                 with self.subTest(redirect=value):
                     result = start({'OTERYN_EDGE_REDIRECT_HOSTS': value})
                     self.assertEqual((result.returncode, result.stdout), (78, ''))
+            for other in ('test-portal.oteryn.com', 'www.test-portal.oteryn.com'):
+                result = start({'OTERYN_EDGE_API_HOST': other})
+                self.assertEqual((result.returncode, result.stdout), (78, ''))
             for key in names:
                 for value in ('', 'oteryn.com', 'game.oteryn.com', 'login.oteryn.com', 'localhost', 'https://a.oteryn.com', 'a.oteryn.com:443', 'A.oteryn.com',
                               'a..oteryn.com', '.oteryn.com', 'a.oteryn.com.', '-a.oteryn.com',

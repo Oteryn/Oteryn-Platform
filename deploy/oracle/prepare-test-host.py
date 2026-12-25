@@ -155,6 +155,15 @@ def prepare(internal_name, native_name, peers):
         create(work, {ca_certificate: public, ca_key: (0o600, ROOT_UID)}, lambda: issue_ca(work))
 
         def leaf(parent, stem, dns, usage, owner):
+            certificate = parent / f'{stem}.crt'
+            if usage == 'serverAuth' and os.path.lexists(certificate):
+                check_kept(certificate, stat.S_ISREG, 'regular file', *public)
+                result = subprocess.run(['openssl', 'x509', '-in', certificate, '-noout', '-ext',
+                                         'subjectAltName'], capture_output=True)
+                names = result.stdout.splitlines()[1:]
+                if result.returncode or len(names) != 1 or names[0].strip() != f'DNS:{dns}'.encode():
+                    raise Refusal(f'{certificate} does not cover {dns} as its sole DNS name; '
+                                  'move the certificate and key together before reissuing')
             create(work, {parent / f'{stem}.crt': public, parent / f'{stem}.key': owner},
                    lambda: issue_leaf(work, stem, dns, usage, ca_key, ca_certificate))
 

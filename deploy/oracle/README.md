@@ -1833,13 +1833,20 @@ hand, after the owner's deploy decision. Copy the reviewed `-amd64` image archiv
 the host. Then, from the reviewed checkout:
 
 ```sh
+(
+set -euo pipefail
 image=oteryn-game:<40-hex sha>-amd64
 docker load --input image.tar
-systemctl start oteryn-game-backup.service
 systemctl stop oteryn-game.service
+systemctl start oteryn-game-backup.service
 OTERYN_GAME_DB_MEMORY=3g OTERYN_GAME_IMAGE="$image" bash deploy/oracle/prepare-game.sh
-sed -i -E "s#^(    image:) oteryn-game:[^ ]+\$#\1 $image#" /opt/oteryn-oracle/game-runtime.compose.yml
-grep -cxF "    image: $image" /opt/oteryn-oracle/game-runtime.compose.yml
+runtime=/opt/oteryn-oracle/game-runtime.compose.yml
+staged=$(mktemp "$runtime.XXXXXX")
+trap 'rm -f "$staged"' EXIT
+sed -E "s#^(    image:) oteryn-game:[^ ]+\$#\1 $image#" "$runtime" > "$staged"
+test "$(grep -cxF "    image: $image" "$staged")" = 2
+mv -T "$staged" "$runtime"
+)
 ```
 
 Stop at the first command that fails, and do not start Game yet. `prepare-game.sh`
@@ -2054,22 +2061,25 @@ free space than the size of the volume plus 2 GB.
 ### Going back to the previous build
 
 An older image does not undo a migration, and it refuses a newer schema. Going back
-means restoring the dump that was taken before the newer build, and loses everything
-written since. The older SHA must again be the head of a `codex/*` or `staging/*`
-branch. The block below erases the current database; keep a copy of the dump
-elsewhere first. It runs in a subshell that stops at the first failure: before
-`dropdb` it refuses a missing or empty dump, a `-partial` dump unless you set
-`allow_partial=yes` on purpose, and a file `pg_restore` cannot list. Containers a
-failed deploy already removed are skipped. PostgreSQL has to be running, and a deploy
-that failed in the migration leaves it running. Restoring a `-partial` dump keeps the
-`migration-unfinished` mark, so later dumps of that database are still named `-partial`.
-The block sets the mark before `dropdb`. If the restore stops half way, the mark stays
-and the database is empty or missing: run the block again before any deploy.
+means restoring the dump taken before the newer build. Later writes stay in the
+previous database. The older SHA must again be the head of a `codex/*` or `staging/*`
+branch. Keep a copy of the dump elsewhere first. Allow disk space for both
+databases. The block holds the deployment lock until the final deploy, which
+takes its own lock. It refuses a missing, empty or unlistable dump and requires
+setting `allow_partial=yes` for a partial dump. Restoring a partial dump keeps
+`migration-unfinished` set so subsequent dumps stay marked partial until a
+successful migration. PostgreSQL must be running.
+A failed restore leaves the live database in place, the writers stopped and
+the unfinished marker set. Inspect the printed scratch database before removing
+it and retrying. After a successful swap, keep the printed previous database
+until you have verified the deployment and can drop it manually.
 
 ```sh
 (
 set -euo pipefail
 cd /opt/oteryn-staging
+exec 9>>deployment.lock
+flock -n 9
 dump=dumps/<UTC time>-<build>.dump
 allow_partial=no
 test -s "$dump"
@@ -2079,17 +2089,39 @@ for service in portal portal-public worker sample-feed; do
   container=$(docker ps -aq --filter "name=^oteryn-staging-$service-1\$")
   if [ -n "$container" ]; then docker stop "$container"; fi
 done
-# Until the restore is complete, a dump of this database must not count as whole.
 touch migration-unfinished
-# Warning: this erases the database.
-docker exec oteryn-staging-postgres-1 dropdb -U portal --if-exists --force portal_e2e_staging
-docker exec oteryn-staging-postgres-1 createdb -U portal portal_e2e_staging
-docker exec -i oteryn-staging-postgres-1 pg_restore -U portal -d portal_e2e_staging \
+suffix=$(date -u +%Y%m%d%H%M%S)_$$
+scratch=portal_restore_$suffix
+previous=portal_previous_$suffix
+echo "Restoring into $scratch"
+docker exec oteryn-staging-postgres-1 createdb -U portal "$scratch"
+docker exec -i oteryn-staging-postgres-1 pg_restore -U portal -d "$scratch" \
   --exit-on-error --single-transaction < "$dump"
+# Clear the digest before the swap so an interruption cannot leave a stale match.
+python3 - <<'PYTHON'
+import json
+import os
+import tempfile
+
+path = 'database-state.json'
+with open(path) as stream:
+    state = json.load(stream)
+state['catalogue'] = None
+with tempfile.NamedTemporaryFile(mode='w', dir='.', delete=False) as stream:
+    json.dump(state, stream)
+    stream.flush()
+    os.fsync(stream.fileno())
+os.replace(stream.name, path)
+PYTHON
+docker exec oteryn-staging-postgres-1 psql -X -U portal -d postgres -v ON_ERROR_STOP=1 \
+  --single-transaction -c "ALTER DATABASE portal_e2e_staging RENAME TO $previous" \
+  -c "ALTER DATABASE $scratch RENAME TO portal_e2e_staging"
+echo "Previous database retained as $previous"
 case $dump in
   *-partial.dump) touch migration-unfinished ;;
   *) rm -f migration-unfinished ;;
 esac
+exec 9>&-
 python3 staging-deploy.py deploy <older full-sha> --deploy-only
 )
 ```
@@ -2100,5 +2132,5 @@ deploy carry the older build's name again. The same steps with the current SHA r
 a dump without changing the build. A dump
 holds only the portal database. The signing custody and evidence witness under
 `character-services-state/` stay as they are and can be ahead of a restored database;
-agree on that with the Game coordinator. An unchanged `store-catalog.json` is not
-imported again after a restore.
+agree on that with the Game coordinator. The next deploy imports the host catalogue again,
+even if `store-catalog.json` is unchanged.
