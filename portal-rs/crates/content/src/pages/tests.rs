@@ -2709,3 +2709,28 @@ async fn legal_pages_keep_copy_around_unavailable_signup_links()
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
 }
+
+#[test]
+fn start_guide_has_client_guidance_and_sign_in_text() -> Result<(), askama::Error> {
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    for lang in ["pl", "en"] {
+        let page = StartPage {
+            chrome: StartChrome(registry.chrome(
+                lang,
+                &format!("/{lang}/start"),
+                oteryn_ui::Account::Anonymous,
+            )),
+            title: oteryn_ui::text(lang, "thais-nav-start"),
+            body: String::new(),
+            ticket_notice: String::new(),
+        }
+        .render()?;
+        let label = oteryn_ui::text(lang, "shell-login");
+        let info = oteryn_ui::text(lang, "thais-home-client-info");
+        assert!(!label.is_empty() && !info.is_empty());
+        assert!(page.contains(&format!(r#"href="/{lang}/login">{label}</a>"#)));
+        assert!(page.contains(&format!("<li>{info}</li>")));
+    }
+    Ok(())
+}

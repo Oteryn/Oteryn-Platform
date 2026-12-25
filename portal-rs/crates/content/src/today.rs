@@ -64,19 +64,55 @@ impl Card {
         }
     }
 }
-/// No game provider is enabled by this editorial feature.
+fn world_card(lang: &str, status: Option<oteryn_ui::HomeStatus>) -> Card {
+    let Some(status) = status.filter(|s| s.worlds_fresh > 0) else {
+        return Card {
+            kind: "liveops",
+            state: SourceState::Unavailable,
+            items: vec![],
+        };
+    };
+    let fresh = status.worlds_fresh;
+    let total = status.worlds_total;
+    let title = if lang == "pl" {
+        format!("Światy z aktualnymi danymi: {fresh} z {total}")
+    } else {
+        format!("Worlds with current data: {fresh} of {total}")
+    };
+    let body = match (status.online, lang) {
+        (Some(n), "pl") => format!("Gracze online na tych światach: {n}"),
+        (Some(n), _) => format!("Players online on these worlds: {n}"),
+        _ => oteryn_ui::text(lang, "thais-home-no-data"),
+    };
+    Card {
+        kind: "liveops",
+        state: SourceState::Present,
+        items: vec![Item {
+            title,
+            body,
+            url: Some(format!("/{lang}/worlds")),
+            action: Some(oteryn_ui::text(lang, "thais-home-world-list")),
+        }],
+    }
+}
+
 pub async fn cards(pool: &PgPool, lang: &str, at: OffsetDateTime) -> Vec<Card> {
+    digest_cards(pool, lang, at, None).await
+}
+
+async fn digest_cards(
+    pool: &PgPool,
+    lang: &str,
+    at: OffsetDateTime,
+    status: Option<oteryn_ui::HomeStatus>,
+) -> Vec<Card> {
     let announcements = Announcements::new(pool.clone()).active(lang, at, 3).await;
     let events = crate::events::Events::new(pool.clone())
         .digest(lang, at)
         .await;
     let news = latest_news(pool, lang, at).await;
     vec![
-        Card {
-            kind: "liveops",
-            state: SourceState::Unavailable,
-            items: vec![],
-        },
+        world_card(lang, status),
         Card::from_result(
             "announcements",
             announcements.map(|v| v.into_iter().map(|a| item(a, lang)).collect()),
@@ -244,26 +280,39 @@ fn language(lang: &str) -> Result<&'static str, StatusCode> {
     }
 }
 pub fn router(pool: PgPool) -> Router {
+    router_with_status(pool, |_| async { None })
+}
+
+pub fn router_with_status<F, Fut>(pool: PgPool, status: F) -> Router
+where
+    F: Fn(PgPool) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Option<oteryn_ui::HomeStatus>> + Send + 'static,
+{
+    let local_status = status.clone();
     Router::new()
-        .route("/today", get(index))
-        .route("/{lang}/today", get(local))
+        .route(
+            "/today",
+            get(
+                move |State(pool): State<PgPool>,
+                      Query(q): Query<Options>,
+                      headers: axum::http::HeaderMap| async move {
+                    let fallback = oteryn_ui::preferred_language(&headers);
+                    let lang = language(q.lang.as_deref().unwrap_or(fallback))?;
+                    digest(&pool, lang, status(pool.clone()).await).await
+                },
+            ),
+        )
+        .route(
+            "/{lang}/today",
+            get(
+                move |State(pool): State<PgPool>, Path(lang): Path<String>| async move {
+                    digest(&pool, language(&lang)?, local_status(pool.clone()).await).await
+                },
+            ),
+        )
         .route("/announcements/ticker", get(ticker))
         .route("/{lang}/announcements/ticker", get(local_ticker))
         .with_state(pool)
-}
-async fn index(
-    State(pool): State<PgPool>,
-    Query(q): Query<Options>,
-    headers: axum::http::HeaderMap,
-) -> Result<Response, StatusCode> {
-    let fallback = oteryn_ui::preferred_language(&headers);
-    digest(&pool, language(q.lang.as_deref().unwrap_or(fallback))?).await
-}
-async fn local(
-    State(pool): State<PgPool>,
-    Path(lang): Path<String>,
-) -> Result<Response, StatusCode> {
-    digest(&pool, language(&lang)?).await
 }
 async fn ticker(
     State(pool): State<PgPool>,
@@ -286,9 +335,13 @@ async fn local_ticker(
         render_ticker(&pool, language(&lang)?, OffsetDateTime::now_utc()).await,
     ))
 }
-async fn digest(pool: &PgPool, lang: &'static str) -> Result<Response, StatusCode> {
+async fn digest(
+    pool: &PgPool,
+    lang: &'static str,
+    status: Option<oteryn_ui::HomeStatus>,
+) -> Result<Response, StatusCode> {
     use askama::Template;
-    let cards = cards(pool, lang, OffsetDateTime::now_utc()).await;
+    let cards = digest_cards(pool, lang, OffsetDateTime::now_utc(), status).await;
     let mut body = String::new();
     if page_state(&cards) != PageState::Complete {
         body.push_str(&format!(
@@ -312,6 +365,9 @@ async fn digest(pool: &PgPool, lang: &'static str) -> Result<Response, StatusCod
         ));
         body.push_str(&match c.state {
             SourceState::Empty => format!("<p>{}</p>", text(lang, "empty")),
+            SourceState::Unavailable if c.kind == "liveops" => {
+                format!("<p>{}</p>", oteryn_ui::text(lang, "thais-home-no-data"))
+            }
             SourceState::Unavailable => format!("<p>{}</p>", text(lang, "unavailable")),
             SourceState::Present => render_items(&c.items),
         });
@@ -351,6 +407,39 @@ fn response(html: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn world_status_uses_only_fresh_counts() {
+        for lang in ["pl", "en"] {
+            for missing in [
+                None,
+                Some(oteryn_ui::HomeStatus {
+                    worlds_total: 2,
+                    ..Default::default()
+                }),
+            ] {
+                let card = world_card(lang, missing);
+                assert_eq!(card.state, SourceState::Unavailable);
+                assert!(card.items.is_empty());
+            }
+            let card = world_card(
+                lang,
+                Some(oteryn_ui::HomeStatus {
+                    worlds_fresh: 1,
+                    worlds_total: 2,
+                    online: Some(0),
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(card.state, SourceState::Present);
+            assert!(card.items[0].body.ends_with(": 0"));
+            assert!(
+                card.items[0]
+                    .title
+                    .ends_with(if lang == "pl" { "1 z 2" } else { "1 of 2" })
+            );
+        }
+    }
+
     #[test]
     fn digest_states_and_localization() {
         let mut cards = vec![Card {

@@ -301,10 +301,30 @@ async fn custom(
 #[derive(Template)]
 #[template(path = "pages/start.html", config = "src/pages/askama.toml")]
 struct StartPage {
-    chrome: oteryn_ui::Chrome,
+    chrome: StartChrome,
     title: String,
     body: String,
     ticket_notice: String,
+}
+
+// The shared setup list asks for a separate label when downloads are off.
+// Use the same client guidance as the three steps on the portal start page.
+struct StartChrome(oteryn_ui::Chrome);
+
+impl std::ops::Deref for StartChrome {
+    type Target = oteryn_ui::Chrome;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl StartChrome {
+    fn text(&self, key: &str) -> String {
+        self.0.text(match key {
+            "thais-home-client-unavailable" => "thais-home-client-info",
+            _ => key,
+        })
+    }
 }
 
 fn fallback_label(lang: &str, key: &str, available: bool) -> String {
@@ -441,7 +461,7 @@ async fn show_page(
             title
         };
         return oteryn_web::render(&StartPage {
-            chrome,
+            chrome: StartChrome(chrome),
             title,
             body,
             ticket_notice,

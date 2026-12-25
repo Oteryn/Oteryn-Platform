@@ -6,7 +6,7 @@
   <p><a href="/{{ chrome.lang }}/download">{{ chrome.text("download-all-channels") }}</a></p>
 {% endif %}
 {% if releases.is_empty() %}
-  <p>{{ chrome.text("thais-home-client-unavailable") }}</p>
+  <p>{{ chrome.text("onboarding-unavailable") }}</p>
 {% endif %}
 {% for release in releases %}
 <section class="op-card op-stack">

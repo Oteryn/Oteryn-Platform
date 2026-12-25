@@ -950,6 +950,7 @@ async fn response_html(response: axum::response::Response, path: &str) -> String
 fn scheduled_public_app(pool: &PgPool) -> Router {
     let seo = oteryn_web::seo::Seo::new("https://portal.example", true).unwrap();
     web::public_router(pool.clone())
+        .fallback(oteryn_web::redirects::redirect)
         .merge(crate::today::router(pool.clone()))
         .merge(oteryn_web::search::routes(
             oteryn_web::search::SearchState {
@@ -1059,7 +1060,7 @@ async fn assert_scheduled_event_readers(app: &Router, month: &str, visible: bool
             .await
             .unwrap();
         if visible {
-            assert_eq!(alias.status(), StatusCode::SEE_OTHER);
+            assert_eq!(alias.status(), StatusCode::MOVED_PERMANENTLY);
             assert_eq!(alias.headers()[header::LOCATION], detail);
         } else {
             assert_eq!(alias.status(), StatusCode::NOT_FOUND);
@@ -1521,7 +1522,7 @@ async fn events_archive_alias_preserves_valid_pagination() {
         ("/events?page=2", "/pl/events?page=2"),
     ] {
         let response = request(app.clone(), path).await;
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(response.headers()[header::LOCATION], expected);
     }
     let response = request(app, "/events?page=invalid").await;
@@ -1566,7 +1567,7 @@ async fn postgres_event_detail_alias_resolves_only_published_localized_slugs() {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(response.headers()[header::LOCATION], expected);
         assert_eq!(
             request(app.clone(), expected).await.status(),
@@ -1588,7 +1589,7 @@ async fn postgres_event_detail_alias_resolves_only_published_localized_slugs() {
         )
         .await
         .unwrap();
-    assert_eq!(fallback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(fallback.status(), StatusCode::MOVED_PERMANENTLY);
     assert_eq!(
         fallback.headers()[header::LOCATION],
         "/en/events/english-event"
@@ -1770,7 +1771,7 @@ async fn events_archive_alias_negotiates_language_with_pagination() {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(response.headers()[header::LOCATION], expected);
     }
 }
@@ -1825,7 +1826,7 @@ async fn postgres_event_alias_keeps_legacy_identity_across_languages() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(reply.status(), StatusCode::SEE_OTHER);
+            assert_eq!(reply.status(), StatusCode::MOVED_PERMANENTLY);
             assert_eq!(reply.headers()[header::LOCATION], location);
             let export = public_html(&app, &format!("{location}/event.ics")).await;
             assert!(export.contains(&format!("UID:{legacy}@oteryn.com")));

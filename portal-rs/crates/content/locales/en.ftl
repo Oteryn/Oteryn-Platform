@@ -28,3 +28,7 @@ media-upload-conflict-description = Open the media form again to upload a differ
 media-upload-back = Back to the media form
 
 reason = Reason for change
+media-alt-default = English description (also used if the Polish description is empty)
+media-alt-pl = Polish description
+media-decorative-en = Decorative image in English
+media-decorative-pl = Decorative image in Polish

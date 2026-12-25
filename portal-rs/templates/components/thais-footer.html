@@ -61,11 +61,12 @@
   </div>
   <div class="wrap foot-bottom">
     <p class="foot-copyright">{{ chrome.text("stage-copyright") }}</p>
-    {% if chrome.first_link("terms,privacy").is_some() %}
+    {% if chrome.first_link("terms,privacy,cookies").is_some() %}
     <nav class="foot-legal" aria-label="{{ chrome.text("thais-foot-legal") }}">
       {% for key in ["terms", "privacy"] %}
       {% if let Some(link) = chrome.link(key) %}<a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a>{% endif %}
       {% endfor %}
+      {% if let Some(link) = chrome.link("cookies") %}<a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{% if chrome.lang == "pl" %}Polityka plików cookie{% else %}Cookie policy{% endif %}</a>{% endif %}
     </nav>
     {% endif %}
     <nav class="foot-langs" aria-label="{{ chrome.text("thais-foot-language") }}">
