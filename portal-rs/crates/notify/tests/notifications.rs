@@ -570,3 +570,77 @@ fn password_changed_notice_names_revoked_credentials() {
         }
     }
 }
+
+#[test]
+fn account_and_journal_templates_render_in_the_selected_language() {
+    for (template, en, pl) in [
+        (
+            EmailTemplate::RecoveryKeyConfirmed,
+            "Recovery key set up",
+            "Utworzono klucz odzyskiwania",
+        ),
+        (
+            EmailTemplate::TotpConfirmed,
+            "Authenticator app set up",
+            "Skonfigurowano aplikację uwierzytelniającą",
+        ),
+        (
+            EmailTemplate::JournalReminder {
+                intent: Uuid::now_v7(),
+            },
+            "Oteryn journal reminder",
+            "Przypomnienie z dziennika Oteryn",
+        ),
+    ] {
+        for (locale, lang, subject) in [(Locale::En, "en", en), (Locale::Pl, "pl", pl)] {
+            let message = template.render(locale).unwrap();
+            assert_eq!(message.subject, subject);
+            assert!(message.text.starts_with(&format!("{subject}\n\n")));
+            assert!(message.html.contains(&format!("lang=\"{lang}\"")));
+            assert!(message.html.contains(subject));
+        }
+    }
+}
+
+#[tokio::test]
+async fn security_mail_retry_delivers_once_after_restart() -> Result<()> {
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let mut tx = db.pool.begin().await?;
+    let id = db
+        .service()
+        .enqueue(&mut tx, Uuid::now_v7(), &EmailTemplate::TotpConfirmed)
+        .await?
+        .ok_or("expected security email")?;
+    tx.commit().await?;
+    let first = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("expected first attempt")?;
+    assert!(db.service().deliver(&first, &Failure).await.is_err());
+    assert!(outbox::finish(&db.pool, &first, Some("temporary mail failure"), false).await?);
+    outbox::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(first.id)
+        .execute(&db.pool)
+        .await?;
+    let (left, right) = tokio::try_join!(
+        outbox::claim(&db.pool, 1, 60),
+        outbox::claim(&db.pool, 1, 60)
+    )?;
+    let mut claimed = left.into_iter().chain(right);
+    let retry = claimed.next().ok_or("expected retry")?;
+    assert!(claimed.next().is_none());
+    assert_eq!(retry.id, first.id);
+    assert_eq!(retry.attempts, 2);
+    let capture = Arc::new(CaptureSender::default());
+    for _ in 0..2 {
+        let worker = Delivery::new(db.service(), capture.clone(), None)?;
+        assert_eq!(worker.deliver(&retry).await?, Dispatch::Complete);
+    }
+    assert!(outbox::finish(&db.pool, &retry, None, false).await?);
+    let emails = capture.emails.lock().unwrap().clone();
+    assert_eq!(emails.len(), 1);
+    assert_eq!(emails[0].id, id);
+    assert_eq!(emails[0].subject, "Authenticator app set up");
+    assert!(emails[0].unsubscribe.is_none());
+    db.close().await
+}
