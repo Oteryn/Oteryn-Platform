@@ -56,6 +56,8 @@ struct Proceeds {
 }
 #[derive(Debug)]
 struct Payment {
+    request: Uuid,
+    outstanding: bool,
     applied: i64,
     released: i64,
     payable: bool,
@@ -350,6 +352,7 @@ impl Runtime {
     }
     async fn cards(
         &self,
+        lang: &str,
         actor: Option<Uuid>,
         listing: Option<Uuid>,
         only_own: bool,
@@ -359,14 +362,7 @@ impl Runtime {
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
         let mut cards = vec![];
-        let rows = candidate_page(&mut tx, actor, listing, only_own, cursor).await?;
-        let next = if rows.len() == 50 {
-            rows.last()
-                .map(|r| format!("{}:{}", r.created_at.unix_timestamp_nanos(), r.id))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (rows, next) = candidate_page(&mut tx, actor, listing, only_own, cursor).await?;
         tx.commit().await?;
         // Bound work to one candidate page; release issuer locks between candidates.
         for candidate in rows {
@@ -384,6 +380,7 @@ impl Runtime {
             let Some(candidate) =
                 candidate_page(&mut tx, actor, Some(candidate.id), only_own, None)
                     .await?
+                    .0
                     .pop()
             else {
                 continue;
@@ -409,13 +406,13 @@ impl Runtime {
                 && !candidate.annulled
                 && !candidate.payment_failed
                 && !cancelling;
-            let eligible = row.state == State::Active
+            let visible = row.state == State::Active
                 && !candidate.payment_failed
                 && !candidate.annulled
                 && !cancelling
                 && consent
                 && !refused
-                && (candidate.payment_deadline.is_none() || payment_buyer)
+                && candidate.payment_deadline.is_none()
                 && self
                     .authority()
                     .escrow_ready(&mut tx, &row)
@@ -425,6 +422,13 @@ impl Runtime {
                 .fetch_one(&mut *tx)
                 .await?;
             let payment_expired = awaiting_payment && candidate.payment_deadline <= Some(now);
+            let payment_ready = payment_buyer
+                && awaiting_payment
+                && self
+                    .authority()
+                    .settlement_escrow_ready(&mut tx, &row)
+                    .await
+                    .map_err(core_error)?;
             let payment = if payment_buyer && !candidate.annulled && !candidate.payment_failed {
                 let due = candidate.payment_due.ok_or(Error::Conflict)?;
                 let scoped = oteryn_wallet::op_auth::enabled()
@@ -434,13 +438,14 @@ impl Runtime {
                         actor.ok_or(Error::Conflict)?,
                     )
                     .await?;
+                let outstanding = awaiting_payment && !payment_expired && due > 0;
                 Some(Payment {
+                    request: oteryn_core::new_id(),
+                    outstanding,
                     applied: candidate.payment_applied.ok_or(Error::Conflict)?,
                     released: candidate.payment_released.ok_or(Error::Conflict)?,
-                    payable: awaiting_payment
-                        && !payment_expired
-                        && eligible
-                        && due > 0
+                    payable: outstanding
+                        && payment_ready
                         && row.price <= oteryn_wallet::MAX_BALANCE,
                     scoped,
                     due,
@@ -460,7 +465,6 @@ impl Runtime {
             } else {
                 false
             };
-            let visible = eligible && candidate.payment_deadline.is_none();
             let can_bid = visible
                 && actor.is_some()
                 && !owner
@@ -531,7 +535,7 @@ impl Runtime {
                 name
             } else {
                 translated(
-                    "en",
+                    lang,
                     if row.kind == Kind::Character {
                         "character"
                     } else {
@@ -541,7 +545,7 @@ impl Runtime {
             };
             let bid_reserve = if self.config.coin_maturity
                 && listing.is_some()
-                && eligible
+                && (visible || payment_ready)
                 && row.currency == Currency::Coins
                 && row.leader.is_some()
                 && row.leader == actor
@@ -836,10 +840,11 @@ async fn index(
         Err(_) => return invalid_catalogue_cursor(&lang),
     };
     match runtime
-        .cards(session.account_id().await, None, false, cursor)
+        .cards(&lang, session.account_id().await, None, false, cursor)
         .await
     {
         Ok((cards, next)) => {
+            page.csrf = session.existing_csrf_token().await.unwrap_or_default();
             page.cards = cards;
             page.next = next;
         }
@@ -1963,8 +1968,9 @@ async fn own(
         Ok(c) => c,
         Err(_) => return invalid_catalogue_cursor(&lang),
     };
-    match runtime.cards(Some(actor), None, true, cursor).await {
+    match runtime.cards(&lang, Some(actor), None, true, cursor).await {
         Ok((cards, next)) => {
+            page.csrf = session.existing_csrf_token().await.unwrap_or_default();
             page.cards = cards;
             page.next = next;
         }
@@ -1986,7 +1992,7 @@ async fn detail(
     page.detail = true;
     page.csrf = session.csrf_token().await.unwrap_or_default();
     let actor = session.account_id().await;
-    match runtime.cards(actor, Some(id), false, None).await {
+    match runtime.cards(&lang, actor, Some(id), false, None).await {
         Ok((cards, next)) => {
             if let Some(actor) = actor
                 && cards.first().is_some_and(|card| !card.owner)
@@ -2332,8 +2338,9 @@ async fn candidate_page(
     listing: Option<Uuid>,
     only_own: bool,
     cursor: Option<(OffsetDateTime, Uuid)>,
-) -> Result<Vec<Candidate>, Error> {
-    Ok(sqlx::query_as(
+) -> Result<(Vec<Candidate>, String), Error> {
+    const CANDIDATES: usize = 50;
+    let mut rows: Vec<Candidate> = sqlx::query_as(
         "SELECT l.*,p.buyer AS payment_buyer,p.deadline AS payment_deadline,
                 CASE WHEN p.listing_id IS NOT NULL THEN GREATEST(p.price-p.original_reserve,0) END AS payment_due,
                 CASE WHEN p.listing_id IS NOT NULL THEN LEAST(p.price,p.original_reserve) END AS payment_applied,
@@ -2354,15 +2361,24 @@ async fn candidate_page(
                 OR EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=l.id AND s.buyer=$3)
                 OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales s WHERE s.listing_id=l.id AND s.buyer=$3))
            AND ($4::timestamptz IS NULL OR (l.created_at,l.id)<($4,$5))
-         ORDER BY l.created_at DESC,l.id DESC LIMIT 50",
+         ORDER BY l.created_at DESC,l.id DESC LIMIT $6",
     )
     .bind(listing)
     .bind(only_own)
     .bind(actor)
     .bind(cursor.map(|c| c.0))
     .bind(cursor.map(|c| c.1))
+    .bind((CANDIDATES + 1) as i64)
     .fetch_all(db)
-    .await?)
+    .await?;
+    let next = if rows.len() > CANDIDATES {
+        rows.truncate(CANDIDATES);
+        let last = &rows[CANDIDATES - 1];
+        format!("{}:{}", last.created_at.unix_timestamp_nanos(), last.id)
+    } else {
+        String::new()
+    };
+    Ok((rows, next))
 }
 #[cfg(test)]
 mod catalogue_tests {
@@ -2463,7 +2479,11 @@ mod catalogue_tests {
             let mut page = Page::new(lang);
             page.detail = true;
             page.request = uid("50");
-            page.cards = db.runtime.cards(actor, Some(listing), false, None).await?.0;
+            page.cards = db
+                .runtime
+                .cards(lang, actor, Some(listing), false, None)
+                .await?
+                .0;
             Ok::<_, Box<dyn std::error::Error>>(page.render()?)
         };
         let (off_en, off_pl) = (
@@ -4246,6 +4266,36 @@ mod catalogue_tests {
     }
 
     #[tokio::test]
+    async fn postgres_private_card_headings_follow_page_language()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = BrowserFixture::new().await;
+        sqlx::query("UPDATE bazaar_listings SET state='cancelled'")
+            .execute(&db.pool)
+            .await?;
+        for (kind, pl, en) in [
+            ("item", "Przedmiot", "Item"),
+            ("character", "Postać", "Character"),
+        ] {
+            sqlx::query("UPDATE bazaar_listings SET kind=$1::text::bazaar_kind")
+                .bind(kind)
+                .execute(&db.pool)
+                .await?;
+            for (lang, heading) in [("pl", pl), ("en", en)] {
+                let mut page = Page::new(lang);
+                page.cards = db
+                    .runtime
+                    .cards(lang, Some(uid("11")), None, true, None)
+                    .await?
+                    .0;
+                assert!(page.render()?.contains(&format!(">{heading}</a></h2>")));
+            }
+        }
+        db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn postgres_terminal_history_cannot_hide_active_catalogue_candidate()
     -> Result<(), Box<dyn std::error::Error>> {
         let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -4264,16 +4314,21 @@ mod catalogue_tests {
                 .bind(listing).bind(Uuid::now_v7()).bind(n).execute(&mut *db).await?;
             sqlx::query("INSERT INTO bazaar_authority_assets(listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,session_hash,quantity,publication_consent,input_binding) VALUES($1,$1,$1,$1,$1,1,$2,1,true,'catalogue-test')").bind(listing).bind([1_u8;32].as_slice()).execute(&mut *db).await?;
         }
-        let page = candidate_page(&mut db, None, None, false, None).await?;
+        let (page, next) = candidate_page(&mut db, None, None, false, None).await?;
         assert_eq!(page.len(), 1);
+        assert!(next.is_empty());
         assert_eq!(page[0].id, active);
         sqlx::query("UPDATE bazaar_listings SET state='active'")
             .execute(&mut *db)
             .await?;
-        let page = candidate_page(&mut db, None, None, false, None).await?;
+        let (page, next) = candidate_page(&mut db, None, None, false, None).await?;
         assert_eq!(page.len(), 50);
         let last = &page[49];
-        let second =
+        assert_eq!(
+            next,
+            format!("{}:{}", last.created_at.unix_timestamp_nanos(), last.id)
+        );
+        let (second, _) =
             candidate_page(&mut db, None, None, false, Some((last.created_at, last.id))).await?;
         assert_eq!(second.len(), 50);
         assert!(
@@ -4281,8 +4336,20 @@ mod catalogue_tests {
                 .iter()
                 .any(|row| page.iter().any(|first| first.id == row.id))
         );
+        // The first row on page two has exactly 50 candidates behind it.
+        let anchor = &second[0];
+        let (full, next) = candidate_page(
+            &mut db,
+            None,
+            None,
+            false,
+            Some((anchor.created_at, anchor.id)),
+        )
+        .await?;
+        assert_eq!(full.len(), 50);
+        assert!(next.is_empty());
         let last = &second[49];
-        let third =
+        let (third, _) =
             candidate_page(&mut db, None, None, false, Some((last.created_at, last.id))).await?;
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].id, active);
@@ -4308,7 +4375,7 @@ async fn r7_character_sale_finalizing_until_unlock() -> Result<(), Box<dyn std::
         .await?;
     let (cards, _) = db
         .runtime
-        .cards(Some(uid("11")), Some(uid("20")), true, None)
+        .cards("en", Some(uid("11")), Some(uid("20")), true, None)
         .await?;
     assert_eq!(cards[0].state, "finalizing");
     db.end().await;
