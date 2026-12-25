@@ -1,5 +1,6 @@
 //! Owner-only character services. Game remains the lifecycle and name authority.
 mod browser;
+pub mod namelock;
 pub(crate) use browser::{DeletionOutcome, browser_enabled, text as browser_text};
 pub(crate) mod operator;
 mod projection;
@@ -28,6 +29,7 @@ pub struct Settings {
     pub schedule_deletion: bool,
     pub cancel_deletion: bool,
     pub rename: bool,
+    pub namelock: bool,
     pub placement: world_transfer::Flags,
     pub projection_enabled: bool,
     /// Keep exchange enabled to drain outstanding commands when submissions stop.
@@ -47,6 +49,13 @@ pub struct Price {
     pub coins: i64,
 }
 impl Settings {
+    pub fn namelock_ready(&self, projection: &Self) -> bool {
+        self.permits(&Action::Rename {
+            requested_name: String::new(),
+        }) && projection.projection_ready()
+            && self.projection_authority == projection.projection_authority
+    }
+
     fn projection_ready(&self) -> bool {
         self.projection_enabled
             && valid_authority(&self.projection_authority)
@@ -96,6 +105,7 @@ struct DeletionConfirmation {
 
 #[derive(Clone)]
 struct RenameConfirmation {
+    lock_quote: Option<String>,
     name: String,
     revision: u64,
 }
@@ -261,7 +271,11 @@ impl Services {
                 actor,
                 request,
                 None,
-                Some(&RenameConfirmation { name, revision }),
+                Some(&RenameConfirmation {
+                    name,
+                    revision,
+                    lock_quote: None,
+                }),
             )
             .await
         }
@@ -322,6 +336,9 @@ impl Services {
                 return Err(Error::BadInput);
             }
             binding.push_str(&format!(":{}:{}", confirmation.revision, confirmation.name));
+            if let Some(quote) = &confirmation.lock_quote {
+                binding.push_str(&format!(":namelock:{quote}"));
+            }
             Some(confirmation)
         } else {
             None
@@ -356,6 +373,12 @@ impl Services {
         }
         if matches!(request.action, Action::Schedule) && deletion_restore_hold(&mut tx).await? {
             return Err(Error::Unavailable);
+        }
+        if self.settings.namelock && confirmation.is_some() {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 20261222))")
+                .bind(request.character_id.to_string())
+                .execute(&mut *tx)
+                .await?;
         }
         // Bazaar custody writers take the issuer row before Character publication.
         // Read custody in a separate statement after waiting for those writers.
@@ -398,10 +421,26 @@ impl Services {
         {
             return Err(Error::Conflict);
         }
-        let rename_policy = if matches!(request.action, Action::Rename { .. }) {
-            if !self
-                .rename_cooldown_elapsed(&mut tx, request.character_id)
+        let claim = if let (Some(confirmed), Action::Rename { requested_name }) =
+            (confirmation, &request.action)
+        {
+            if self.settings.namelock
+                && (state.name.eq_ignore_ascii_case(requested_name)
+                    || namelock::rename_blocked(&mut tx, request.character_id).await?)
+            {
+                return Err(Error::Conflict);
+            }
+            self.name_lock(&mut tx, request.character_id)
                 .await?
+                .confirm(confirmed.lock_quote.as_deref(), request.accepted_price)?
+        } else {
+            None
+        };
+        let rename_policy = if matches!(request.action, Action::Rename { .. }) {
+            if claim.is_none()
+                && !self
+                    .rename_cooldown_elapsed(&mut tx, request.character_id)
+                    .await?
             {
                 return Err(Error::Conflict);
             }
@@ -419,7 +458,7 @@ impl Services {
         let mut credit = None;
         let mut reservation = None;
         let mut price = None;
-        if matches!(request.action, Action::Rename { .. }) {
+        if claim.is_none() && matches!(request.action, Action::Rename { .. }) {
             let accepted_price = request
                 .accepted_price
                 .filter(|n| *n >= 0)
@@ -472,6 +511,17 @@ impl Services {
             .bind(revision)
             .bind(duration)
             .bind(&confirmed.name)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some((stream, revision)) = claim {
+            sqlx::query(
+                "UPDATE character_service_orders SET namelock_stream_id=$2,
+                namelock_revision=$3,namelock_claim='pending' WHERE operation_id=$1",
+            )
+            .bind(command.operation_id)
+            .bind(stream)
+            .bind(revision)
             .execute(&mut *tx)
             .await?;
         }
@@ -667,6 +717,24 @@ impl Services {
             }
         }
         if !contradictory && !row.try_get::<bool, _>("held")? {
+            // Drain a saved claim even after new free submissions are disabled.
+            if financial == "FREE"
+                && wire::string(&v, "command")? == wire::RENAME
+                && row.try_get::<Option<Uuid>, _>("credit_from")?.is_none()
+            {
+                if reopened && committed && namelock::hold_competing_claim(&mut tx, id).await? {
+                    tx.commit().await?;
+                    return Err(Error::Conflict);
+                }
+                sqlx::query(
+                    "UPDATE character_service_orders SET namelock_claim=$2
+                     WHERE operation_id=$1 AND namelock_stream_id IS NOT NULL",
+                )
+                .bind(id)
+                .bind(if committed { "consumed" } else { "released" })
+                .execute(&mut *tx)
+                .await?;
+            }
             if financial == "RESERVED" {
                 next = self
                     .reconcile_reserved_in(

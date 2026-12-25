@@ -3,6 +3,27 @@
 mod unit {
     use super::super::*;
     #[test]
+    fn namelock_flag_requires_qualified_dependencies() {
+        let qualified = super::settings();
+        assert!(!Settings::default().namelock);
+        assert!(qualified.namelock_ready(&qualified));
+        for disable in [
+            |s: &mut Settings| s.enabled = false,
+            |s: &mut Settings| s.rename = false,
+            |s: &mut Settings| s.wallet_enabled = false,
+            |s: &mut Settings| s.projection_enabled = false,
+            |s: &mut Settings| s.exchange_enabled = false,
+            |s: &mut Settings| s.clock_uncertainty_seconds = None,
+            |s: &mut Settings| s.projection_authority.clear(),
+        ] {
+            let mut settings = qualified.clone();
+            disable(&mut settings);
+            assert!(!settings.namelock_ready(&qualified));
+        }
+        assert!(!qualified.namelock_ready(&Settings::default()));
+    }
+
+    #[test]
     fn flags_default_off_and_schedule_requires_cancellation() {
         let mut s = Settings::default();
         assert!(!s.placement.world_transfer);
@@ -127,6 +148,7 @@ fn settings() -> Settings {
         schedule_deletion: true,
         cancel_deletion: true,
         rename: true,
+        namelock: false,
         placement: world_transfer::Flags::default(),
         projection_enabled: true,
         exchange_enabled: true,
@@ -227,6 +249,7 @@ impl Services {
         // Tests removing a projection still submit the quote from the seeded state.
         let (name, revision) = quoted.unwrap_or_else(|| ("Aldric".into(), "8".into()));
         let quote = RenameConfirmation {
+            lock_quote: None,
             name,
             revision: wire::number(&revision, false)?,
         };
@@ -3011,6 +3034,7 @@ async fn stale_session_generation_during_service_wait_rolls_back_rename() {
                     request,
                     Some(&proof),
                     Some(&RenameConfirmation {
+                        lock_quote: None,
                         name: "Aldric".into(),
                         revision: 8,
                     }),
@@ -3059,6 +3083,7 @@ async fn stale_session_generation_during_service_wait_rolls_back_rename() {
             request,
             Some(&proof),
             Some(&RenameConfirmation {
+                lock_quote: None,
                 name: "Aldric".into(),
                 revision: 8,
             }),
@@ -7013,5 +7038,262 @@ async fn postgres_sex_change_waits_for_a_paid_store_change() {
         }
     }
     tx.rollback().await.unwrap();
+    db.close().await;
+}
+
+struct LockedOwner {
+    services: Services,
+    actor: Uuid,
+    character: Uuid,
+    stream: Uuid,
+}
+
+impl LockedOwner {
+    async fn new(db: &Database) -> Self {
+        let owner = Self {
+            services: Services::new(
+                db.pool.clone(),
+                Settings {
+                    namelock: true,
+                    ..settings()
+                },
+            ),
+            actor: Uuid::now_v7(),
+            character: Uuid::now_v7(),
+            stream: Uuid::now_v7(),
+        };
+        seed(&owner.services, owner.actor, owner.character, 100).await;
+        owner.decision(owner.stream, 1, "active").await.unwrap();
+        owner
+    }
+
+    async fn decision(&self, stream: Uuid, revision: i64, state: &str) -> Result<(), Error> {
+        let mut tx = self.services.pool.begin().await?;
+        namelock::apply(
+            &mut tx,
+            namelock::Decision {
+                character: self.character,
+                stream,
+                revision,
+                state,
+                reason: "OFFENSIVE_NAME",
+                expires_at: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn issue(&self, name: &str) -> Result<commands::CommandStatus, Error> {
+        let mut request = rename(self.character);
+        request.action = Action::Rename {
+            requested_name: name.into(),
+        };
+        request.accepted_price = Some(0);
+        self.services
+            .request_in_session(
+                self.actor,
+                request,
+                None,
+                Some(&RenameConfirmation {
+                    lock_quote: Some(format!("{}:1", self.stream)),
+                    name: "Aldric".into(),
+                    revision: 8,
+                }),
+            )
+            .await
+    }
+
+    async fn status(&self) -> String {
+        sqlx::query_scalar("SELECT state FROM character_namelock_status WHERE stream_id=$1")
+            .bind(self.stream)
+            .fetch_one(&self.services.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn postgres_namelock_concurrent_renames_claim_once() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let owner = LockedOwner::new(&db).await;
+    let (first, second) = tokio::join!(owner.issue("Aldric Vale"), owner.issue("Aldric Vale"));
+    assert_ne!(first.is_ok(), second.is_ok());
+    let cmd = first.or(second).unwrap();
+    let decided = current(&db.pool).await;
+    let raw = receipt(&cmd, true, 3).replace("1790000002", &decided.to_string());
+    let drain = Services::new(db.pool.clone(), settings());
+    drain.receive(raw.as_bytes()).await.unwrap();
+    drain.receive(raw.as_bytes()).await.unwrap();
+    owner.decision(owner.stream, 1, "active").await.unwrap();
+    assert_eq!(owner.status().await, "lifted");
+    assert_eq!(balance(&owner.services, owner.actor).await, (100, 0));
+    let service = &owner.services;
+    service
+        .ingest(
+            snapshot(owner.actor, owner.character, 2, 9, "ACTIVE", None, decided).as_bytes(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .request_rename_fixture(owner.actor, rename(owner.character))
+            .await,
+        Err(Error::Conflict)
+    ));
+    let next = Uuid::now_v7();
+    owner.decision(next, 1, "active").await.unwrap();
+    let browser = DeletionBrowser::new(service, owner.actor, owner.character).await;
+    let mut form = browser.form(service, "rename").await;
+    form.push(("requested_name".into(), "Aldric Vale".into()));
+    assert_eq!(
+        browser.submit(service, form.clone()).await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(browser.submit(service, form).await, StatusCode::ACCEPTED);
+    assert_eq!(balance(service, owner.actor).await, (100, 0));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_namelock_rejection_preserves_credit_and_retry() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let owner = LockedOwner::new(&db).await;
+    let service = &owner.services;
+    let paid = Services::new(db.pool.clone(), settings());
+    let prior = paid
+        .request_rename_fixture(owner.actor, rename(owner.character))
+        .await
+        .unwrap();
+    paid.receive(receipt(&prior, false, 3).as_bytes())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE character_service_orders SET financial_state='RECOVERY_REQUIRED' WHERE operation_id=$1")
+        .bind(prior.operation_id).execute(&db.pool).await.unwrap();
+    let cmd = owner.issue("Aldric Vale").await.unwrap();
+    service
+        .receive(receipt(&cmd, false, 3).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(owner.status().await, "active");
+    let retry = owner.issue("Aldric Vale").await.unwrap();
+    service
+        .receive(receipt(&retry, true, 3).as_bytes())
+        .await
+        .unwrap();
+    let unused: bool = sqlx::query_scalar(
+        "SELECT credit_used_by IS NULL FROM character_service_orders WHERE operation_id=$1",
+    )
+    .bind(prior.operation_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(unused);
+    assert_eq!(owner.status().await, "lifted");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_namelock_blocks_old_name_bazaar_service_and_placement() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let owner = LockedOwner::new(&db).await;
+    assert!(matches!(
+        owner.issue("Admin Vale").await,
+        Err(Error::NameNotAllowed)
+    ));
+    assert!(owner.issue("Aldric").await.is_err());
+    assert!(owner.issue("ALDRIC").await.is_err());
+    let mut tx = db.pool.begin().await.unwrap();
+    let listing =
+        bazaar_character_listing(&mut tx, owner.actor, owner.character, Uuid::now_v7()).await;
+    sqlx::query("UPDATE bazaar_listings SET state='active' WHERE id=$1")
+        .bind(listing)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        owner.issue("Aldric Vale").await,
+        Err(Error::Conflict)
+    ));
+    let other = LockedOwner::new(&db).await;
+    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+        VALUES(uuidv7(),uuidv7(),uuidv7()::text,'ChangeCharacterSex',$1,jsonb_build_object('character_id',$2::uuid)::text,'{}')")
+        .bind(other.actor).bind(other.character).execute(&db.pool).await.unwrap();
+    assert!(matches!(
+        other.issue("Aldric Vale").await,
+        Err(Error::Conflict)
+    ));
+    assert_no_service_issuance(&owner.services, owner.actor).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_namelock_commit_and_reopen_preserve_newer_decision() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let owner = LockedOwner::new(&db).await;
+    let cmd = owner.issue("Aldric Vale").await.unwrap();
+    owner
+        .services
+        .receive(receipt(&cmd, true, 3).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(owner.status().await, "lifted");
+    owner.decision(owner.stream, 2, "lifted").await.unwrap();
+    owner.decision(owner.stream, 1, "active").await.unwrap();
+    assert!(owner.decision(owner.stream, 2, "active").await.is_err());
+    restore_exchange(&db.pool)
+        .notice(restore_notice(3).1.as_bytes())
+        .await
+        .unwrap();
+    owner
+        .services
+        .receive(receipt(&cmd, false, 4).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(owner.status().await, "lifted");
+    let state: (String, String) = sqlx::query_as(
+        "SELECT financial_state,namelock_claim FROM character_service_orders WHERE operation_id=$1",
+    )
+    .bind(cmd.operation_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("FREE".into(), "released".into()));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_namelock_owner_pages_and_stale_quote() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let owner = LockedOwner::new(&db).await;
+    let service = &owner.services;
+    let browser = DeletionBrowser::new(service, owner.actor, owner.character).await;
+    let page = browser.page(service).await.1;
+    assert!(page.contains("offensive language") && !page.contains("OFFENSIVE_NAME"));
+    let actions = service
+        .overview_actions(owner.actor, owner.character)
+        .await
+        .unwrap();
+    assert!(
+        actions
+            .lock
+            .message("en")
+            .is_some_and(|message| page.contains(&message))
+    );
+    let mut form = browser.form(service, "rename").await;
+    assert!(form.contains(&("accepted_price".into(), "0".into())));
+    form.push(("requested_name".into(), "Aldric Vale".into()));
+    owner.decision(Uuid::now_v7(), 1, "active").await.unwrap();
+    assert!(browser.page(service).await.1.contains("Several name locks"));
+    assert_eq!(browser.submit(service, form).await, StatusCode::CONFLICT);
+    assert_no_service_issuance(service, owner.actor).await;
     db.close().await;
 }

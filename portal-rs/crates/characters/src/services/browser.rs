@@ -28,6 +28,8 @@ struct Page {
     lifecycle: &'static str,
     sudo: bool,
     overview_enabled: bool,
+    lock_message: Option<String>,
+    lock_quote: Option<String>,
     price: String,
     credit: bool,
     operations: Vec<Operation>,
@@ -149,6 +151,7 @@ pub(super) async fn show_with(
             .owner_actions(&mut tx, actor, character, &state, current, sudo)
             .await?;
         let OwnerActions {
+            lock,
             waiting,
             can_mutate,
             credit,
@@ -254,6 +257,8 @@ pub(super) async fn show_with(
             } else {
                 "active"
             },
+            lock_message: lock.message(lang),
+            lock_quote: lock.quote(),
             price: price.map(|p| p.coins.to_string()).unwrap_or_default(),
             credit,
             sudo: can_mutate,
@@ -268,6 +273,7 @@ pub(super) async fn show_with(
     }
 }
 pub(crate) struct OwnerActions {
+    pub(crate) lock: namelock::Lock,
     waiting: bool,
     can_mutate: bool,
     credit: bool,
@@ -331,17 +337,23 @@ impl Services {
             .rename_price
             .as_ref()
             .is_some_and(|p| p.valid());
+        let lock = self.name_lock(tx, character).await?;
+        let free = matches!(lock, namelock::Lock::Active(..));
+        let rename = permits(&Action::Rename {
+            requested_name: String::new(),
+        }) && !matches!(lock, namelock::Lock::Held(_))
+            && (free || credit || price_available)
+            && Self::rename_issuance_open(tx).await?
+            && (!self.settings.namelock || !namelock::rename_blocked(tx, character).await?)
+            && (free || self.rename_cooldown_elapsed(tx, character).await?);
         Ok(OwnerActions {
+            lock,
             waiting,
             can_mutate,
             credit,
             schedule: schedule && !schedule_held,
             cancel,
-            rename: permits(&Action::Rename {
-                requested_name: String::new(),
-            }) && (credit || price_available)
-                && Self::rename_issuance_open(tx).await?
-                && self.rename_cooldown_elapsed(tx, character).await?,
+            rename,
         })
     }
 
@@ -868,7 +880,11 @@ fn parse_form(
             &map.remove("confirmed_revision").ok_or(Error::BadInput)?,
             false,
         )?;
-        ConfirmedServiceForm::Rename(RenameConfirmation { name, revision })
+        ConfirmedServiceForm::Rename(RenameConfirmation {
+            name,
+            revision,
+            lock_quote: map.remove("namelock"),
+        })
     } else {
         let revision = wire::number(
             &map.remove("character_revision").ok_or(Error::BadInput)?,
@@ -1005,6 +1021,7 @@ pub fn configured() -> Settings {
         enabled: browser_enabled(),
         schedule_deletion: yes("OTERYN_CHARACTER_SERVICES_SCHEDULE_ENABLED"),
         cancel_deletion: yes("OTERYN_CHARACTER_SERVICES_CANCEL_ENABLED"),
+        namelock: yes("OTERYN_CHARACTER_NAMELOCK_RENAME_ENABLED"),
         rename: yes("OTERYN_CHARACTER_SERVICES_RENAME_ENABLED"),
         placement: Flags {
             world_transfer: qualified
@@ -1119,6 +1136,8 @@ mod tests {
                 lifecycle: "active",
                 sudo: true,
                 overview_enabled: true,
+                lock_message: None,
+                lock_quote: None,
                 price: "100".into(),
                 credit: false,
                 operations: vec![],

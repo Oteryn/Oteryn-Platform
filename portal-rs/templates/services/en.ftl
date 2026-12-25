@@ -69,3 +69,9 @@ deletion-finalized = Deletion finalized
 
 rename-in-session = The game reported an active character session.
 rename-previous-name = previously
+
+namelock-general = Name locked under the naming policy. Choose a different name for free before logging in.
+namelock-impersonation = Name locked for impersonation. Choose a different name for free before logging in.
+namelock-offensive = Name locked for offensive language. Choose a different name for free before logging in.
+namelock-wait = Name locked under the naming policy. Wait for confirmation before renaming for free and logging in.
+namelock-multiple = Several name locks are active. Free renaming and login are on hold. Contact support.

@@ -6,6 +6,67 @@ use sqlx::{PgPool, Row, types::time::OffsetDateTime};
 use time::{Duration, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+/// Only the signed HTTP ingress and verified historical recovery call this,
+/// after accepting the corresponding terminal result in the same transaction.
+pub(super) async fn project_namelock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request: &Request,
+    status: Status,
+    result: &Value,
+    ledger: Option<&str>,
+) -> Result<(), Error> {
+    use oteryn_characters::services::namelock;
+    if request.dry_run
+        || request.kind != Kind::Command
+        || status != Status::Succeeded
+        || ledger.is_none_or(|id| id.trim().is_empty())
+    {
+        return Ok(());
+    }
+    let (stream, revision, state, expiry) = match request.operation.as_str() {
+        "staff.namelock" => (
+            "sanction_id",
+            "sanction_revision",
+            "active",
+            request.params["expires_at"].as_str(),
+        ),
+        "sanction.revoke"
+            if result["profile"] == "namelock" && result["sanction_state"] == "revoked" =>
+        {
+            ("sanction_stream_id", "decision_revision", "lifted", None)
+        }
+        _ => return Ok(()),
+    };
+    if !result_schema::valid_operation_result(
+        &request.operation,
+        request.operation_version,
+        &request.params,
+        result,
+    ) {
+        return Err(Error::InvalidInput);
+    }
+    let id = |raw: Option<&str>| {
+        raw.and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or(Error::InvalidInput)
+    };
+    namelock::apply(
+        tx,
+        namelock::Decision {
+            character: id(request.target.character_id.as_deref())?,
+            stream: id(result[stream].as_str())?,
+            revision: result[revision].as_i64().ok_or(Error::InvalidInput)?,
+            state,
+            reason: request.reason["code"].as_str().ok_or(Error::InvalidInput)?,
+            expires_at: expiry,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        oteryn_characters::commands::Error::Conflict => Error::Conflict,
+        _ => Error::Unavailable,
+    })
+}
+
 macro_rules! text_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]

@@ -102,6 +102,7 @@ impl Page {
     }
 }
 struct Character {
+    lock_message: Option<String>,
     name: String,
     world: String,
     availability: String,
@@ -366,9 +367,11 @@ async fn load(
                     label: t("profile-preferences"),
                 });
             }
+            let mut lock_message = None;
             if services_mounted
                 && let Some(actions) = services.overview_actions(account, character).await
             {
+                lock_message = actions.lock.message(lang);
                 let url = format!("/{lang}/account/characters/{character}/services");
                 for (allowed, fragment, label) in [
                     (actions.rename, "rename", "rename"),
@@ -434,6 +437,7 @@ async fn load(
                 None
             };
             characters.push(Character {
+                lock_message,
                 name: c.name,
                 world: world_names
                     .get(&world)

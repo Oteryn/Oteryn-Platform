@@ -588,6 +588,15 @@ pub(super) async fn post(
         .record(&mut tx, &row, matching_bare_terminal, now)
         .await?;
     if let Some(result) = recovered_result {
+        store::project_namelock(
+            &mut tx,
+            &request,
+            result.status,
+            &result.payload["result"],
+            result.game_ledger_id.as_deref(),
+        )
+        .await
+        .map_err(recovery::Error::from)?;
         store::Store::write_result(&mut tx, &request, &result, row.owner_epoch)
             .await
             .map_err(|error| match error {
