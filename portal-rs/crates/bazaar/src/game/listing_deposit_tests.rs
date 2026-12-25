@@ -666,6 +666,42 @@ async fn tibia_manual_payment_requires_step_up_and_uses_persisted_deadline() {
 }
 
 #[tokio::test]
+async fn winner_can_confirm_open_payment_after_projection_rebuild() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, _) = tibia_fixture(true, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 13).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    recovery_tests::recover_character(&mut db, listing).await;
+    let end = close(&db, listing, 1).await;
+    fund(&db, buyer, 87).await;
+    authorize_buyer(&db).await;
+    let deadline = end + time::Duration::hours(72);
+    assert_buyer_payment_page(&db, listing, deadline).await;
+    for path in ["/en/bazaar", "/en/account/bazaar"] {
+        let (status, html) = buyer_page_response(&db, path).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(html.contains("<dd>87 Coins</dd>"));
+        assert!(
+            html.contains(
+                &deadline
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()
+            )
+        );
+        assert!(html.contains(r#"name="action" value="pay""#));
+        assert!(html.contains(&format!(r#"name="_csrf" value="{}""#, "c".repeat(64))));
+    }
+    pay(&db, listing).await.unwrap();
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(portfolio(&db, buyer).await, (0, 100));
+    db.end().await;
+}
+
+#[tokio::test]
 async fn r3_manual_payment_can_retry_after_escrow_proof_recovers() {
     use axum::{
         body::Body,
@@ -678,7 +714,7 @@ async fn r3_manual_payment_can_retry_after_escrow_proof_recovers() {
     let buyer = uid("13");
     fund(&db, buyer, 13).await;
     coin_bid(&db, listing, buyer, 121).await.unwrap();
-    close(&db, listing, 1).await;
+    let end = close(&db, listing, 1).await;
     assert!(awaiting_payment(&db, listing).await);
     fund(&db, buyer, 87).await;
     authorize_buyer(&db).await;
@@ -690,6 +726,13 @@ async fn r3_manual_payment_can_retry_after_escrow_proof_recovers() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
+    let html = buyer_listing_html(&db, listing).await;
+    let deadline = (end + time::Duration::hours(72))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    assert!(html.contains("<dd>87 Coins</dd>"));
+    assert!(html.contains(&format!(r#"<time datetime="{deadline}">{deadline}</time>"#)));
+    assert!(!html.contains(r#"name="action" value="pay""#));
     let request = Uuid::now_v7();
     let app = db.runtime.browser_router();
     let post = |csrf: String| {
@@ -910,6 +953,10 @@ async fn buyer_listing_response(
     listing: Uuid,
     locale: &str,
 ) -> (axum::http::StatusCode, String) {
+    buyer_page_response(db, &format!("/{locale}/bazaar/{listing}")).await
+}
+
+async fn buyer_page_response(db: &BrowserFixture, path: &str) -> (axum::http::StatusCode, String) {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, header},
@@ -917,7 +964,7 @@ async fn buyer_listing_response(
     use tower::ServiceExt;
 
     let request = Request::builder()
-        .uri(format!("/{locale}/bazaar/{listing}"))
+        .uri(path)
         .header(
             header::COOKIE,
             format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
