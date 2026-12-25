@@ -1425,7 +1425,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     let can_revoke = manage && s.auth.check(context, Permission::GrantRoles).await.is_ok();
     let can_grant = s.grant_confirmation && can_revoke;
     let privileged_grants = if can_revoke && uri.path() == "/admin/roles" {
-        match privileged_grants::pending(
+        match privileged_grants::requests(
             &s.pool,
             query.grant_after,
             ROLE_PAGE_SIZE,
@@ -1961,18 +1961,33 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
         csrf,
     };
     let result = match form.action.as_str() {
-        "request-grant" | "approve-grant" if grant_flag.is_none() => {
+        "request-grant" | "approve-grant" | "decline-grant" | "withdraw-grant"
+            if grant_flag.is_none() =>
+        {
             return StatusCode::NOT_FOUND.into_response();
         }
-        "request-grant" | "approve-grant" if !s.grant_confirmation => {
+        "request-grant" | "approve-grant" | "decline-grant" | "withdraw-grant"
+            if !s.grant_confirmation =>
+        {
             return staff_actions::Error::Forbidden.response(chrome);
         }
-        "request-grant" | "approve-grant" | "approve-revoke" | "decline-revoke" => {
-            let reason =
-                match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
-                    Ok(reason) => reason,
-                    Err(error) => return error.response(chrome),
-                };
+        "request-grant" | "approve-grant" | "approve-revoke" | "decline-revoke"
+        | "decline-grant" | "withdraw-grant" | "withdraw-revoke" => {
+            let reasons: &[&str] = match form.action.as_str() {
+                "decline-revoke" => &[
+                    staff_actions::ROLE_REASON,
+                    "no_longer_needed",
+                    "incorrect_request",
+                ],
+                "decline-grant" | "withdraw-grant" | "withdraw-revoke" => {
+                    &["no_longer_needed", "incorrect_request"]
+                }
+                _ => &[staff_actions::ROLE_REASON],
+            };
+            let reason = match staff_actions::validated_code(&form.reason, reasons) {
+                Ok(reason) => reason,
+                Err(error) => return error.response(chrome),
+            };
             if form.action == "request-grant" {
                 s.auth
                     .request_privileged_change(
@@ -1986,6 +2001,9 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
                     .await
             } else {
                 let review = match form.action.as_str() {
+                    "withdraw-grant" => privileged_grants::Review::WithdrawGrant,
+                    "withdraw-revoke" => privileged_grants::Review::WithdrawRevoke,
+                    "decline-grant" => privileged_grants::Review::DeclineGrant,
                     "approve-revoke" => privileged_grants::Review::Revoke,
                     "decline-revoke" => privileged_grants::Review::DeclineRevoke,
                     _ => privileged_grants::Review::Grant,

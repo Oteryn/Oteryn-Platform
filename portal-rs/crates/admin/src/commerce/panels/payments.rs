@@ -586,13 +586,22 @@ impl ReviewRow {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct CaseEntry {
+    id: Uuid,
+    subject: Uuid,
+    checkout: bool,
+    reviewed: bool,
+    recorded_at: String,
+}
+
 async fn load_rows(
     pool: &PgPool,
     filter: &Filter,
     subject: Option<Subject>,
     queue: bool,
     refunds: (bool, Option<&Dispatch>),
-) -> Result<(Vec<ReviewRow>, &'static str), Error> {
+) -> Result<(Vec<ReviewRow>, &'static str, Vec<CaseEntry>), Error> {
     // Keep a shared snapshot so a bind between reads cannot hide an order.
     // A payment detail derives its form version and displayed eligibility
     // from the same snapshot. Its preview can write, so the snapshot is not
@@ -634,9 +643,30 @@ async fn load_rows(
     if let (true, Some(ReviewRow::Payment(row))) = (detail, rows.first()) {
         refund_key = row.refund_key(&mut tx, refunds.0, refunds.1).await?;
     }
+    let history = if let Some(account) = filter.account
+        && subject.is_none()
+        && !queue
+        && filter.before.is_none()
+        && filter.before_order.is_none()
+    {
+        sqlx::query_as(
+            "SELECT op.id, op.target_id AS subject,
+                    COALESCE(op.result->>'resolution_code'='checkout_evidence_reviewed',false) AS checkout,
+                    op.command->>'kind'='reconcile' AS reviewed,
+                    to_char(op.created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS recorded_at
+             FROM commerce_operations op
+             WHERE op.command->>'kind' IN ('refund','refund_coins','reconcile')
+               AND CASE WHEN op.result->>'resolution_code'='checkout_evidence_reviewed'
+                   THEN op.target_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)
+                   ELSE op.target_id IN (SELECT id FROM payment_intents WHERE account_id=$1) END
+             ORDER BY op.created_at DESC, op.id DESC LIMIT 25",
+        ).bind(account).fetch_all(&mut *tx).await?
+    } else {
+        Vec::new()
+    };
     tx.rollback().await?;
     rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.sort_key()));
-    Ok((rows, refund_key))
+    Ok((rows, refund_key, history))
 }
 
 fn legacy_refunds_enabled() -> bool {
@@ -651,6 +681,7 @@ fn legacy_refunds_enabled() -> bool {
 struct Page {
     chrome: Chrome,
     rows: Vec<ReviewRow>,
+    history: Vec<CaseEntry>,
     locale: Locale,
     path: &'static str,
     detail: bool,
@@ -686,7 +717,7 @@ pub(in crate::commerce) async fn review(
     let detail = subject.is_some();
     let legacy = legacy_refunds_enabled();
     let native = native.as_ref().map(|policy| &policy.0);
-    let (mut rows, refund_key) =
+    let (mut rows, refund_key, history) =
         match load_rows(&pool, &filter, subject, queue, (legacy, native)).await {
             Ok(review) => review,
             Err(error) => return error.response(&chrome),
@@ -717,6 +748,7 @@ pub(in crate::commerce) async fn review(
         locale,
         chrome,
         rows,
+        history,
         path: review_path(&uri),
         detail,
         account: filter.account.map(|id| id.to_string()).unwrap_or_default(),

@@ -10,7 +10,7 @@
 | [ADMIN-06](#admin-06) | Feature flags have observation only | important | M | Game no. Owner decides which flags may change at runtime. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:244`<br>`portal-rs/crates/admin/src/system/mod.rs:32` |
 | [ADMIN-07](#admin-07) | Protected role lifecycle lacks a safe edit workflow | important | M | Game no. Owner decides which changes and exceptions are permitted. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:232`<br>`portal-rs/crates/admin/src/rbac/storage.rs:9` |
 | [ADMIN-08](#admin-08) | Operator grant does not apply protected-role approval policy (**DONE e7c1f303b08ef51f866cc1617cd5b5807d3d69be**) | blocker-for-launch | M | Game no. Owner decides whether local break-glass is an exception. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:246`<br>`portal-rs/bin/oteryn-portal/src/admin_cli.rs:20`<br>`portal-rs/crates/admin/src/rbac/staff.rs:128`<br>`portal-rs/crates/admin/src/web.rs:1202`<br>`portal-rs/crates/admin/src/rbac/staff_tests.rs:27` |
-| [ADMIN-09](#admin-09) | Privileged role requests lack rejection and withdrawal | important | S | Game no. Owner no. | `portal-rs/crates/admin/src/rbac/privileged_grants.rs:20`<br>`portal-rs/crates/admin/src/rbac/privileged_grants.rs:89` |
+| [ADMIN-09](#admin-09) | Privileged role request decisions (**DONE**) | important | S | Game no. Owner no. | `portal-rs/crates/admin/src/rbac/privileged_grants.rs:360`<br>`portal-rs/templates/admin/roles.html:72` |
 | [ADMIN-10](#admin-10) | Scoped planners and sanction reviewers lack a provisioning path | important | M | Game no for Platform scopes. Owner decides how scopes are delegated. | `portal-rs/crates/admin/src/world_operations/http.rs:43`<br>`portal-rs/crates/admin/src/world_operations/store.rs:111` |
 | [ADMIN-11](#admin-11) | Player character lookup cannot qualify in production | blocker-for-launch | M | Game yes for qualified LCFA source. Owner approves production enablement. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:239`<br>`portal-rs/crates/admin/src/players/projection.rs:31` |
 | [ADMIN-12](#admin-12) | Ticket-scoped private journal read has no qualified policy or route | important | L | Game yes for qualified source. Owner resolves privacy and scope. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:504`<br>`portal-rs/crates/playerdata/src/dashboard/README.md:11` |
@@ -42,7 +42,7 @@
 | [ADMIN-38](#admin-38) | Payment reconciliation records a review without resolving divergence | important | L | Game no. Owner defines supported recovery and settlement actions. | `portal-rs/crates/admin/src/commerce/effects.rs:464`<br>`portal-rs/crates/admin/src/commerce/qualification.rs:26` |
 | [ADMIN-39](#admin-39) | Refund support ends at full refunds of uncredited payments | important | L | Game no for wallet refunds. Owner decides dispute and partial-refund policy. | `portal-rs/crates/admin/src/commerce/mod.rs:55`<br>`portal-rs/crates/admin/src/commerce/effects.rs:427` |
 | [ADMIN-40](#admin-40) | Balance adjustment threshold has no configured policy | important | S | Game no. Owner sets threshold and whether small changes need approval. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:246`<br>`portal-rs/crates/admin/src/commerce/mod.rs:70` |
-| [ADMIN-41](#admin-41) | Finance UI lacks provider-readiness gating and case search | important | M | Game no. Owner no for UI. | `portal-rs/crates/admin/src/commerce/http.rs:101`<br>`portal-rs/crates/admin/src/commerce/http.rs:316` |
+| [ADMIN-41](#admin-41) | Finance readiness and account search (**DONE**) | important | M | Game no. Owner no for UI. | `portal-rs/crates/admin/src/commerce/http.rs:452`<br>`portal-rs/crates/admin/src/commerce/panels/payments.rs:645` |
 | [ADMIN-42](#admin-42) | Operator CLI discovery and staff access lifecycle are incomplete | important | M | Game no. Owner chooses break-glass interfaces. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:22`<br>`portal-rs/bin/oteryn-portal/src/main.rs:73` |
 | [ADMIN-43](#admin-43) | Configured role CLI lacks actor-to-result executable tests | important | S | Game no. Owner no. | `portal-rs/bin/oteryn-portal/src/admin_cli.rs:20`<br>`portal-rs/bin/oteryn-portal/src/admin_cli.rs:74` |
 | [ADMIN-44](#admin-44) | Control and scoped review tests bypass configured entry points | important | M | Game yes for real agent test. Owner no. | `portal-rs/crates/admin/src/control/integration_tests.rs:92`<br>`portal-rs/crates/admin/src/control/integration_tests.rs:235` |
@@ -142,13 +142,9 @@ The local grant command can select any role key, including a protected role. Its
 Own portal-rs/bin/oteryn-portal/src/admin_cli.rs and portal-rs/crates/admin/src/rbac/staff.rs. Route protected changes through independent approval or a separately documented, tightly scoped break-glass policy with accountable execution. Preserve ordinary CLI idempotency and audit, and test the executable against real PostgreSQL with protected, ineligible and malformed inputs.
 
 <a id="admin-09"></a>
-### ADMIN-09 · Privileged role requests lack rejection and withdrawal
+### ADMIN-09 · Privileged role request decisions
 
-**Evidence.** `portal-rs/crates/admin/src/rbac/privileged_grants.rs:20`, `portal-rs/crates/admin/src/rbac/privileged_grants.rs:89`, `portal-rs/crates/admin/src/rbac/privileged_grants.rs:124`, `portal-rs/templates/admin/roles.html:53`.
-
-The request page lists unexpired grants and offers approval. The store inserts and approves them, expiring equivalent pending rows after approval. Staff cannot reject or retract a mistaken request or retrieve a terminal decision from this view.
-
-Own portal-rs/crates/admin/src/rbac/privileged_grants.rs, portal-rs/crates/admin/src/web.rs and portal-rs/templates/admin/roles.html. Add versioned reject/withdraw decisions with reasons, actor eligibility, durable terminal history and concurrency tests against approval and expiry.
+**Implemented.** Role managers can reject a pending grant or revocation and requesters can withdraw their own requests. The roles page shows the decision, actor and reason. Decisions and approval share the same account locks and pending-state checks.
 
 <a id="admin-10"></a>
 ### ADMIN-10 · Scoped planners and sanction reviewers lack a provisioning path
@@ -430,13 +426,9 @@ All balance adjustments require four eyes. This is a deliberately conservative r
 Own portal-rs/crates/admin/src/commerce/mod.rs and its policy tests. Keep current conservative behavior until approval, then select the bounded threshold server-side and prove exact boundary, replay and approval behavior with a real ledger.
 
 <a id="admin-41"></a>
-### ADMIN-41 · Finance UI lacks provider-readiness gating and case search
+### ADMIN-41 · Finance readiness and account search
 
-**Evidence.** `portal-rs/crates/admin/src/commerce/http.rs:101`, `portal-rs/crates/admin/src/commerce/http.rs:316`, `portal-rs/crates/admin/src/commerce/http.rs:375`, `portal-rs/crates/admin/src/commerce/qualification.rs:26`, `portal-rs/crates/admin/src/commerce/page.html:48`.
-
-The browser action list uses feature flags and RBAC but does not check whether the configured payment adapter exists. Operators can see Refund and Reconcile actions in an unsupported profile and learn only on submit. Intent and event lookup requires exact IDs and the approvals queue is limited to pending work; there is no account-level billing case search or exception inbox.
-
-Own portal-rs/crates/admin/src/commerce/http.rs, portal-rs/crates/admin/src/commerce/qualification.rs and the commerce templates. Show the shared effect adapter's readiness with distinct reasons and permission-bound searchable payment, refund and review history. Test configured real-path success, no-adapter refusal and invalid filters.
+**Implemented.** The commerce page checks the configured refund providers before offering actions. Its payment review link opens a bounded account search with payment, refund and review evidence. See `commerce/http.rs` and `commerce/panels/payments.rs`.
 
 <a id="admin-42"></a>
 ### ADMIN-42 · Operator CLI discovery and staff access lifecycle are incomplete

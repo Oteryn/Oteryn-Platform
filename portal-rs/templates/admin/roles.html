@@ -71,7 +71,7 @@
 <p>{% if lang == "pl" %}Nadanie lub odebranie roli uprzywilejowanej innej osobie wymaga zgody drugiego administratora.{% else %}A second administrator must approve granting or revoking another person’s privileged role.{% endif %}</p>
 {% if let Some(grants) = privileged_grants %}
 <section class="op-stack">
-<h3>{% if lang == "pl" %}Wnioski o nadanie i odebranie ról{% else %}Pending role grants and revocations{% endif %}</h3>
+<h3>{% if lang == "pl" %}Wnioski o nadanie i odebranie ról{% else %}Role requests and decisions{% endif %}</h3>
 {% if grants.is_empty() %}<p>{% if lang == "pl" %}Brak oczekujących wniosków.{% else %}No pending requests.{% endif %}</p>{% endif %}
 {% for grant in grants %}
 <div class="op-panel op-stack">
@@ -82,7 +82,7 @@
 <p>{% if lang == "pl" %}Wnioskodawca{% else %}Requested by{% endif %} <code>{{ grant.requester }}</code></p>
 <details><summary>{% if lang == "pl" %}Uprawnienia roli{% else %}Role permissions{% endif %}</summary>
 <ul>{% for permission in grant.permissions %}<li><code>{{ permission }}</code></li>{% endfor %}</ul></details>
-{% if self.can_approve(grant) %}
+{% if grant.decision.is_none() && self.can_approve(grant) %}
 <form method="post" action="/admin/roles">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="grant_request" value="{{ grant.id }}">
@@ -90,9 +90,24 @@
 <label>{{ reason_label }} <select class="op-input" name="reason" required><option value=""></option><option value="role_assignment">{{ reason_assignment }}</option></select></label>
 {% if grant.revocation %}
 <button class="op-button" name="action" value="approve-revoke">{% if lang == "pl" %}Zatwierdź i odbierz rolę{% else %}Approve and revoke role{% endif %}</button>
-<button class="op-button op-button--secondary" name="action" value="decline-revoke">{% if lang == "pl" %}Odrzuć wniosek{% else %}Decline revocation{% endif %}</button>
 {% else %}
 <button class="op-button" name="action" value="approve-grant">{% if lang == "pl" %}Zatwierdź i nadaj rolę{% else %}Approve and grant role{% endif %}</button>
+{% endif %}
+</form>
+{% endif %}
+{% if let Some(decision) = grant.decision %}
+<p>{% if decision == "rbac.role.request_withdrawn" %}{% if lang == "pl" %}Wycofano{% else %}Withdrawn{% endif %}{% else %}{% if lang == "pl" %}Odrzucono{% else %}Rejected{% endif %}{% endif %}{% if let Some(actor) = grant.decision_actor %} · {{ actor }}{% endif %}</p>
+{% if let Some(reason) = grant.decision_reason %}<p>{{ reason_label }} · {% if reason == "incorrect_request" %}{% if lang == "pl" %}Błędny wniosek{% else %}Request entered by mistake{% endif %}{% else if reason == "no_longer_needed" %}{% if lang == "pl" %}Rola nie jest już potrzebna{% else %}Role change no longer needed{% endif %}{% else %}{{ reason_assignment }}{% endif %}</p>{% endif %}
+{% else if grant_viewer == grant.requester || self.can_approve(grant) %}
+<form method="post" action="/admin/roles">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="grant_request" value="{{ grant.id }}">
+<input type="hidden" name="version" value="{{ grant.version }}">
+<label>{{ reason_label }} <select name="reason" required><option value=""></option><option value="incorrect_request">{% if lang == "pl" %}Błędny wniosek{% else %}Request entered by mistake{% endif %}</option><option value="no_longer_needed">{% if lang == "pl" %}Zmiana roli nie jest już potrzebna{% else %}Role change no longer needed{% endif %}</option></select></label>
+{% if grant_viewer == grant.requester %}
+<button name="action" value="{% if grant.revocation %}withdraw-revoke{% else %}withdraw-grant{% endif %}">{% if lang == "pl" %}Wycofaj wniosek{% else %}Withdraw request{% endif %}</button>
+{% else %}
+<button name="action" value="{% if grant.revocation %}decline-revoke{% else %}decline-grant{% endif %}">{% if lang == "pl" %}Odrzuć wniosek{% else if grant.revocation %}Decline revocation{% else %}Reject request{% endif %}</button>
 {% endif %}
 </form>
 {% endif %}

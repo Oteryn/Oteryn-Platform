@@ -225,3 +225,6 @@ checkout-review-state = Order state
 checkout-review-code = Order code
 checkout-review-recovery-reason = Checkout recovery reason
 checkout-review-empty = No matching payments or checkout orders.
+refund-coins-provider-unavailable = The current payment provider cannot refund a selected number of coins.
+account-payment-history = Latest refund requests and reviews (up to 25)
+account-payment-reviewed = Review recorded

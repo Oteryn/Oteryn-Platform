@@ -10,6 +10,16 @@ pub(crate) enum Review {
     Grant,
     Revoke,
     DeclineRevoke,
+    DeclineGrant,
+    WithdrawGrant,
+    WithdrawRevoke,
+}
+
+impl Review {
+    fn permits_actor(self, actor: Uuid, requester: Uuid, target: Uuid) -> bool {
+        let withdrawal = matches!(self, Self::WithdrawGrant | Self::WithdrawRevoke);
+        actor != target && (actor == requester) == withdrawal
+    }
 }
 
 const GRANT_PERMISSIONS: &[Permission] = &[
@@ -20,6 +30,9 @@ const GRANT_PERMISSIONS: &[Permission] = &[
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct PendingGrant {
+    pub decision: Option<String>,
+    pub decision_actor: Option<Uuid>,
+    pub decision_reason: Option<String>,
     pub revocation: bool,
     pub id: Uuid,
     pub version: i32,
@@ -29,17 +42,25 @@ pub(crate) struct PendingGrant {
     pub permissions: Vec<String>,
 }
 
-pub(crate) async fn pending(
+pub(crate) async fn requests(
     pool: &PgPool,
     after: Option<Uuid>,
     limit: i64,
     include_grants: bool,
 ) -> Result<Vec<PendingGrant>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT revocation, id, version, target, requester, role_key, permissions FROM privileged_role_grants
-         WHERE approved_by IS NULL AND declined_by IS NULL AND operator_approved_at IS NULL
-           AND expires_at > clock_timestamp() AND ($3 OR revocation) AND ($1::uuid IS NULL OR id < $1)
-         ORDER BY id DESC LIMIT $2",
+        "SELECT g.revocation, g.id, g.version, g.target, g.requester, g.role_key, g.permissions,
+                d.action AS decision, d.actor AS decision_actor, d.staff_reason AS decision_reason
+         FROM privileged_role_grants g
+         LEFT JOIN LATERAL (
+             SELECT action,actor,staff_reason FROM audit_log
+             WHERE request_id=g.id AND action IN ('rbac.role.request_withdrawn','rbac.role.grant_declined','rbac.role.revoke_declined')
+             ORDER BY id DESC LIMIT 1
+         ) d ON true
+         WHERE (d.action IS NOT NULL OR (g.approved_by IS NULL AND g.declined_by IS NULL
+           AND g.operator_approved_at IS NULL AND g.expires_at > clock_timestamp()))
+           AND ($3 OR g.revocation) AND ($1::uuid IS NULL OR g.id < $1)
+         ORDER BY g.id DESC LIMIT $2",
     )
     .bind(after)
     .bind(limit)
@@ -348,7 +369,11 @@ impl<A: AccountStateReader> Authorizer<A> {
             return Err(Error::InvalidInput);
         }
         // Discover immutable subjects before acquiring the ordered account locks.
-        let revocation = review != Review::Grant;
+        let revocation = matches!(
+            review,
+            Review::Revoke | Review::DeclineRevoke | Review::WithdrawRevoke
+        );
+        let withdrawal = matches!(review, Review::WithdrawGrant | Review::WithdrawRevoke);
         // A revocation is bound to the assignment it was requested for: a later
         // re-assignment of the same role has a different created_at.
         let (requester, target, role, assignment): (Uuid, Uuid, Uuid, Option<time::OffsetDateTime>) =
@@ -357,7 +382,7 @@ impl<A: AccountStateReader> Authorizer<A> {
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or(Error::Denied)?;
-        if context.account == requester || context.account == target {
+        if !review.permits_actor(context.account, requester, target) {
             return Err(Error::Denied);
         }
         let mut accounts = vec![context.account, requester, target];
@@ -373,8 +398,54 @@ impl<A: AccountStateReader> Authorizer<A> {
             self.check_subject_in(&mut tx, requester, *permission)
                 .await?;
         }
-        if !revocation && !self.account_active_in(&mut tx, target).await {
+        if !withdrawal && !revocation && !self.account_active_in(&mut tx, target).await {
             return Err(Error::Denied);
+        }
+        if withdrawal || review == Review::DeclineGrant {
+            let (role_key, permissions): (String, Vec<String>) = sqlx::query_as(
+                "UPDATE privileged_role_grants SET expires_at=clock_timestamp()
+                 WHERE id=$1 AND version=$2 AND approved_by IS NULL AND declined_by IS NULL
+                   AND operator_approved_at IS NULL AND expires_at>clock_timestamp()
+                 RETURNING role_key, permissions",
+            )
+            .bind(id)
+            .bind(version)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::Denied)?;
+            if review == Review::DeclineGrant {
+                Self::check_grant_step_up(&mut tx, context).await?;
+                if protected_role_snapshot(&mut tx, role).await?
+                    != (role_key.clone(), permissions.clone())
+                {
+                    return Err(Error::Denied);
+                }
+                for account in [context.account, requester] {
+                    Self::check_contained(&mut tx, account, &role_key, &permissions).await?;
+                }
+            }
+            audit::append_with_reason(
+                &mut tx,
+                Entry {
+                    context: AuditContext {
+                        actor: Some(context.account),
+                        request_id: id,
+                    },
+                    action: if withdrawal {
+                        "rbac.role.request_withdrawn"
+                    } else {
+                        "rbac.role.grant_declined"
+                    },
+                    target: &target.to_string(),
+                    before: json!({"version":version}),
+                    after: json!({"role":role,"requested_by":requester}),
+                },
+                Some(reason),
+            )
+            .await?;
+            self.check_grant_actor(&mut tx, context).await?;
+            tx.commit().await?;
+            return Ok(());
         }
         let (role_key, permissions): (String, Vec<String>) = sqlx::query_as(
             "UPDATE privileged_role_grants SET version=CASE WHEN $4 THEN version ELSE version+1 END,
@@ -512,5 +583,29 @@ impl<A: AccountStateReader> Authorizer<A> {
             }
         }
         Ok(survivor)
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn role_request_decision_actors() {
+        let requester = Uuid::now_v7();
+        let target = Uuid::now_v7();
+        let staff = Uuid::now_v7();
+        for (decision, own) in [
+            (Review::WithdrawGrant, true),
+            (Review::WithdrawRevoke, true),
+            (Review::DeclineGrant, false),
+            (Review::Grant, false),
+            (Review::Revoke, false),
+            (Review::DeclineRevoke, false),
+        ] {
+            assert_eq!(decision.permits_actor(requester, requester, target), own);
+            assert_eq!(decision.permits_actor(staff, requester, target), !own);
+            assert!(!decision.permits_actor(target, requester, target));
+        }
     }
 }

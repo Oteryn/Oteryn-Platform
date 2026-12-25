@@ -42,6 +42,14 @@ impl RefundProviders {
             _ => true,
         }
     }
+
+    pub(super) fn can_approve(self, command: &Command, review: &Value) -> bool {
+        match command {
+            Command::Refund if review.get("coins").is_some() => self.coin,
+            Command::Refund => self.legacy,
+            _ => self.can_submit(command),
+        }
+    }
 }
 
 pub trait PaymentActions: Send + Sync {
