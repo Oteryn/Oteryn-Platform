@@ -58,6 +58,9 @@ fn pool() -> Result<PgPool, Box<dyn std::error::Error>> {
 
 async fn probe_transaction(db: &PgPool) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
     let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SET LOCAL statement_timeout = '1500ms'")
         .execute(&mut *tx)
         .await?;
@@ -66,18 +69,7 @@ async fn probe_transaction(db: &PgPool) -> Result<Transaction<'_, Postgres>, sql
 
 async fn schema(db: &PgPool) -> Result<bool, sqlx::Error> {
     let mut tx = probe_transaction(db).await?;
-    let applied: Vec<(i64, Vec<u8>, bool)> =
-        sqlx::query_as("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
-            .fetch_all(&mut *tx)
-            .await?;
-    let expected = oteryn_db::MIGRATOR
-        .iter()
-        .filter(|migration| !migration.migration_type.is_down_migration())
-        .map(|migration| (migration.version, migration.checksum.as_ref(), true));
-    let matches = applied
-        .iter()
-        .map(|(version, checksum, success)| (*version, checksum.as_slice(), *success))
-        .eq(expected);
+    let matches = ledger(&mut tx).await?.exit() == 0;
     // A valid migration ledger cannot prove the relations still exist and are
     // readable by the service role. Probe core relations without scanning rows.
     sqlx::query(
@@ -244,4 +236,140 @@ fn ready_status(ready: bool) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Ledger {
+    installed: usize,
+    pending: usize,
+    dirty: usize,
+    unknown: usize,
+    checksum: usize,
+    malformed: bool,
+}
+
+impl Ledger {
+    fn exit(&self) -> u8 {
+        if self.malformed || self.dirty + self.unknown + self.checksum > 0 {
+            1
+        } else if self.pending > 0 {
+            3
+        } else {
+            0
+        }
+    }
+}
+
+async fn ledger(tx: &mut Transaction<'_, Postgres>) -> Result<Ledger, sqlx::Error> {
+    let mut expected: std::collections::BTreeMap<i64, &[u8]> = oteryn_db::MIGRATOR
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| (m.version, m.checksum.as_ref()))
+        .collect();
+    let mut report = Ledger::default();
+    let limit = expected.len() + 1;
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(&mut **tx)
+        .await?
+    {
+        // One surplus row proves drift. Bound even a malformed checksum on the server.
+        let applied: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(
+            "SELECT version, substring(checksum from 1 for 49), success
+             FROM _sqlx_migrations ORDER BY version LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&mut **tx)
+        .await?;
+        report.malformed = applied.len() == limit;
+        let mut previous = None;
+        for (version, checksum, success) in applied {
+            report.malformed |= previous == Some(version) || version <= 0;
+            previous = Some(version);
+            report.dirty += usize::from(!success);
+            match expected.remove(&version) {
+                None => report.unknown += 1,
+                Some(bytes) if bytes != checksum => report.checksum += 1,
+                Some(_) => report.installed += usize::from(success),
+            }
+        }
+    }
+    report.pending = expected.len();
+    Ok(report)
+}
+
+async fn inspect(db: &PgPool) -> Result<Ledger, sqlx::Error> {
+    let mut tx = probe_transaction(db).await?;
+    let report = ledger(&mut tx).await?;
+    tx.commit().await?;
+    Ok(report)
+}
+
+pub async fn migration_status() -> std::process::ExitCode {
+    let Ok(db) = pool() else {
+        eprintln!(
+            "check OTERYN_DATABASE_URL OTERYN_DATABASE_MAX_CONNECTIONS OTERYN_ENV OTERYN_BIND OTERYN_TEST_SERVER_NOTICE"
+        );
+        return std::process::ExitCode::FAILURE;
+    };
+    let Ok(Ok(report)) = tokio::time::timeout(BUDGET, inspect(&db)).await else {
+        eprintln!("migration ledger unavailable");
+        return std::process::ExitCode::FAILURE;
+    };
+    println!(
+        "installed={} pending={} dirty={} unknown={} checksum_mismatch={} malformed={}",
+        report.installed,
+        report.pending,
+        report.dirty,
+        report.unknown,
+        report.checksum,
+        report.malformed
+    );
+    report.exit().into()
+}
+
+#[test]
+fn ledger_exit_distinguishes_pending_and_drift() {
+    let mut ledger = Ledger::default();
+    assert_eq!(ledger.exit(), 0);
+    ledger.pending = 1;
+    assert_eq!(ledger.exit(), 3);
+    ledger.unknown = 1;
+    assert_eq!(ledger.exit(), 1);
+}
+
+#[tokio::test]
+async fn postgres_migration_status_is_read_only_and_bounded()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = crate::worker::tests::Database::new()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (first, second) = tokio::try_join!(inspect(&db.pool), inspect(&db.pool))?;
+    assert_eq!(first.exit(), 0);
+    assert_eq!(first, second);
+    sqlx::query(
+        "DELETE FROM _sqlx_migrations WHERE version=(SELECT max(version) FROM _sqlx_migrations)",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(inspect(&db.pool).await?.exit(), 3);
+    sqlx::query("UPDATE _sqlx_migrations SET success=false,checksum='x'::bytea WHERE version=(SELECT min(version) FROM _sqlx_migrations)").execute(&db.pool).await?;
+    sqlx::query("UPDATE _sqlx_migrations SET version=-1 WHERE version=(SELECT max(version) FROM _sqlx_migrations)").execute(&db.pool).await?;
+    let report = inspect(&db.pool).await?;
+    assert_eq!(
+        (report.exit(), report.dirty, report.checksum, report.unknown),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(inspect(&db.pool).await?, report);
+    let mut lock = db.pool.begin().await?;
+    sqlx::query("LOCK TABLE _sqlx_migrations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    assert!(
+        tokio::time::timeout(BUDGET, inspect(&db.pool))
+            .await?
+            .is_err()
+    );
+    lock.rollback().await?;
+    assert_eq!(inspect(&db.pool).await?, report);
+    db.close().await
 }

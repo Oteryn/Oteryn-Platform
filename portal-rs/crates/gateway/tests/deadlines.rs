@@ -164,7 +164,7 @@ async fn readiness_uses_its_configured_probe_budget() -> TestResult {
     let entered = std::sync::Arc::new(tokio::sync::Notify::new());
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let upstream = Router::new().route(
-        "/health",
+        "/release/health",
         get({
             let entered = entered.clone();
             let release = release.clone();

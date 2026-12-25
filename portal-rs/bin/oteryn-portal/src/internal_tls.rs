@@ -206,6 +206,7 @@ pub async fn start(
     app: Router,
     game: GameIngress,
     config: Option<Config>,
+    stop: crate::drain::Stop,
 ) -> Result<Option<tokio::task::JoinHandle<()>>, Box<dyn std::error::Error>> {
     let Some(config) = config else {
         if game.is_configured() {
@@ -222,11 +223,14 @@ pub async fn start(
     };
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "internal mTLS listener");
-    Ok(Some(tokio::spawn(serve(listener, tls, app, agents, game))))
+    Ok(Some(tokio::spawn(serve_until(
+        listener, tls, app, agents, game, stop,
+    ))))
 }
 
 /// Accept loop. Verified certificates are mapped to an identity per route.
 /// `agents` is `None` while admin control is disabled.
+#[cfg(test)]
 pub async fn serve(
     listener: tokio::net::TcpListener,
     tls: rustls::ServerConfig,
@@ -234,16 +238,33 @@ pub async fn serve(
     agents: Option<Arc<AgentIdentities>>,
     game: GameIngress,
 ) {
+    let (_stop, receiver) = tokio::sync::watch::channel(());
+    serve_until(listener, tls, app, agents, game, receiver).await;
+}
+
+async fn serve_until(
+    listener: tokio::net::TcpListener,
+    tls: rustls::ServerConfig,
+    app: Router,
+    agents: Option<Arc<AgentIdentities>>,
+    game: GameIngress,
+    mut stop: crate::drain::Stop,
+) {
+    let mut connections = tokio::task::JoinSet::new();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let game = Arc::new(game);
     loop {
-        let Ok((socket, peer)) = oteryn_gameauth::accept::accept_with_retry(
+        let accepted = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+            result = oteryn_gameauth::accept::accept_with_retry(
             || listener.accept(),
             |error| tracing::error!(%error, "TLS listener accept failed"),
-        )
-        .await
-        else {
+        ) => result,
+        };
+        let Ok((socket, peer)) = accepted else {
             return;
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -253,7 +274,8 @@ pub async fn serve(
         let app = app.clone();
         let agents = agents.clone();
         let game = game.clone();
-        tokio::spawn(async move {
+        let mut draining = stop.clone();
+        connections.spawn(async move {
             let _permit = permit;
             let Ok(Ok(stream)) =
                 tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await
@@ -335,9 +357,21 @@ pub async fn serve(
                 .header_read_timeout(HANDSHAKE_TIMEOUT)
                 .timer(hyper_util::rt::TokioTimer::new())
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
-            let _ = tokio::time::timeout(CONNECTION_TIMEOUT, connection).await;
+            let _ = tokio::time::timeout(CONNECTION_TIMEOUT, async {
+                tokio::pin!(connection);
+                tokio::select! {
+                    _ = &mut connection => {}
+                    _ = draining.changed() => {
+                        connection.as_mut().graceful_shutdown();
+                        let _ = connection.await;
+                    }
+                }
+            })
+            .await;
         });
     }
+    drop(listener);
+    while connections.join_next().await.is_some() {}
 }
 
 /// Only `/internal/v1/` and `/internal/v2/` over HTTP/1.1; everything else is
