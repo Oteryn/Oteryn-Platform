@@ -1719,36 +1719,50 @@ impl crate::moderation::PublicViews for SellerViews {
         }
         // The listed character needs the same consent as the main one; an
         // unknown listed character or a missing preference stays unlisted.
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT l.id FROM bazaar_listings l WHERE l.owner=$1 AND l.state='active'
-             AND l.ends_at>clock_timestamp() AND ($2::uuid IS NULL OR l.id=$2)
-             AND EXISTS(SELECT 1 FROM character_profiles p
-                 WHERE p.account_id=l.owner AND NOT p.hidden AND p.show_account
-                   AND p.character_id=COALESCE(
-                       (SELECT seller_character_id FROM bazaar_authority_assets WHERE listing_id=l.id),
-                       (SELECT seller_character_id FROM bazaar_item_details WHERE id=l.id)))
-             ORDER BY l.ends_at,l.id LIMIT 50",
-        )
-        .bind(seller.account)
-        .bind(only)
-        .fetch_all(&mut *db)
-        .await?;
+        const LIMIT: usize = 50;
+        let mut after: Option<(OffsetDateTime, Uuid)> = None;
+        let mut listings = Vec::new();
         let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *db)
             .await?;
-        let mut listings = Vec::new();
-        for id in ids {
-            if let Some(candidate) = DiscoveryProjection(self.runtime.authority())
-                .current_candidate(db, id, as_of)
-                .await?
-                .filter(|candidate| candidate.visible(as_of))
-            {
-                listings.push(crate::moderation::PublicListing {
-                    id,
-                    title: candidate.listing.name,
-                    featured: false,
-                });
+        let discovery = DiscoveryProjection(self.runtime.authority());
+        'pages: loop {
+            let rows: Vec<(OffsetDateTime, Uuid)> = sqlx::query_as(
+                "SELECT l.ends_at,l.id FROM bazaar_discovery_auctions l
+                 JOIN bazaar_authority_assets a ON a.listing_id=l.id
+                 JOIN character_profiles p ON p.account_id=l.owner AND p.character_id=a.seller_character_id
+                 WHERE l.owner=$1 AND l.ends_at>$2 AND NOT p.hidden AND p.show_account
+                   AND ($3::timestamptz IS NULL OR (l.ends_at,l.id)>($3,$4))
+                   AND NOT (l.kind='item' AND bazaar_item_restricted(l.id,l.price))
+                 ORDER BY l.ends_at,l.id LIMIT 50",
+            )
+            .bind(seller.account).bind(as_of)
+            .bind(after.map(|row| row.0)).bind(after.map(|row| row.1))
+            .fetch_all(&mut *db).await?;
+            let exhausted = rows.len() < LIMIT;
+            after = rows.last().copied();
+            for (_, id) in rows {
+                if let Some(candidate) = discovery
+                    .current_candidate(db, id, as_of)
+                    .await?
+                    .filter(|candidate| candidate.visible(as_of))
+                {
+                    listings.push(crate::moderation::PublicListing {
+                        id,
+                        title: candidate.listing.name,
+                        featured: false,
+                    });
+                    if listings.len() == LIMIT || only == Some(id) {
+                        break 'pages;
+                    }
+                }
             }
+            if exhausted {
+                break;
+            }
+        }
+        if let Some(id) = only {
+            listings.retain(|listing| listing.id == id);
         }
         Ok(Some(crate::moderation::SellerProfile {
             character_name,
@@ -2040,7 +2054,7 @@ async fn detail(
                     .await;
             }
             if let Some(card) = cards.first() {
-                page.featured = reporting.featured(&runtime.pool, id).await;
+                page.featured = reporting.featured(&runtime, id).await;
                 if let Some(actor) = actor
                     && card.owner
                     && card.state == "active"
@@ -3219,6 +3233,38 @@ mod catalogue_tests {
             );
         }
 
+        // Earlier listings without discovery evidence do not fill the public page.
+        sqlx::query(
+            "UPDATE character_profiles SET hidden=false,show_account=true WHERE character_id=$1",
+        )
+        .bind(uid("21"))
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "WITH listings AS (
+                INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
+                SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at-interval '1 second',state
+                FROM bazaar_listings CROSS JOIN generate_series(1,50) WHERE id=$1 RETURNING id
+             ) INSERT INTO bazaar_authority_assets
+                (listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,
+                 session_hash,quantity,publication_consent,input_binding)
+             SELECT l.id,l.id,a.world_id,a.seller_character_id,l.id,a.expected_revision,
+                    a.session_hash,a.quantity,true,a.input_binding
+             FROM listings l CROSS JOIN bazaar_authority_assets a WHERE a.listing_id=$1"
+        ).bind(listing).execute(&db.pool).await?;
+        assert!(
+            status_and_body(&app, &second, "")
+                .await?
+                .1
+                .contains(&listed)
+        );
+        assert!(
+            status_and_body(&app, &detail, "")
+                .await?
+                .1
+                .contains(&second_link)
+        );
+
         // A newer recovery generation than the runtime's fence.
         sqlx::query("UPDATE bazaar_game_issuer SET recovery_generation=4")
             .execute(&db.pool)
@@ -3583,6 +3629,27 @@ mod catalogue_tests {
         let body = status_and_body(&app, &detail, &owner).await?.1;
         assert!(body.contains("op-badge"));
         assert!(!body.contains(&link));
+        sqlx::query(
+            "INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason)
+                     VALUES($1,1,$2,'staff suspended sale')",
+        )
+        .bind(listing)
+        .bind(seller)
+        .execute(&db.pool)
+        .await?;
+        let (status, body) = status_and_body(&app, &detail, &owner).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("op-badge"));
+        sqlx::query("DELETE FROM bazaar_moderation_holds WHERE listing_id=$1")
+            .bind(listing)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("UPDATE bazaar_listings SET created_at=now()-interval '1 day',ends_at=now()-interval '1 second' WHERE id=$1")
+            .bind(listing).execute(&db.pool).await?;
+        let (status, body) = status_and_body(&app, &detail, &owner).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("op-badge"));
+        assert_eq!(promotion_effects(&db).await?, (1, 1, 75));
         db.end().await;
         Ok(())
     }

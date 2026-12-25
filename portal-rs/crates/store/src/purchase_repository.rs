@@ -655,12 +655,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         )
         .fetch_one(&mut *tx)
         .await?;
-        let active = active.ok_or(Error::Unavailable)?;
+
         // Activation can have replaced the catalogue that was checked first.
         self.check_prey(&mut *tx, &request.world_id).await?;
-        if request.catalog_revision != active {
+        let Some(active) = active.filter(|revision| revision == &request.catalog_revision) else {
             return finish(tx, browser_session, request, raw, "STALE_QUOTE", vec![]).await;
-        }
+        };
         let bytes: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT canonical_bytes FROM store_offers WHERE catalog_revision=$1 AND offer_key=$2",
         )
@@ -1222,10 +1222,17 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                         // Paid Bazaar featuring is a player spend, not a staff
                         // adjustment.
                         let promotion: bool = sqlx::query_scalar(
-                            "SELECT COALESCE(reason='bazaar-promotion',false)
-                             FROM wallet_operations WHERE id=$1",
+                            "SELECT EXISTS (
+                                SELECT FROM wallet_operations w
+                                JOIN bazaar_promotions p ON p.id=w.id AND p.owner=w.account_id
+                                WHERE w.id=$1 AND w.account_id=$2 AND w.amount=$3
+                                  AND w.reason='bazaar-promotion' AND w.reference_id=w.id
+                                  AND w.amount=-p.amount
+                             )",
                         )
                         .bind(entry.operation_id)
+                        .bind(account)
+                        .bind(entry.available_delta)
                         .fetch_one(&mut *tx)
                         .await?;
                         if reversed {

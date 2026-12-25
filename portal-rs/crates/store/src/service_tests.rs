@@ -1725,6 +1725,55 @@ async fn refund_request_works_after_a_catalogue_change() {
 }
 
 #[tokio::test]
+async fn inactive_catalogue_decision_replays_after_activation() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let request = shop.request(HIRELING);
+    sqlx::query(
+        "UPDATE store_active_catalog SET catalog_revision=NULL, activated_by=NULL WHERE id=1",
+    )
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    let answer = shop.service.purchase(&request).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "STALE_QUOTE");
+    CatalogStore::new(shop.db.pool.clone(), CatalogFlags { enabled: true })
+        .activate(&shop.revision, uuid(ACCOUNT).unwrap(), &TestAccounts)
+        .await
+        .unwrap();
+    assert_eq!(shop.service.purchase(&request).await.unwrap(), answer);
+    assert_eq!(shop.db.count("store_orders").await, 0);
+    assert_eq!(shop.db.count("wallet_operations").await, 1);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn history_requires_a_matching_promotion() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let owner = uuid(ACCOUNT).unwrap();
+    shop.db
+        .wallet()
+        .adjust(Uuid::now_v7(), owner, -1, owner, "bazaar-promotion")
+        .await
+        .unwrap();
+    let page = shop
+        .service
+        .read(&read_request(true, ACCOUNT, "0", 32), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        string(&array(&value(&page), "entries")[0], "kind"),
+        "OPERATOR_ADJUSTMENT"
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
 async fn imported_catalogue_sells_nothing_before_its_activation() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(mut shop) = Shop::open(services()).await else {
@@ -2223,6 +2272,10 @@ async fn portal_command_and_store_change_race_to_one_winner() {
 
 #[test]
 fn pinned_game_price_list_holds_the_services_of_the_amendment() {
+    assert_eq!(
+        hex::encode(Sha256::digest(PINNED)),
+        "cbfd0d170762606f233149cc296c2492e89e9a1449366f79267103fe5dd879fb"
+    );
     let catalog = Catalog::parse(PINNED).unwrap();
     assert_eq!(catalog.canonical_bytes(), PINNED);
     assert_eq!(catalog.revision(), hex::encode(Sha256::digest(PINNED)));

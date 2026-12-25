@@ -206,7 +206,9 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
             let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_listings l WHERE l.id=$1 AND l.owner=$2 AND l.state='active' AND l.ends_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM bazaar_moderation_holds h WHERE h.listing_id=l.id) AND NOT (l.kind='item' AND bazaar_item_restricted(l.id,l.price)))")
                 .bind(listing.id).bind(seller).fetch_one(&mut *tx).await?;
             if allowed {
-                listing.featured=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE listing_id=$1 AND owner=$2)").bind(listing.id).bind(seller).fetch_one(&mut *tx).await?;
+                listing.featured = self.flags.promotions && sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE listing_id=$1 AND owner=$2)",
+                ).bind(listing.id).bind(seller).fetch_one(&mut *tx).await?;
                 visible.push(listing);
             }
         }
@@ -424,20 +426,33 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         if quote != (PromotionQuote { revision, amount }) {
             return Err(Error::IdempotencyConflict);
         }
-        let live: bool =
-            sqlx::query_scalar("SELECT ends_at>clock_timestamp() FROM bazaar_listings WHERE id=$1")
-                .bind(listing)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !live {
+        if !listing_live(&mut tx, listing).await? {
             return Err(Error::Denied);
         }
-        sqlx::query("INSERT INTO bazaar_promotions(id,listing_id,owner,fee_revision,amount) VALUES($1,$2,$3,$4,$5)")
-            .bind(id).bind(listing).bind(actor).bind(revision).bind(amount).execute(&mut *tx).await?;
+        // The listing lock serializes buyers of this listing. Different listings
+        // may still compete for the same operation ID.
+        let claimed: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO bazaar_promotions(id,listing_id,owner,fee_revision,amount)
+             VALUES($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING RETURNING id",
+        )
+        .bind(id)
+        .bind(listing)
+        .bind(actor)
+        .bind(revision)
+        .bind(amount)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if claimed.is_none() {
+            return Err(Error::IdempotencyConflict);
+        }
         self.ledger.debit(&mut tx, actor, amount, id).await?;
         if let Some(session) = session
             && !session.live_in(&mut tx).await?
         {
+            return Err(Error::Denied);
+        }
+        // Wallet and session locks can outlast the listing.
+        if !listing_live(&mut tx, listing).await? {
             return Err(Error::Denied);
         }
         tx.commit().await?;
@@ -488,6 +503,15 @@ fn valid_id(id: Uuid) -> Result<(), Error> {
 fn text_valid(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.trim().chars().count()) && !s.chars().any(char::is_control)
 }
+async fn listing_live(db: &mut PgConnection, listing: Uuid) -> Result<bool, Error> {
+    Ok(
+        sqlx::query_scalar("SELECT ends_at>clock_timestamp() FROM bazaar_listings WHERE id=$1")
+            .bind(listing)
+            .fetch_one(db)
+            .await?,
+    )
+}
+
 async fn lock_listing(tx: &mut PgConnection, id: Uuid) -> Result<(Uuid, State), Error> {
     crate::locking::listing_gate(tx).await?;
     valid_id(id)?;

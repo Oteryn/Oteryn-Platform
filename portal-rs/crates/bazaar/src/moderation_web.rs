@@ -198,15 +198,32 @@ impl Reporting {
     }
 
     /// Whether this listing carries the paid badge.
-    pub(crate) async fn featured(&self, pool: &PgPool, listing: Uuid) -> bool {
-        self.promotions
-            && sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE listing_id=$1)",
-            )
-            .bind(listing)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(false)
+    pub(crate) async fn featured(
+        &self,
+        runtime: &crate::game::runtime::Runtime,
+        listing: Uuid,
+    ) -> bool {
+        if !self.promotions {
+            return false;
+        }
+        let Ok(mut tx) = runtime.pool.begin().await else {
+            return false;
+        };
+        let purchased = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM bazaar_promotions p JOIN bazaar_listings l
+             ON l.id=p.listing_id AND l.owner=p.owner
+             WHERE l.id=$1 AND l.state='active' AND l.ends_at>clock_timestamp()
+               AND NOT (l.kind='item' AND bazaar_item_restricted(l.id,l.price)))",
+        )
+        .bind(listing)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(false);
+        purchased
+            && runtime
+                .listing_visible(&mut tx, listing)
+                .await
+                .unwrap_or(false)
     }
 
     /// Whether to link an owner to the checkout; the checkout itself decides.
