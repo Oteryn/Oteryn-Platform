@@ -757,7 +757,7 @@ impl Notifications {
         }
         let state = self.accounts.recipient(account, category).await;
         let (tx, enabled) = if category == Category::Security {
-            (None, true)
+            crate::money_events::payment_delivery(&self.pool, id).await?
         } else {
             // Keep the consent lock through SMTP so withdrawal and dispatch
             // cannot pass each other. Forum also locks the thread subscription.

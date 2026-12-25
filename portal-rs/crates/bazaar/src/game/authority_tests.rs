@@ -2779,6 +2779,8 @@ async fn postgres_browser_approved_item_attributes_quantity_and_deadline() {
         assert!(body.contains("fixture-sword"));
         assert!(body.contains("<dt>Tier</dt><dd>2</dd>"));
         assert!(body.contains("<dt>Quantity</dt><dd>1</dd>"));
+        assert!(body.contains("10000 Coins · 10000 Coins each"));
+        assert!(!body.contains("differs by more than 25%"));
         assert!(body.contains("Deadline:"));
     }
     db.end().await;
@@ -3765,6 +3767,7 @@ async fn postgres_cancelled_character_unlock_retries_both_currencies() {
                 .unwrap()
                 .contains(&uid("30"))
         );
+        assert_sale_count(&db, 0).await;
         // An audit conflict revokes completion and puts the listing back in cleanup.
         let mut tx = db.pool.begin().await.unwrap();
         super::authority::register_writer(&mut tx).await.unwrap();
@@ -6792,7 +6795,29 @@ async fn postgres_cached_character_gold_payout_expiry_retries_after_delivery() {
     assert_completed_gold_payout_exports(&db).await;
     assert_completed_gold_payout_panels(&db, false).await;
 
-    let unlock = newest_intent(&db, uid("30"), Command::Unlock).await;
+    assert_sale_count(&db, 0).await;
+    verify_buyer_unlock(&db).await;
+    assert_sale_count(&db, 1).await;
+    worker.tick().await.unwrap();
+    assert_completed_gold_payout_panels(&db, true).await;
+    db.end().await;
+}
+
+async fn assert_sale_count(db: &BrowserFixture, expected: i64) {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM stats_character_events
+        WHERE kind='bazaar_sale' AND character_ref=$1 AND event_key=$2 AND details='{}'::jsonb",
+    )
+    .bind(uid("31"))
+    .bind(uid("30").to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, expected);
+}
+
+async fn verify_buyer_unlock(db: &BrowserFixture) {
+    let unlock = newest_intent(db, uid("30"), Command::Unlock).await;
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
     let revision = number(&unlock.value, "expected_lock_revision").unwrap() + 1;
@@ -6802,10 +6827,46 @@ async fn postgres_cached_character_gold_payout_expiry_retries_after_delivery() {
         text(&unlock.value, "lock_id").unwrap(),
         uid("13")
     );
-    committed_fact(authority, &mut tx, &unlock, &data, now).await;
+    committed_fact(db.runtime.authority(), &mut tx, &unlock, &data, now).await;
+    let operation = id(text(&unlock.value, "operation_id").unwrap()).unwrap();
+    let envelope: Vec<u8> = sqlx::query_scalar(
+        "SELECT envelope_semantics FROM bazaar_authority_decisions WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
-    worker.tick().await.unwrap();
-    assert_completed_gold_payout_panels(&db, true).await;
+    let replay = || async {
+        let mut tx = db.pool.begin().await.unwrap();
+        let authority = db.runtime.authority();
+        let result = authority
+            .ingest_decision(
+                &mut tx,
+                &authority.config.projection_authority,
+                &envelope,
+                now,
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        result
+    };
+    assert_eq!(
+        tokio::join!(replay(), replay()),
+        (ReceiptResult::Duplicate, ReceiptResult::Duplicate)
+    );
+}
+
+#[tokio::test]
+async fn verified_coin_sale_records_one_event() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = delivered_character_sale("coins").await;
+    db.runtime.tick().await.unwrap();
+    assert_sale_count(&db, 0).await;
+    verify_buyer_unlock(&db).await;
+    db.runtime.tick().await.unwrap();
+    assert_sale_count(&db, 1).await;
     db.end().await;
 }
 

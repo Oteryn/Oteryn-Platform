@@ -125,3 +125,6 @@ deposit-retained = Listing deposit retained
 deposit-charged = Listing deposit charged
 auction-type = Auction type
 character-coins-unavailable = Character auctions in Coins are currently unavailable.
+
+per-item = each
+unusual-price = The price per item differs by more than 25% from typical recent sales.

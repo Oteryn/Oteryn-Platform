@@ -28,14 +28,14 @@
 | [BAZAAR-24](#bazaar-24) | My bids, private proxy position and receipts | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:400` |
 | [BAZAAR-25](#bazaar-25) | Discovery facets, tabs and search capacity | important | L | Game (missing facets) + owner (rare-name policy) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:388` |
 | [BAZAAR-26](#bazaar-26) | Completed auctions and market statistics | important | L | Owner (public publication policy) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:400` |
-| [BAZAAR-27](#bazaar-27) | Unit price and market deviation warnings | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:360` |
+| [BAZAAR-27](#bazaar-27) | Implemented · Item unit prices and price warnings | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:360` |
 | [BAZAAR-28](#bazaar-28) | Seller profiles and listing reports use unavailable adapters | important | M | Owner (public seller identity choice) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:418` |
 | [BAZAAR-29](#bazaar-29) | Paid promotion has no configured ledger or catalogue placement | nice-to-have | M | Owner | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:440` |
 | [BAZAAR-30](#bazaar-30) | Staff catalogue and reversible item policy | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:242` |
 | [BAZAAR-31](#bazaar-31) | Staff cannot lift a reversible hold or decline invalidation | important | M | Owner (permission policy) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:242` |
-| [BAZAAR-32](#bazaar-32) | Payment and annulment notice worker is unregistered | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57` |
+| [BAZAAR-32](#bazaar-32) | Implemented · Payment and annulment notices | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57` |
 | [BAZAAR-33](#bazaar-33) | Auction and offer notification delivery channels | important | L | Game (native client) + owner (preferences) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:432` |
-| [BAZAAR-34](#bazaar-34) | Bazaar sales never populate character statistics | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:456` |
+| [BAZAAR-34](#bazaar-34) | Implemented · Character sale statistics | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:456` |
 | [BAZAAR-35](#bazaar-35) | Hireling loot and bound minigame reward tradeability coverage | important | M | Game | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:566` |
 | [BAZAAR-36](#bazaar-36) | Historical · Reversal migrations cannot be applied together on clean PostgreSQL | blocker-for-launch | M | Owner (merged migration remediation) | [portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:3](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L3)  · [Current folded migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9) |
 | [BAZAAR-37](#bazaar-37) | Browser create and owner resume qualification | important | M | No | `portal-rs/crates/bazaar/src/game/runtime/browser.rs:936` |
@@ -269,11 +269,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-27
 
-**Unit price and market deviation warnings.** Live auction data stores total clearing price and quantity. The UI displays the two separately and does not show the unit rate or apply the existing generic ±25% warning against a matching per-definition market price.
-
-**Evidence** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:360–364,445,920` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:355–362,403–404` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:47,351–356,392–398` · `portal-rs/crates/bazaar/src/stats.rs:184–201` · `portal-rs/crates/bazaar/src/history/prices.sql:1–9`
-
-**Implementation** Define total-to-unit normalization and rounding, show total and unit at quote, bid and detail, and share sufficiently sampled medians without substituting unrelated price buckets. Own portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/stats.rs, portal-rs/crates/bazaar/src/history/ and portal-rs/templates/bazaar.
+**Implemented.** Published item cards, discovery and the bidding detail show the current price per item. A warning requires a deviation greater than 25% from the median of shared sales for the same world, currency, definition and revision, with at least five sellers and five buyers.
 
 ### BAZAAR-28
 
@@ -309,11 +305,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-32
 
-**Payment and annulment notice worker is unregistered.** The notify crate already builds portal/email due, reminder, forfeit and deposit refund notices. Its README requires periodic scheduling. The binary registers PortalNotices and Bazaar reconciliation but never schedules money_events::Worker. Turning on the documented flag cannot start the scanner. Search used rg -n 'money_events::Worker|notify.money-events|money_events::' portal-rs.
-
-**Evidence** `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57,91` · `portal-rs/docs/FLAG_BOUNDARY.md:90` · `portal-rs/crates/notify/src/money_events.rs:1–46` · `portal-rs/crates/notify/src/money_events.sql:4–30` · `portal-rs/crates/notify/README.md:57–73` · `portal-rs/bin/oteryn-portal/src/worker.rs:590–596`
-
-**Implementation** Register the scanner with the shared queue and test the enabled and disabled worker using a real stored payment window and refund. Exclude advancement failures or reversals from live due reminders, and verify notices expire or suppress after payment. Own portal-rs/bin/oteryn-portal/src/worker.rs, portal-rs/crates/notify/src/money_events.sql, portal-rs/crates/notify/src/money_events_tests.rs and the flag inventory.
+**Implemented.** The periodic worker is registered when OTERYN_NOTIFY_MONEY_EVENTS=true. Payment notices check the payment window during scanning and again before email delivery.
 
 ### BAZAAR-33
 
@@ -325,11 +317,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-34
 
-**Bazaar sales never populate character statistics.** Character statistics and rankings read bazaar_sale events, and tests seed them via source_event. The production worker uses that function for deaths. Bazaar updates the sale and listing without sending a sale event in either currency. Search used rg -n 'source_event\\(|bazaar_sale' portal-rs/crates/stats portal-rs/crates/bazaar portal-rs/bin.
-
-**Evidence** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:456–466,825` · `portal-rs/crates/stats/src/store.rs:171–195` · `portal-rs/crates/stats/src/worker.rs:250–276` · `portal-rs/crates/stats/src/rankings.rs:283` · `portal-rs/crates/bazaar/src/game/runtime/worker.rs:572–580` · `portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs:473–488`
-
-**Implementation** Emit one privacy-filtered character sale event per verified settlement at the agreed unlock boundary. Reuse the stats ingest and privacy readers and cover both currencies, replay and withdrawn visibility. Own portal-rs/crates/bazaar/src/lifecycle.rs, portal-rs/crates/bazaar/src/game/runtime/worker.rs, portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs and portal-rs/crates/stats/src/worker.rs.
+**Implemented.** An audited, committed buyer unlock on a completed character sale records one bazaar_sale event for the listing. Gold and coin sales feed the existing visibility-filtered statistics readers.
 
 ### BAZAAR-35
 

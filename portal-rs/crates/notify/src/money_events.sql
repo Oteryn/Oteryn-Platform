@@ -2,12 +2,9 @@ WITH config AS (
     SELECT coalesce($1::timestamptz, statement_timestamp()) AS as_of,
            make_interval(hours => $2) AS hold
 ), awaiting_payment AS (
-    -- A window can also be created for an automatically funded auction.
-    SELECT p.*, l.ends_at, p.price - least(p.price, p.original_reserve) AS due
-    FROM bazaar_auction_payment_windows p
-    JOIN bazaar_listings l ON l.id = p.listing_id
-    CROSS JOIN config cfg
-    WHERE l.state = 'active' AND l.ends_at <= cfg.as_of AND cfg.as_of < p.deadline
+    SELECT p.*, p.price-p.original_reserve AS due
+    FROM bazaar_open_payment_windows p CROSS JOIN config cfg
+    WHERE p.ends_at <= cfg.as_of AND cfg.as_of < p.deadline
 ), events (kind, event_key, account_id, occurred_at, listing_id, amount, deadline) AS (
     SELECT 'auction-payment-due', listing_id::text, buyer, ends_at, listing_id, due, deadline
     FROM awaiting_payment

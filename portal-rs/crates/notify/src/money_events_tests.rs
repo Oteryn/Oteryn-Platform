@@ -303,3 +303,47 @@ async fn reminder_includes_exactly_twenty_four_hours_and_excludes_the_deadline()
     })
     .await
 }
+
+#[tokio::test]
+async fn paid_auction_suppresses_queued_payment_mail() -> Result<()> {
+    in_database(|pool| async move {
+        let now = OffsetDateTime::now_utc();
+        let buyer = account(&pool, "buyer@example.invalid", "en", None).await?;
+        let seller = account(&pool, "seller@example.invalid", "en", None).await?;
+        let listing = auction(&pool, buyer, seller, now + Duration::from_secs(3600)).await?;
+        let failed = auction(&pool, buyer, seller, now+Duration::from_secs(3600)).await?;
+        outbox::query("INSERT INTO bazaar_auction_funding_failures(listing_id,buyer,reservation,reason,deadline)
+            SELECT listing_id,buyer,reservation,'window_unavailable',deadline FROM bazaar_auction_payment_windows WHERE listing_id=$1")
+            .bind(failed).execute(&pool).await?;
+        let worker = Worker::from_lookup(pool.clone(), |_| Some("true".into()));
+        assert_eq!(worker.scan_at(Some(now)).await?, 2);
+        outbox::query("UPDATE bazaar_listings SET state='awaiting_delivery' WHERE id=$1")
+            .bind(listing)
+            .execute(&pool)
+            .await?;
+        let service = Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(Recipients(pool.clone())),
+            unsubscribe: Unsubscribe::new(
+                vec![42; 32],
+                "https://example.invalid/unsubscribe".into(),
+            )?,
+        };
+        let capture = CaptureSender::default();
+        let jobs = outbox::claim(&pool, 32, 60).await?;
+        assert_eq!(jobs.len(), 2);
+        for job in jobs {
+            service.deliver(&job, &capture).await?;
+        }
+        assert!(
+            capture
+                .emails
+                .lock()
+                .map_err(|_| "capture lock")?
+                .is_empty()
+        );
+        assert_eq!(worker.scan_at(Some(now)).await?, 0);
+        Ok(())
+    })
+    .await
+}

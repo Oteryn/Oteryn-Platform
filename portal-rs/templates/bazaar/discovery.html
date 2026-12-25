@@ -82,12 +82,13 @@
 
   <section>
     <h2>{% if criteria.tab == SearchTab::Watched %}{{ self.text("discovery-watched") }}{% else %}{{ self.text("discovery-current") }}{% endif %}</h2>
-    {% for listing in listings %}
+    {% for (listing, unit, warning) in listings %}
     <article>
       <h3><a href="/{{ lang }}/bazaar/{{ listing.id }}">{{ listing.name }}</a></h3>
       <p>{% if listing.kind == "character" %}{{ self.text("character") }}{% else %}{{ self.text("item") }}{% endif %}
         {% if let Some(level) = listing.level %} · {{ self.text("level") }} {{ level }}{% endif %}
-        {% if let Some(price) = listing.price %} · {{ price }} {% if listing.currency == "gold" %}{{ self.text("discovery-gold") }}{% else %}{{ self.text("discovery-coins") }}{% endif %}{% endif %}</p>
+        {% if let Some(price) = listing.price %} · {{ price }} {% if listing.currency == "gold" %}{{ self.text("discovery-gold") }}{% else %}{{ self.text("discovery-coins") }}{% endif %}{% endif %}{% if let Some(unit) = unit %} · {{ unit }} {{ self.text(&listing.currency) }} {{ self.text("per-item") }}{% endif %}</p>
+      {% if warning %}<p>{{ self.text("unusual-price") }}</p>{% endif %}
       {% if let Some(worlds) = listing.facets.get(&SearchField::World) %}
       {% for world in worlds %}<p>{{ self.text("world") }}: {{ world }}</p>{% endfor %}
       {% endif %}

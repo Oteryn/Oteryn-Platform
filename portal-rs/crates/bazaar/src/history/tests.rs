@@ -357,6 +357,23 @@ async fn settled_item_quote_counts_fractional_gold_lots_within_utc_consent_windo
         store::settled_item_quote(&mut tx, world, "item:ruby", "rev-2").await?,
         None
     );
+    let quoted = boundary_listing.ok_or("missing item listing")?;
+    for (price, currency, expected) in [
+        (62, crate::Currency::Gold, false),
+        (63, crate::Currency::Gold, true),
+        (37, crate::Currency::Gold, true),
+        (38, crate::Currency::Gold, false),
+        (63, crate::Currency::Coins, false),
+    ] {
+        let (quantity, warning): (i64, bool) =
+            sqlx::query_as(include_str!("../game/runtime/item_price.sql"))
+                .bind(quoted)
+                .bind(i64::from(price))
+                .bind(currency)
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!((quantity, warning), (100, expected));
+    }
     sqlx::query("UPDATE bazaar_history_shares SET buyer_at=NULL WHERE listing=$1")
         .bind(boundary_listing.ok_or("missing lower-bound settlement")?)
         .execute(&mut *tx)

@@ -125,3 +125,6 @@ deposit-retained = Zatrzymano kaucję
 deposit-charged = Pobrano kaucję
 auction-type = Rodzaj aukcji
 character-coins-unavailable = Aukcje postaci za monety są obecnie niedostępne.
+
+per-item = za sztukę
+unusual-price = Cena za sztukę różni się o ponad 25% od typowej ceny z ostatnich sprzedaży.
