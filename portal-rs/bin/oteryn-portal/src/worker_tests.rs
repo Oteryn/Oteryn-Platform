@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-pub(super) struct Database {
-    pub(super) pool: PgPool,
+pub(crate) struct Database {
+    pub(crate) pool: PgPool,
     admin: PgPool,
     schema: String,
 }
 impl Database {
-    pub(super) async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+    pub(crate) async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Some(db) = Self::new_schema().await? else {
             return Ok(None);
         };
@@ -53,7 +53,7 @@ impl Database {
             schema,
         }))
     }
-    pub(super) async fn close(self) -> TestResult {
+    pub(crate) async fn close(self) -> TestResult {
         self.pool.close().await;
         oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
         self.admin.close().await;
@@ -4912,4 +4912,49 @@ async fn weekly_email_without_unsubscribe_routes_disables_only_weekly_jobs() -> 
         assert!(registry.disabled.iter().any(|name| name == job), "{job}");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_periodic_scans_coalesce_and_preserve_retries() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let mut registry = Registry::default();
+    registry.cleanup("scan", 60, Arc::new(Counter(Arc::default())))?;
+    query("INSERT INTO outbox(kind,payload,idempotency_key,schedule_slot,attempts)
+        SELECT 'scan','{}','schedule:'||n,n,CASE WHEN n=1 THEN 1 ELSE 0 END FROM generate_series(1,80) n")
+        .execute(&db.pool).await?;
+    db.enqueue("scan","domain",5).await?;
+    tokio::try_join!(registry.schedule(&db.pool),registry.schedule(&db.pool))?;
+    registry.schedule(&db.pool).await?;
+    let keys: Vec<String> = query_scalar("SELECT idempotency_key FROM outbox WHERE kind='scan' ORDER BY idempotency_key").fetch_all(&db.pool).await?;
+    assert_eq!(keys, ["domain","schedule:1","schedule:80"]);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_locked_scheduler_keeps_consuming_and_recovers() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let mut registry = Registry::default();
+    let processed = Arc::new(AtomicUsize::new(0));
+    registry.cleanup("blocked", 3600, Arc::new(Counter(Arc::default())))?;
+    registry.cleanup("other", 3600, Arc::new(Counter(processed.clone())))?;
+    let mut lock = db.pool.begin().await?;
+    query("SELECT pg_advisory_xact_lock(hashtextextended('outbox-schedule:' || current_schema() || ':blocked', 0))")
+        .execute(&mut *lock).await?;
+    let stop = tokio::sync::Notify::new();
+    let observe = async {
+        while processed.load(Ordering::SeqCst)==0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM outbox WHERE kind='blocked')").fetch_one(&db.pool).await?);
+        lock.rollback().await?;
+        while !query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM outbox WHERE kind='blocked' AND state='done')").fetch_one(&db.pool).await? {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.notify_one();
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    tokio::time::timeout(Duration::from_secs(8),async {
+        tokio::try_join!(run_until(db.pool.clone(),registry,stop.notified(),Duration::from_millis(50),||{}),observe)
+    }).await??;
+    db.close().await
 }

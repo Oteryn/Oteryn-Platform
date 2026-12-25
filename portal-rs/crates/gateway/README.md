@@ -26,22 +26,25 @@ The upstream admission path is `/internal/v1/game-auth/native-admissions`.
 Admission uses a service bearer token, never mTLS. Requests are sent once, without
 redirects or retries. A failure before sending is unavailable; an ambiguous sent
 request or invalid success requires reconciliation. Error bodies are validated
-against all eleven public status/code/class rows. Readiness probes upstream
-`/health` without credentials and requires a final HTTP 200. Each response body
-must be read successfully within 4096 bytes and the overall readiness timeout.
-A redirect must supply one destination on the configured scheme, host and port,
-with no user info, query or fragment. Process health stays independent.
+against all eleven public status/code/class rows.
+
+With native login enabled, `/ready` uses the configured service credential to
+probe `/release/health` or, for protocol 3, `/release-protocol3/health`. These
+private requests never follow redirects. With login disabled, the public
+probe retains its uncredentialed upstream `/health` check and accepts only
+same-origin redirects. Both paths require HTTP 200 and a complete body of at
+most 4096 bytes within the readiness timeout. Process health stays independent.
 Run `oteryn-portal check-readiness gateway` inside the running gateway's network
 namespace. The release check uses the serving gateway's issuer client and
 protocol settings to probe the issuer's authenticated release endpoint when
-native login is enabled.
+native login is enabled. With login disabled the release check skips the issuer.
 
 For a local TLS proxy in front of the loopback issuer, set
 `OTERYN_PLATFORM_BASE_URL=https://localhost:<proxy-port>` and point
 `OTERYN_PLATFORM_ISSUER_CA_FILE` at the proxy's signing CA in PEM format. The
 proxy certificate must have a SAN for the URL hostname (an IP SAN if the URL
 uses an IP). The proxy forwards the admission bearer and the issuer's
-`/health` and admission paths to the loopback issuer.
+`/health`, private readiness and admission paths to the loopback issuer.
 
 The login fixed windows allow 30 requests per resolved source IP per minute and
 six per SHA-256 of `(attempt_ref, NUL, ticket)` over two minutes. Each table holds

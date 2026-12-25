@@ -203,14 +203,17 @@ pub struct Configuration {
     registry: Result<Vec<Binding>, ConfigError>,
 }
 impl Configuration {
-    pub fn from_env() -> Result<Self, ConfigError> {
-        let config = Self::new(
+    pub(crate) fn parse_env() -> Result<Self, ConfigError> {
+        Self::new(
             std::env::vars_os()
                 .filter_map(|(key, value)| {
                     Some((key.into_string().ok()?, value.into_string().ok()?))
                 })
                 .collect(),
-        )?;
+        )
+    }
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let config = Self::parse_env()?;
         let qualified = qualified_configured_environment(&config.values);
         let mut exchange = character_command_settings(&config.values, qualified, &config.registry);
         let listener = crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());

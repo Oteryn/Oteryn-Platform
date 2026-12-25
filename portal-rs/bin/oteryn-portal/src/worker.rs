@@ -305,10 +305,38 @@ impl Registry {
         Ok(())
     }
     async fn schedule(&self, pool: &PgPool) -> Result<(), outbox::Error> {
-        for (kind, seconds) in &self.schedules {
-            outbox::schedule_with_deadline(pool, kind, *seconds, self.execution_budget).await?;
+        let mut lanes = tokio::task::JoinSet::new();
+        let width = pool
+            .options()
+            .get_max_connections()
+            .saturating_sub(1)
+            .clamp(1, 4) as usize;
+        let mut remaining = self.schedules.iter();
+        let budget = self.execution_budget.min(Duration::from_secs(1));
+        let mut failure = None;
+        loop {
+            while lanes.len() < width {
+                let Some((kind, &seconds)) = remaining.next() else {
+                    break;
+                };
+                let kind = kind.clone();
+                let pool = pool.clone();
+                lanes.spawn(async move {
+                    let result = schedule_scan(&pool, &kind, seconds, budget).await;
+                    (kind, result)
+                });
+            }
+            let Some(lane) = lanes.join_next().await else {
+                break;
+            };
+            let (kind, result) =
+                lane.map_err(|_| outbox::Error::Protocol("scheduler task stopped".into()))?;
+            if let Err(error) = result {
+                tracing::warn!(%kind, "periodic schedule failed");
+                failure = Some(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
     #[cfg(test)]
     pub(crate) async fn batch(&self, pool: &PgPool) -> Result<usize, Box<dyn std::error::Error>> {
@@ -502,6 +530,42 @@ async fn execute_observed(
     }
     Ok(())
 }
+// Only cleanup registrations reach this path. They scan current durable state and
+// receive no slot data. Ordinary delivery jobs and attempted retries retain their
+// original order, identity and backoff. Keep one fresh scan while workers catch up.
+async fn schedule_scan(
+    pool: &PgPool,
+    kind: &str,
+    seconds: i32,
+    budget: Duration,
+) -> Result<(), outbox::Error> {
+    tokio::time::timeout(budget, async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{}ms",budget.as_millis().max(1)))
+            .execute(&mut *tx).await?;
+        let pending: bool = sqlx::query_scalar(
+            "WITH slots AS MATERIALIZED (
+                SELECT id, schedule_slot FROM outbox
+                WHERE kind=$1 AND state IN ('pending','running') AND schedule_slot IS NOT NULL
+                  AND payload='{}'::jsonb AND idempotency_key='schedule:' || schedule_slot::text
+                ORDER BY schedule_slot DESC LIMIT 1001
+             ), obsolete AS (
+                SELECT o.id FROM outbox o
+                WHERE o.id IN (SELECT id FROM slots ORDER BY schedule_slot DESC OFFSET 1)
+                  AND o.state='pending' AND o.attempts=0 AND o.last_error IS NULL FOR UPDATE SKIP LOCKED
+             ), pruned AS (
+                DELETE FROM outbox WHERE id IN (SELECT id FROM obsolete)
+             ) SELECT EXISTS(SELECT FROM slots)"
+        ).bind(kind).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        if !pending {
+            outbox::schedule_with_deadline(pool, kind, seconds, budget).await?;
+        }
+        Ok(())
+    }).await.map_err(|_| outbox::Error::Protocol("outbox scheduling deadline exceeded".into()))?
+}
+
 async fn run_until(
     pool: PgPool,
     registry: Registry,
@@ -535,9 +599,27 @@ async fn run_until(
         }
         std::future::pending::<std::convert::Infallible>().await
     };
+    let scheduled = AtomicBool::new(registry.schedules.is_empty());
+    let scheduler = async {
+        loop {
+            let cycle =
+                tokio::time::timeout(registry.execution_budget, registry.schedule(&pool)).await;
+            scheduled.store(matches!(cycle, Ok(Ok(()))), Ordering::Relaxed);
+            match cycle {
+                Ok(Ok(())) => tracing::debug!(
+                    kinds = registry.schedules.len(),
+                    "periodic scheduling completed"
+                ),
+                Ok(Err(_)) => tracing::warn!("periodic scheduling partially failed"),
+                Err(_) => tracing::warn!("periodic scheduling deadline exceeded"),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
     tokio::select! {
         biased;
-        result = run_outbox_until(&pool, &registry, shutdown, progress_interval, on_drain) => result,
+        () = scheduler => Err("scheduler stopped".into()),
+        result = run_outbox_until(&pool, &registry, &scheduled, shutdown, progress_interval, on_drain) => result,
         never = recovery => match never {},
     }
 }
@@ -545,6 +627,7 @@ async fn run_until(
 async fn run_outbox_until(
     pool: &PgPool,
     registry: &Registry,
+    scheduled: &AtomicBool,
     shutdown: impl Future<Output = ()>,
     progress_interval: Duration,
     on_drain: impl FnOnce(),
@@ -555,12 +638,8 @@ async fn run_outbox_until(
         && registry.handlers.contains_key(weekly::DELIVERY_JOB);
     // Opt-ins are offered only while this connection holds the presence lock.
     let mut weekly_presence: Option<sqlx::PgConnection> = None;
+    let mut weekly_due = progress_due;
     loop {
-        tokio::select! {
-            biased;
-            () = &mut shutdown => return Ok(()),
-            result = registry.schedule(pool) => result?,
-        }
         let claim_started = AtomicBool::new(false);
         let batch =
             registry.claim_and_deliver(pool, || claim_started.store(true, Ordering::Relaxed));
@@ -585,27 +664,38 @@ async fn run_outbox_until(
                 }
                 return Ok(());
             }
-            result = &mut batch => result?,
+            result = &mut batch => match result {
+                Ok(count) => count,
+                Err(_) => {
+                    tracing::warn!("outbox batch failed; retrying");
+                    tokio::select! {
+                        () = &mut shutdown => return Ok(()),
+                        () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+            },
         };
-        if tokio::time::Instant::now() >= progress_due {
+        // The shared release heartbeat attests to both consumers and scheduling.
+        if tokio::time::Instant::now() >= progress_due && scheduled.load(Ordering::Relaxed) {
             if let Err(error) = oteryn_admin::system::record_worker_heartbeat(pool).await {
                 tracing::warn!(%error, "worker progress could not be recorded");
             }
-            if weekly_enabled {
-                let refresh = async {
-                    if let Some(mut connection) = weekly_presence.take()
-                        && sqlx::Connection::ping(&mut connection).await.is_ok()
-                    {
-                        return Ok(connection);
-                    }
-                    weekly::register_worker(pool).await
-                };
-                match tokio::time::timeout(Duration::from_secs(5), refresh).await {
-                    Ok(Ok(connection)) => weekly_presence = Some(connection),
-                    _ => tracing::warn!("weekly email worker presence could not be recorded"),
-                }
-            }
             progress_due = tokio::time::Instant::now() + progress_interval;
+        }
+        if weekly_enabled && tokio::time::Instant::now() >= weekly_due {
+            let refresh = async {
+                if let Some(mut connection) = weekly_presence.take()
+                    && sqlx::Connection::ping(&mut connection).await.is_ok()
+                {
+                    return Ok(connection);
+                }
+                weekly::register_worker(pool).await
+            };
+            match tokio::time::timeout(Duration::from_secs(5), refresh).await {
+                Ok(Ok(connection)) => weekly_presence = Some(connection),
+                _ => tracing::warn!("weekly email worker presence could not be recorded"),
+            }
+            weekly_due = tokio::time::Instant::now() + progress_interval;
         }
         if count == 0 {
             tokio::select! {
@@ -1146,7 +1236,7 @@ impl Registry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("worker_tests.rs");
     include!("flag_boundary_tests.rs");
 

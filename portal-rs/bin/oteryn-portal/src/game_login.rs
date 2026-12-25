@@ -232,10 +232,14 @@ pub fn player_router(pool: PgPool) -> Router {
 /// Loopback `native-admissions` listener for the login gateway.
 pub async fn start_admission_listener(
     pool: PgPool,
+    stop: crate::drain::Stop,
 ) -> Result<Option<tokio::task::JoinHandle<std::io::Result<()>>>, Box<dyn std::error::Error>> {
-    start_admission_listener_with(pool, overview::configured_projection(), |key| {
-        std::env::var_os(key)
-    })
+    start_admission_listener_with(
+        pool,
+        overview::configured_projection(),
+        |key| std::env::var_os(key),
+        crate::drain::stopped(stop),
+    )
     .await
 }
 
@@ -247,21 +251,21 @@ fn admission_requests_per_minute(value: Option<String>) -> u32 {
     )
 }
 
-async fn start_admission_listener_with(
-    pool: PgPool,
-    projection: lcfa::Settings,
+pub(crate) fn admission_settings(
+    pool: &PgPool,
+    projection: &lcfa::Settings,
     lookup: impl Fn(&str) -> Option<OsString>,
-) -> Result<Option<tokio::task::JoinHandle<std::io::Result<()>>>, Box<dyn std::error::Error>> {
+) -> Result<(admission::Issuance, admission::AdmissionConfig), Box<dyn std::error::Error>> {
     let text = |key: &str| lookup(key).and_then(|value| value.into_string().ok());
     let enabled = text("PORTAL_NATIVE_ADMISSIONS_ENABLED").as_deref() == Some("true");
-    let (issuance, config) = if enabled {
+    Ok(if enabled {
         let issuance = issuance(pool.clone(), text)?;
         let protocol3 = protocol3(&issuance, text);
         let recovery = recovery_issuer(
             pool.clone(),
             &issuance,
             protocol3.as_ref(),
-            &projection,
+            projection,
             text,
         )?;
         let config = admission::AdmissionConfig {
@@ -280,7 +284,18 @@ async fn start_admission_listener_with(
             admission::Issuance::default(),
             admission::AdmissionConfig::default(),
         )
-    };
+    })
+}
+
+async fn start_admission_listener_with(
+    pool: PgPool,
+    projection: lcfa::Settings,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<Option<tokio::task::JoinHandle<std::io::Result<()>>>, Box<dyn std::error::Error>> {
+    let text = |key: &str| lookup(key).and_then(|value| value.into_string().ok());
+    let (issuance, config) = admission_settings(&pool, &projection, &lookup)?;
+    let enabled = config.enabled;
     let readiness = admission::authenticated_release(
         crate::readiness::issuer_routes(pool.clone(), &issuance, &projection, &config),
         config.tokens.clone(),
@@ -297,7 +312,19 @@ async fn start_admission_listener_with(
     crate::record_route_registrations("admission", &app)?;
     let address =
         text("PORTAL_NATIVE_ADMISSION_BIND").unwrap_or_else(|| "127.0.0.1:8091".to_owned());
-    match admission::start_private_listener(app, &address).await {
+    let start = async {
+        let address: std::net::SocketAddr = address.parse()?;
+        if !address.ip().is_loopback() {
+            return Err("native admission listener requires loopback private ingress".into());
+        }
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        Ok::<_, Box<dyn std::error::Error>>(tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }))
+    };
+    match start.await {
         Ok(listener) => Ok(Some(listener)),
         // Keep private liveness and refusals where the disabled listener can bind.
         Err(error) if !enabled => {

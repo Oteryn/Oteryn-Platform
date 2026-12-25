@@ -133,6 +133,9 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if arg.as_deref() == Some("check-config") {
+        return check_config::command(&std::env::args_os().skip(2).collect::<Vec<_>>());
+    }
     if arg.as_deref() == Some("check-readiness") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         return match readiness::command(&args).await {
@@ -175,7 +178,12 @@ async fn main() -> ExitCode {
     }
     if std::env::args().nth(1).as_deref() == Some("migrate") && std::env::args_os().nth(2).is_some()
     {
-        eprintln!("usage: oteryn-portal migrate");
+        if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("status"))
+            && std::env::args_os().nth(3).is_none()
+        {
+            return readiness::migration_status().await;
+        }
+        eprintln!("usage: oteryn-portal migrate [status]");
         return ExitCode::from(2);
     }
     tracing_subscriber::fmt()
@@ -383,7 +391,9 @@ async fn run_configured(
                 account_closure::private_ingress(db.clone(), &closure, config.environment)?,
                 bazaar.as_ref(),
             )?;
-            let admission_listener = game_login::start_admission_listener(db.clone()).await?;
+            let (stop, receiver) = tokio::sync::watch::channel(());
+            let admission_listener =
+                game_login::start_admission_listener(db.clone(), receiver.clone()).await?;
             let static_dir = static_directory();
             let app = oteryn_web::router_with_portal_entry_points(
                 AppState { db: db.clone() },
@@ -911,7 +921,8 @@ async fn run_configured(
             let email_readiness_pool = db.clone();
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
             let internal_listener =
-                internal_tls::start(app, game_ingress, internal_tls_config).await?;
+                internal_tls::start(app, game_ingress, internal_tls_config, receiver.clone())
+                    .await?;
             // Outside every public route, fallback and header layer; the native
             // listener serves a clone. The internal Game wire is left alone.
             let app = oteryn_web::test_notice::apply(public_app, config.test_server_notice)
@@ -924,13 +935,18 @@ async fn run_configured(
                 .layer(axum::Extension(
                     oteryn_admin::operations::InternalRoutingAccepted(internal_routing_accepted),
                 ));
-            let native_listener = oteryn_gameauth::devices::tls::start(app.clone()).await?;
+            let native = drain::Native::default();
+            let native_listener = {
+                let app = native.track(app.clone());
+                oteryn_gameauth::devices::tls::start(app.clone()).await?
+            };
+            let native_accept = native_listener.as_ref().map(|task| task.abort_handle());
             #[cfg(test)]
             if native_listener.is_some() {
                 record_route_registrations("native", &app)?;
             }
             let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            let private_listeners = register_private_listeners(
+            let mut private_listeners = register_private_listeners(
                 [
                     ("internal-mtls", internal_listener),
                     ("native-tls", native_listener),
@@ -949,15 +965,37 @@ async fn run_configured(
                             origin,
                         )
                     });
-            supervise_private_listeners(private_listeners, async move {
+            let public = async move {
                 axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        shutdown.await;
-                        drop(email_presence);
-                    })
+                    .with_graceful_shutdown(drain::stopped(receiver))
                     .await
-            })
-            .await?;
+            };
+            tokio::pin!(public);
+            let outcome = tokio::select! {
+                result = supervise_private_listeners(&mut private_listeners, async move {
+                    shutdown.await;
+                    Ok(())
+                }) => result,
+                result = &mut public => return result.map_err(Into::into),
+            };
+            drop(email_presence);
+            drop(stop);
+            if let Some(accept) = native_accept {
+                accept.abort();
+            }
+            let finish = async {
+                let (_, result, _closed) = tokio::join!(
+                    async { while private_listeners.join_next().await.is_some() {} },
+                    public,
+                    native.finish()
+                );
+                result
+            };
+            match tokio::time::timeout(oteryn_gateway::SHUTDOWN_DEADLINE, finish).await {
+                Ok(result) => result?,
+                Err(_) => tracing::warn!("listener drain deadline reached"),
+            }
+            outcome?;
         }
     }
     Ok(())
@@ -1169,7 +1207,7 @@ fn register_private_listeners(
 }
 
 async fn supervise_private_listeners(
-    mut listeners: tokio::task::JoinSet<ListenerCompletion>,
+    listeners: &mut tokio::task::JoinSet<ListenerCompletion>,
     server: impl std::future::Future<Output = std::io::Result<()>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::select! {
@@ -1274,7 +1312,7 @@ mod tests {
             tasks.spawn(async move { (name, handle.await.map(|()| Ok(()))) });
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                supervise_private_listeners(tasks, std::future::pending()),
+                supervise_private_listeners(&mut tasks, std::future::pending()),
             )
             .await?;
             let error = result
@@ -1295,13 +1333,13 @@ mod tests {
                 assert!(!panic, "admission task panic");
                 Err(std::io::Error::other("admission serve failed"))
             });
-            let listeners = register_private_listeners(
+            let mut listeners = register_private_listeners(
                 [("internal-mtls", None), ("native-tls", None)],
                 Some(admission),
             );
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                supervise_private_listeners(listeners, std::future::pending()),
+                supervise_private_listeners(&mut listeners, std::future::pending()),
             )
             .await?;
             let error = result
@@ -1387,7 +1425,9 @@ mod tests {
 
 mod admin_cli;
 mod bootstrap_intent;
+mod check_config;
 mod coin_purchases;
+mod drain;
 mod featured_achievements;
 mod first_admin_cli;
 mod game_ingress;

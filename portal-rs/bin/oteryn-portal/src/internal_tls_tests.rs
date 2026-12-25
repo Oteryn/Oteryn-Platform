@@ -147,6 +147,7 @@ pub(crate) struct Fixture {
     ca_pem: String,
     pub(crate) ca: Authority,
     server: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<()>,
 }
 
 async fn listener() -> Result<Fixture, Box<dyn std::error::Error>> {
@@ -217,13 +218,15 @@ async fn listener_with_ingress(
     let tls = config.server_config()?;
     let socket = tokio::net::TcpListener::bind(config.bind).await?;
     let addr = socket.local_addr()?;
-    let server = tokio::spawn(serve(socket, tls, app, agents, game));
+    let (stop, receiver) = tokio::sync::watch::channel(());
+    let server = tokio::spawn(serve_until(socket, tls, app, agents, game, receiver));
     Ok(Fixture {
         _dir: dir,
         addr,
         ca_pem,
         ca,
         server,
+        stop,
     })
 }
 
@@ -946,4 +949,42 @@ async fn progress_journal_routes_require_a_dns_san_binding() -> TestResult {
         ],
     )
     .await
+}
+
+#[tokio::test]
+async fn internal_drain_finishes_accepted_work_and_stops_listening() -> TestResult {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new().route(
+        "/internal/v1/test",
+        post({
+            let started = started.clone();
+            let release = release.clone();
+            move || async move {
+                started.notify_one();
+                release.notified().await;
+                "accepted"
+            }
+        }),
+    );
+    let fixture = listener_with(app, None).await?;
+    let (cert, key) = fixture
+        .ca
+        .issue(&[PEER], ExtendedKeyUsagePurpose::ClientAuth)?;
+    let control = async {
+        started.notified().await;
+        fixture.stop.send(())?;
+        while tokio::net::TcpStream::connect(fixture.addr).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+        release.notify_one();
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (response, ()) = tokio::time::timeout(oteryn_gateway::SHUTDOWN_DEADLINE, async {
+        tokio::try_join!(call(&fixture, Some((&cert, &key)), POST), control)
+    })
+    .await??;
+    assert!(response.is_some_and(|r| r.ends_with("accepted")));
+    fixture.server.await?;
+    Ok(())
 }
