@@ -420,9 +420,10 @@ async fn observe_login(State(pool): State<PgPool>, request: Request, next: Next)
         return response;
     };
     let account = match signed_in_account(&pool, &hash).await {
-        Err(error) if oteryn_db::reconnected(&pool, &error).await => {
-            signed_in_account(&pool, &hash).await
-        }
+        Err(error) => match oteryn_db::reconnected(&pool, &error).await {
+            Some(mut connection) => signed_in_account(&mut *connection, &hash).await,
+            None => Err(error),
+        },
         account => account,
     };
     let result = match account {
@@ -454,7 +455,10 @@ async fn observe_login(State(pool): State<PgPool>, request: Request, next: Next)
     response
 }
 
-async fn signed_in_account(pool: &PgPool, hash: &[u8]) -> Result<Option<uuid::Uuid>, sqlx::Error> {
+async fn signed_in_account(
+    pool: impl sqlx::PgExecutor<'_>,
+    hash: &[u8],
+) -> Result<Option<uuid::Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT account_id FROM web_sessions WHERE id_hash=$1 AND account_id IS NOT NULL",
     )

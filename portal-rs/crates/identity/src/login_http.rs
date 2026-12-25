@@ -601,11 +601,14 @@ pub(super) async fn sign_in(
     data: &serde_json::Map<String, serde_json::Value>,
     returns: Returns,
 ) -> Result<SignIn, sqlx::Error> {
-    match try_sign_in(pool, session, proof, data, returns.clone()).await {
-        Err(error) if oteryn_db::reconnected(pool, &error).await => {
-            try_sign_in(pool, session, proof, data, returns).await
+    match try_sign_in(pool, session, proof, data, returns.clone(), None).await {
+        Err(error) => {
+            let Some(connection) = oteryn_db::reconnected(pool, &error).await else {
+                return Err(error);
+            };
+            try_sign_in(pool, session, proof, data, returns, Some(connection)).await
         }
-        result => result,
+        Ok(result) => Ok(result),
     }
 }
 
@@ -615,19 +618,20 @@ async fn try_sign_in(
     proof: PasswordProof<'_>,
     data: &serde_json::Map<String, serde_json::Value>,
     returns: Returns,
+    connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
 ) -> Result<SignIn, sqlx::Error> {
     let (account, generation) = proof.subject();
-    let (mut tx, rotation) = match session::begin_sign_in(session, account, generation, data).await
-    {
-        Err(sqlx::Error::RowNotFound) => {
-            // Verification may delete the guest session that CSRF admitted.
-            // ResetAnonymous starts fresh only when the old guest was deleted.
-            // A surviving rotated or expired row fails that check.
-            session::rotate(session, PrivilegeChange::ResetAnonymous).await?;
-            session::begin_sign_in(session, account, generation, data).await?
-        }
-        started => started?,
-    };
+    let (mut tx, rotation) =
+        match session::begin_sign_in(session, account, generation, data, connection).await {
+            Err(sqlx::Error::RowNotFound) => {
+                // Verification may delete the guest session that CSRF admitted.
+                // ResetAnonymous starts fresh only when the old guest was deleted.
+                // A surviving rotated or expired row fails that check.
+                session::rotate(session, PrivilegeChange::ResetAnonymous).await?;
+                session::begin_sign_in(session, account, generation, data, None).await?
+            }
+            started => started?,
+        };
     // The transaction holds the account row, so the answer stays true until it ends.
     if !proof.current_in(&mut tx).await? {
         tx.rollback().await?;
@@ -645,14 +649,7 @@ async fn try_sign_in(
             Ok(error) => *error,
             Err(_) => sqlx::Error::Protocol("sign-in record refused".into()),
         })?;
-    if let Err(error) = tx.commit().await {
-        // The commit may have succeeded without an answer. Its session is then
-        // the one to deliver; otherwise the caller may repeat the sign-in.
-        if !oteryn_db::reconnected(pool, &error).await || !rotation.committed(pool).await? {
-            return Err(error);
-        }
-    }
-    session::apply_rotation(session, rotation).await;
+    session::commit_rotation(session, tx, rotation).await?;
     Ok(SignIn::Completed(target))
 }
 #[derive(Clone, Copy)]
@@ -883,7 +880,7 @@ impl LoginAttempt {
 }
 
 /// Resolve the native selection before considering a separate pending checkout.
-async fn selected_return(
+pub(crate) async fn selected_return(
     connection: &mut sqlx::PgConnection,
     session_hash: &[u8],
     target: Option<String>,
@@ -896,33 +893,6 @@ async fn selected_return(
         }
         None => take_return(connection, session_hash, checkout).await,
     }
-}
-
-/// [`selected_return`] for a sign-in that is already committed. A lost
-/// connection repeats it once. If only the answer was lost, the destination is
-/// already used up and the repeat continues with the next stored one, or none.
-pub(crate) async fn committed_return(
-    pool: &PgPool,
-    session_hash: &[u8],
-    target: Option<String>,
-    checkout: CheckoutAvailability,
-) -> Result<Option<String>, sqlx::Error> {
-    match pooled_return(pool, session_hash, target.clone(), checkout).await {
-        Err(error) if oteryn_db::reconnected(pool, &error).await => {
-            pooled_return(pool, session_hash, target, checkout).await
-        }
-        selected => selected,
-    }
-}
-
-async fn pooled_return(
-    pool: &PgPool,
-    session_hash: &[u8],
-    target: Option<String>,
-    checkout: CheckoutAvailability,
-) -> Result<Option<String>, sqlx::Error> {
-    let mut connection = pool.acquire().await?;
-    selected_return(&mut connection, session_hash, target, checkout).await
 }
 
 pub(crate) async fn signed_in_return(

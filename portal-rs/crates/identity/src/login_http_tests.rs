@@ -3006,31 +3006,47 @@ async fn postgres_closed_connection_keeps_a_committed_sign_in_destination() -> T
     };
     let pool = oteryn_db::test_support::untested_pool(&db.pool).await?;
     let app = router(pool.clone(), true, SessionLayer::new(pool.clone()));
-    let response = app.oneshot(request("GET", "/en/login", "", "")?).await?;
+    let email = "destination@example.test";
+    active_account(&db.pool, email).await?;
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", "")?)
+        .await?;
     assert!(response.headers().contains_key(header::SET_COOKIE));
+    let guest = cookie(&response)?;
+    let form = format!(
+        "_csrf={}&email={email}&password=test+password",
+        csrf(&body(response).await?)?
+    );
     let target = "/en/account/journal/reports";
-    let session: Vec<u8> = sqlx::query_scalar(
-        "UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)
-         RETURNING id_hash",
-    )
-    .bind(target)
-    .fetch_one(&pool)
-    .await?;
+    sqlx::query("UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)")
+        .bind(target)
+        .execute(&pool)
+        .await?;
     lose_connections(
         &pool,
         ConnectionLoss::Own,
         1,
-        "BEFORE UPDATE ON web_sessions FOR EACH ROW",
+        "BEFORE UPDATE ON web_sessions FOR EACH ROW
+         WHEN (jsonb_exists(OLD.data,'oauth_return') AND NOT jsonb_exists(NEW.data,'oauth_return'))",
     )
     .await?;
-    let selected = committed_return(&pool, &session, None, CheckoutAvailability(true)).await?;
+    let response = app
+        .oneshot(request("POST", "/en/login", &guest, &form)?)
+        .await?;
     assert!(connections_lost(&pool, 1).await?);
-    assert_eq!(selected.as_deref(), Some(target));
-    // Used up: a second read finds nothing.
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], target);
+    let mut connection = pool.acquire().await?;
+    let session: Vec<u8> =
+        sqlx::query_scalar("SELECT id_hash FROM web_sessions WHERE account_id IS NOT NULL")
+            .fetch_one(&mut *connection)
+            .await?;
     assert_eq!(
-        committed_return(&pool, &session, None, CheckoutAvailability(true)).await?,
+        selected_return(&mut connection, &session, None, CheckoutAvailability(true)).await?,
         None
     );
+    drop(connection);
     pool.close().await;
     db.close().await
 }
@@ -3085,33 +3101,14 @@ async fn relay_until_lost_commit(
 /// browser must receive that session; a repeated sign-in could not find its guest.
 #[tokio::test]
 async fn postgres_lost_commit_answer_delivers_the_committed_session() -> TestResult {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
     let email = "lost-commit-answer@example.test";
     active_account(&db.pool, email).await?;
     let direct = oteryn_db::test_support::untested_pool(&db.pool).await?;
-    let options = (*direct.connect_options()).clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let relay = listener.local_addr()?;
-    let database = (options.get_host().to_owned(), options.get_port());
-    let lost = Arc::new(AtomicUsize::new(0));
-    let counter = lost.clone();
-    let accepting = tokio::spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            let Ok(server) = tokio::net::TcpStream::connect(&database).await else {
-                continue;
-            };
-            tokio::spawn(relay_until_lost_commit(client, server, counter.clone()));
-        }
-    });
-    let pool = direct.options().clone().connect_lazy_with(
-        options
-            .host("127.0.0.1")
-            .port(relay.port())
-            .ssl_mode(sqlx::postgres::PgSslMode::Disable),
-    );
+    let (pool, lost, accepting) = commit_relay(&direct).await?;
     // Deferred, so the server sends the mark while it answers the COMMIT.
     sqlx::raw_sql(
         "CREATE FUNCTION mark_commit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -3215,4 +3212,60 @@ async fn postgres_changed_credentials_leave_no_session() -> TestResult {
     let app = router(db.pool.clone(), true, SessionLayer::new(db.pool.clone()));
     changed_credentials_leave_no_session(&db.pool, app, StatusCode::FOUND).await?;
     db.close().await
+}
+
+async fn commit_relay(
+    direct: &PgPool,
+) -> std::io::Result<(
+    PgPool,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use std::sync::atomic::AtomicUsize;
+    let options = (*direct.connect_options()).clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let relay = listener.local_addr()?;
+    let database = (options.get_host().to_owned(), options.get_port());
+    let lost = Arc::new(AtomicUsize::new(0));
+    let counter = lost.clone();
+    let accepting = tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = tokio::net::TcpStream::connect(&database).await else {
+                continue;
+            };
+            tokio::spawn(relay_until_lost_commit(client, server, counter.clone()));
+        }
+    });
+    let pool = direct.options().clone().connect_lazy_with(
+        options
+            .host("127.0.0.1")
+            .port(relay.port())
+            .ssl_mode(sqlx::postgres::PgSslMode::Disable),
+    );
+
+    Ok((pool, lost, accepting))
+}
+
+pub(crate) async fn exercise_rotation_commits(
+    pool: &mut PgPool,
+) -> Result<
+    (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    sqlx::raw_sql(
+        "CREATE FUNCTION mark_rotation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE NOTICE 'lose the answer of this commit'; RETURN NULL; END $$;
+CREATE CONSTRAINT TRIGGER mark_rotation AFTER UPDATE ON web_sessions
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.account_id IS NULL AND NEW.id_hash<>OLD.id_hash)
+EXECUTE FUNCTION mark_rotation()",
+    )
+    .execute(&*pool)
+    .await?;
+    let (relay, count, task) = commit_relay(pool).await?;
+    pool.close().await;
+    *pool = relay;
+    Ok((count, task))
 }

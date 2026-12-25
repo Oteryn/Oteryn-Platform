@@ -235,14 +235,23 @@ where
     F: Future<Output = Result<T, WitnessFault>>,
 {
     let deadline = tokio::time::Instant::now() + LOCK_WAIT;
-    loop {
-        match attempt().await {
-            Err(WitnessFault::LockBusy) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(LOCK_POLL).await;
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            // Tokio polls the inner future first when both it and the timer are ready.
+            let result = attempt().await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(WitnessFault::LockBusy);
             }
-            result => return result,
+            match result {
+                Err(WitnessFault::LockBusy) => {
+                    tokio::time::sleep(LOCK_POLL).await;
+                }
+                result => return result,
+            }
         }
-    }
+    })
+    .await
+    .map_err(|_| WitnessFault::LockBusy)?
 }
 struct WitnessFloor {
     revision: i64,
@@ -902,6 +911,16 @@ async fn handle(
         return json(&request.failure("unavailable"));
     };
     json(&observe(&state.pool, &state.settings, &request).await)
+}
+
+#[tokio::test]
+async fn witness_deadline_includes_acquisition() {
+    let result = wait_for_lock(|| async {
+        tokio::time::sleep(LOCK_WAIT + std::time::Duration::from_millis(100)).await;
+        Ok(())
+    })
+    .await;
+    assert_eq!(result, Err(WitnessFault::LockBusy));
 }
 
 #[cfg(test)]

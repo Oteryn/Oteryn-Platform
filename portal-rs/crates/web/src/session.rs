@@ -202,6 +202,14 @@ impl BrowserSession {
         }
     }
     async fn ensure(&self, inner: &mut Inner) -> Result<(), sqlx::Error> {
+        self.ensure_in(inner, &self.pool).await
+    }
+
+    async fn ensure_in(
+        &self,
+        inner: &mut Inner,
+        executor: impl sqlx::PgExecutor<'_>,
+    ) -> Result<(), sqlx::Error> {
         if inner.record.is_some() {
             return Ok(());
         }
@@ -226,7 +234,7 @@ impl BrowserSession {
         .bind(f64::from(self.config.idle_seconds))
         .bind(f64::from(self.config.absolute_seconds))
         .bind(&self.presented_hash)
-        .fetch_one(&self.pool)
+        .fetch_one(executor)
         .await?;
         inner.cookie = Some(cookie(&id));
         inner.record = Some(Record {
@@ -807,15 +815,18 @@ pub async fn rotate_for_mfa(
     } else {
         return Err(sqlx::Error::RowNotFound);
     };
-    tx.commit().await?;
-    inner.record = Some(Record {
-        session_id,
-        id: id.clone(),
-        csrf,
-        account_id: None,
-    });
-    inner.cookie = Some(cookie(&id));
-    Ok(())
+    inner
+        .commit_rotation(
+            &session.pool,
+            tx,
+            CommittedRotation {
+                session_id,
+                id,
+                csrf,
+                account: None,
+            },
+        )
+        .await
 }
 
 /// Every authentication boundary uses this single function. Logout deletes the row;
@@ -854,15 +865,6 @@ impl CommittedRotation {
 
     pub fn identity_hash(&self) -> Vec<u8> {
         hash(&self.id)
-    }
-
-    /// Whether the transaction that prepared this rotation committed, for a
-    /// commit whose answer was lost with its connection.
-    pub async fn committed(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)")
-            .bind(self.identity_hash())
-            .fetch_one(pool)
-            .await
     }
 
     pub async fn remove_data(
@@ -1055,7 +1057,46 @@ pub async fn reissue_in_transaction(
 pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotation) {
     session.inner.lock().await.apply(rotation);
 }
+/// Deliver the prepared cookie only after commit or confirmation of its exact hash.
+pub async fn commit_rotation(
+    session: &BrowserSession,
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    rotation: CommittedRotation,
+) -> Result<(), sqlx::Error> {
+    session
+        .inner
+        .lock()
+        .await
+        .commit_rotation(&session.pool, tx, rotation)
+        .await
+}
+
 impl Inner {
+    async fn commit_rotation(
+        &mut self,
+        pool: &PgPool,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        rotation: CommittedRotation,
+    ) -> Result<(), sqlx::Error> {
+        if let Err(error) = tx.commit().await {
+            let Some(mut connection) = oteryn_db::reconnected(pool, &error).await else {
+                return Err(error);
+            };
+            let confirmed = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1 AND session_id=$2)",
+            )
+            .bind(rotation.identity_hash())
+            .bind(rotation.session_id)
+            .fetch_one(&mut *connection)
+            .await;
+            if !matches!(confirmed, Ok(true)) {
+                return Err(error);
+            }
+        }
+        self.apply(rotation);
+        Ok(())
+    }
+
     fn apply(&mut self, rotation: CommittedRotation) {
         self.cookie = Some(cookie(&rotation.id));
         self.record = Some(Record {
@@ -1398,12 +1439,11 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         return Ok(());
     }
     let (tx, mut inner, rotation) =
-        prepare_rotation(session, change, &serde_json::Map::new()).await?;
-    tx.commit().await?;
-    inner.apply(rotation);
-    Ok(())
+        prepare_rotation(session, change, &serde_json::Map::new(), None).await?;
+    inner.commit_rotation(&session.pool, tx, rotation).await
 }
 
+type PooledConnection = sqlx::pool::PoolConnection<sqlx::Postgres>;
 type OpenTransaction = sqlx::Transaction<'static, sqlx::Postgres>;
 
 /// Sign the session in as [`rotate`] does for [`PrivilegeChange::AuthorizedLogin`]
@@ -1415,9 +1455,11 @@ pub async fn begin_sign_in(
     account: Uuid,
     generation: i64,
     data: &serde_json::Map<String, serde_json::Value>,
+    connection: Option<PooledConnection>,
 ) -> Result<(OpenTransaction, CommittedRotation), sqlx::Error> {
     let change = PrivilegeChange::AuthorizedLogin(account, generation);
-    let (tx, request_memory, rotation) = prepare_rotation(session, change, data).await?;
+    let (tx, request_memory, rotation) =
+        prepare_rotation(session, change, data, connection).await?;
     drop(request_memory);
     Ok((tx, rotation))
 }
@@ -1428,6 +1470,7 @@ async fn prepare_rotation<'a>(
     session: &'a BrowserSession,
     change: PrivilegeChange,
     data: &serde_json::Map<String, serde_json::Value>,
+    mut connection: Option<PooledConnection>,
 ) -> Result<
     (
         OpenTransaction,
@@ -1437,7 +1480,11 @@ async fn prepare_rotation<'a>(
     sqlx::Error,
 > {
     let mut inner = session.inner.lock().await;
-    session.ensure(&mut inner).await?;
+    if let Some(live) = connection.as_mut() {
+        session.ensure_in(&mut inner, &mut **live).await?;
+    } else {
+        session.ensure(&mut inner).await?;
+    }
     let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
     if matches!(change, PrivilegeChange::ResetAnonymous) && record.account_id.is_some() {
         return Err(sqlx::Error::RowNotFound);
@@ -1465,7 +1512,10 @@ async fn prepare_rotation<'a>(
         matches!(change, PrivilegeChange::AuthorizedLogin(..)) && previous_account.is_none();
     let mut replaced = previous_account;
     let (mut tx, inner) = loop {
-        let mut tx = session.pool.begin().await?;
+        let mut tx = match connection.take() {
+            Some(live) => sqlx::Transaction::begin(live, None).await?,
+            None => session.pool.begin().await?,
+        };
         oteryn_db::mutation_budget(&mut tx).await?;
         let accounts: Vec<Uuid> = replaced.into_iter().chain(account).collect();
         if shared {
