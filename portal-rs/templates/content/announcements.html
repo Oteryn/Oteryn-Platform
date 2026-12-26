@@ -10,15 +10,17 @@
 <body class="op-theme">
 <main class="op-panel op-stack">
 <h1>{{ self.text("announcements-heading") }}</h1>
-<a href="/admin/announcements">{{ self.text("announcements-list") }}</a>
-<a href="/admin/announcements/create">{{ self.text("announcements-create") }}</a>
+<a href="/admin/announcements{{ suffix }}">{{ self.text("announcements-list") }}</a>
+<a href="/admin/announcements/create{{ suffix }}">{{ self.text("announcements-create") }}</a>
 {% for row in rows %}<p>
-<a href="/admin/announcements/{{ row.0 }}/edit">{{ row.1 }}</a> {{ row.2 }}</p>{% endfor %}
+<a href="/admin/announcements/{{ row.0 }}/edit{{ suffix }}" lang="{{ row.3 }}">{{ row.1 }}</a> {{ self.field_label(row.2) }}</p>{% endfor %}
 
-{% if !history.is_empty() %}<a href="{{ history }}">{{ history_label }}</a>{% endif %}
-{% include "content/preview_links.html" %}
+{% if !history.is_empty() %}<a href="{{ history }}{{ suffix }}">{{ history_label }}</a>{% endif %}
+{% for (url, locale) in links %}
+<a class="op-button op-button--secondary" href="{{ url }}" hreflang="{{ locale }}">{% if locale == "pl" %}{{ self.text("announcements-preview-pl") }}{% else %}{{ self.text("announcements-preview-en") }}{% endif %}</a>
+{% endfor %}
 {% if let Some(id) = discovery_id %}
-<p><a href="/admin/discovery/announcements/{{ id }}">{{ oteryn_ui::text(lang, "discovery-title") }}</a></p>
+<p><a href="/admin/discovery/announcements/{{ id }}{{ suffix }}">{{ oteryn_ui::text(lang, "discovery-title") }}</a></p>
 {% endif %}
 {% if !action.is_empty() %}<form method="post" action="{{ action }}" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -29,8 +31,8 @@
 <option value="draft"{% if field.1 == "draft" %} selected{% endif %}>{{ self.text("announcements-draft") }}</option>
 <option value="published"{% if field.1 == "published" %} selected{% endif %}>{{ self.text("announcements-published") }}</option>
 </select>{% else if field.0 == "severity" %}<select class="op-input" id="{{ field.0 }}" name="{{ field.0 }}">{% for severity in ["info", "maintenance", "warning"] %}<option value="{{ severity }}"{% if field.1.as_str() == *severity %} selected{% endif %}>{{ self.field_label(severity) }}</option>{% endfor %}
-</select>{% else %}<textarea class="op-input" id="{{ field.0 }}" name="{{ field.0 }}">{{ field.1 }}</textarea>{% endif %}{% endfor %}
+</select>{% else %}<textarea class="op-input" id="{{ field.0 }}" name="{{ field.0 }}"{% if field.0.ends_with("_pl") %} lang="pl"{% else if field.0 == "title" || field.0 == "body" || field.0 == "action_label" %} lang="en"{% endif %}>{{ field.1 }}</textarea>{% endif %}{% endfor %}
 <button class="op-button">{{ self.text("announcements-save") }}</button>
-</form>{% endif %}{% if more %}<a href="?page={{ next }}">{{ self.text("announcements-next") }}</a>{% endif %}</main>
+</form>{% endif %}{% if more %}<a href="?page={{ next }}{% if !suffix.is_empty() %}&amp;lang={{ lang }}{% endif %}">{{ self.text("announcements-next") }}</a>{% endif %}</main>
 </body>
 </html>

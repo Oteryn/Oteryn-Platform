@@ -12,6 +12,8 @@ test('world tools lead from a player session to localized journal and place stat
 
   await visit(page, bestiaryPath, 200, { lang });
   await expect(page.locator('main a[href$="/login"]')).toBeVisible();
+  await expect(page.locator(`main a[href="${placesPath}"]`)).toHaveCount(0);
+  await expect(page.locator(`main a[href^="${bestiaryPath}/"]`)).toHaveCount(0);
   await login(page, lang, await seedPlayer(lang));
   await page.goto(`/${lang}`);
   for (const path of [bestiaryPath, placesPath]) {
@@ -19,6 +21,7 @@ test('world tools lead from a player session to localized journal and place stat
   }
   await visit(page, bestiaryPath, 503, { lang });
   await expect(page.locator(`main a[href^="${bestiaryPath}/"]`)).toHaveCount(0);
+  await expect(page.locator(`main a[href="${placesPath}"]`)).toHaveCount(0);
   await expect(page.locator('main')).toContainText(atlas.unavailable);
   await expect(page.locator('main a[href$="/login"]')).toHaveCount(0);
   await probe(page, `${bestiaryPath}/${missingId}`, 503, { lang, message: atlas.unavailable, empty: '.bestiary-creature' });

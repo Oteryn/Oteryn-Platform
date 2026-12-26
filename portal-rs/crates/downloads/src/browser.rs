@@ -15,7 +15,7 @@ const NO_STORE: &str = "no-store";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
-    channel: Option<String>,
+    channel: Option<Channel>,
 }
 
 #[derive(Template)]
@@ -24,6 +24,7 @@ struct DownloadPage {
     chrome: Chrome,
     channel: Channel,
     release: Option<Release>,
+    detail: bool,
 }
 
 #[derive(Template)]
@@ -38,30 +39,78 @@ pub(crate) async fn download(
     chrome: Option<Extension<Chrome>>,
     query: Result<Query<Selection>, QueryRejection>,
 ) -> Response {
-    let Some(mut chrome) = page_chrome(chrome, &lang, "download") else {
+    render_download(downloads, chrome, query, &lang, None, None).await
+}
+
+pub(crate) async fn channel(
+    State(downloads): State<Downloads>,
+    Path(channel): Path<String>,
+    chrome: Option<Extension<Chrome>>,
+    query: Result<Query<Selection>, QueryRejection>,
+    lang: &'static str,
+) -> Response {
+    render_download(downloads, chrome, query, lang, Some(&channel), None).await
+}
+
+pub(crate) async fn platform(
+    State(downloads): State<Downloads>,
+    chrome: Option<Extension<Chrome>>,
+    query: Result<Query<Selection>, QueryRejection>,
+    lang: &'static str,
+    platform: &'static str,
+) -> Response {
+    render_download(downloads, chrome, query, lang, None, Some(platform)).await
+}
+
+async fn render_download(
+    downloads: Downloads,
+    chrome: Option<Extension<Chrome>>,
+    query: Result<Query<Selection>, QueryRejection>,
+    lang: &str,
+    detail: Option<&str>,
+    platform: Option<&str>,
+) -> Response {
+    let path = detail
+        .or(platform)
+        .map_or_else(|| "download".into(), |slug| format!("download/{slug}"));
+    let Some(mut chrome) = page_chrome(chrome, lang, &path) else {
         return status(StatusCode::NOT_FOUND);
     };
-    let Ok(channel) = query
-        .map_err(|_| Error::Invalid("channel"))
-        .and_then(|Query(selection)| {
-            Channel::parse(selection.channel.as_deref().unwrap_or("stable"))
-        })
-    else {
+    if downloads.enabled().is_err() {
+        return refusal(&chrome, StatusCode::NOT_FOUND);
+    }
+    let Ok(detail) = detail.map(Channel::parse).transpose() else {
+        return refusal(&chrome, StatusCode::NOT_FOUND);
+    };
+    let Ok(Query(selection)) = query else {
         return refusal(&chrome, StatusCode::BAD_REQUEST);
     };
-    if channel == Channel::Beta {
+    if detail.is_some() && selection.channel.is_some() {
+        return refusal(&chrome, StatusCode::BAD_REQUEST);
+    }
+    let channel = detail.or(selection.channel).unwrap_or(Channel::Stable);
+    if channel == Channel::Beta && detail.is_none() {
         chrome.alternate_url.push_str("?channel=beta");
     }
     let release = match downloads.active_release(channel).await {
-        Ok(release) => Some(release),
-        Err(Error::NotFound) => None,
-        Err(Error::Disabled) => return refusal(&chrome, StatusCode::NOT_FOUND),
+        Ok(mut release) => {
+            if let Some(platform) = platform {
+                release.packages.retain(|p| p.platform == platform);
+                if release.packages.is_empty() {
+                    return refusal(&chrome, StatusCode::NOT_FOUND);
+                }
+            }
+            Some(release)
+        }
+        Err(Error::NotFound) if detail.is_none() && platform.is_none() => None,
+        Err(Error::NotFound | Error::Disabled) => return refusal(&chrome, StatusCode::NOT_FOUND),
         Err(_) => return refusal(&chrome, StatusCode::SERVICE_UNAVAILABLE),
     };
     let page = DownloadPage {
         chrome,
         channel,
         release,
+        detail: detail.is_some(),
     };
     html(&page, &page.chrome)
 }

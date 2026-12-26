@@ -21,3 +21,5 @@ announcements-title_pl = Tytuł (polski)
 announcements-body_pl = Treść (polska)
 announcements-action_label_pl = Etykieta akcji (polska)
 announcements-translation_published_at = Data zatwierdzenia tłumaczenia (UTC)
+announcements-preview-en = Podgląd po angielsku
+announcements-preview-pl = Podgląd po polsku

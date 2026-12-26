@@ -105,6 +105,10 @@ test('a visitor finds profiles and compares observed character levels', async ({
     await assertWidth();
 
     await heartbeat();
+    const all = name => page.request.get(`/${lang}/search?${new URLSearchParams({ q: name })}`);
+    const visible = await all(names[1]);
+    expect(visible.status()).toBe(200);
+    expect(await visible.text()).toContain(`href="/${lang}/characters/${encodeURIComponent(names[1])}"`);
     await page.locator(`a[href="/${lang}/search?kind=characters"]`).click();
     await page.locator('#q').fill(names[0].toLowerCase());
     await page.locator('main form button[type=submit]').click();
@@ -139,6 +143,9 @@ test('a visitor finds profiles and compares observed character levels', async ({
     expect(hidden.status()).toBe(404);
     expect(await hidden.text()).not.toContain(names[0]);
     const search = new URLSearchParams({ q: names[1], kind: 'characters' });
+    const hiddenAll = await all(names[1]);
+    expect(hiddenAll.status()).toBe(200);
+    expect(await hiddenAll.text()).not.toContain(`/characters/${encodeURIComponent(names[1])}`);
     const hiddenSearch = await page.request.get(`/${lang}/search?${search}`);
     expect(hiddenSearch.status()).toBe(200);
     expect(await hiddenSearch.text()).not.toContain(`/characters/${encodeURIComponent(names[1])}`);
@@ -153,6 +160,9 @@ test('a visitor finds profiles and compares observed character levels', async ({
     const stale = await page.request.get(`/${lang}/characters/${encodeURIComponent(names[0])}`);
     expect(stale.status()).toBe(503);
     expect(await stale.text()).toContain(unavailable);
+    const staleAll = await all(names[0]);
+    expect(staleAll.status()).toBe(200);
+    expect(await staleAll.text()).not.toContain(`/characters/${encodeURIComponent(names[0])}`);
   } finally {
     try {
       await connection.query('ROLLBACK');

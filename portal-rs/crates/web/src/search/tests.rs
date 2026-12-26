@@ -15,7 +15,7 @@ fn validates_queries_and_encodes_destinations() {
                 q: query.into(),
                 ..Filters::default()
             }
-            .validate()
+            .validate(false)
             .is_err()
         );
     }
@@ -26,7 +26,7 @@ fn validates_queries_and_encodes_destinations() {
                 kind: kind.into(),
                 page: Some(page)
             }
-            .validate()
+            .validate(false)
             .is_err()
         );
     }
@@ -34,11 +34,14 @@ fn validates_queries_and_encodes_destinations() {
         q: "  dragon   sword  ".into(),
         ..Filters::default()
     };
-    assert!(f.validate().is_ok());
+    assert!(f.validate(false).is_ok());
     assert_eq!(f.q, "dragon sword");
+    f.q = "  Élodie   Hero  ".into();
+    assert!(f.validate(true).is_ok());
+    assert_eq!(f.q, "Élodie   Hero");
     f.kind = "characters".into();
     f.q = "  Élodie   Hero  ".into();
-    assert!(f.validate().is_ok());
+    assert!(f.validate(false).is_ok());
     assert_eq!(f.q, "Élodie   Hero");
     assert_eq!(segment("a/b?<"), "a%2Fb%3F%3C");
     assert_eq!(
@@ -988,5 +991,117 @@ async fn postgres_search_locale_link_replays_validated_provider_filters() -> Tes
         assert!(body.contains(&format!("{other} result item-41")), "{body}");
         assert!(!body.contains("item-01"), "{body}");
     }
+    db.close().await
+}
+
+#[test]
+fn grouped_results_bound_each_source_and_keep_healthy_hits() {
+    let mut results = Results::default();
+    results.add("world", Err(StatusCode::SERVICE_UNAVAILABLE));
+    assert!(!results.answered);
+    for name in ["editorial", "characters"] {
+        results.add(
+            name,
+            Ok((0..21)
+                .map(|i| Hit {
+                    kind: name.into(),
+                    title: i.to_string(),
+                    href: format!("/en/{name}/{i}"),
+                })
+                .collect()),
+        );
+    }
+    assert!(results.failed && results.answered && results.more);
+    assert_eq!(results.groups.len(), 2);
+    for group in results.groups {
+        assert_eq!(group.hits.len(), 20);
+        assert_eq!(group.hits[19].title, "19");
+    }
+}
+
+#[tokio::test]
+async fn postgres_all_search_replays_visible_groups_and_pages() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    sqlx::raw_sql(
+        "INSERT INTO news(slug,title,body,published_at) VALUES ('dragon','Dragon news','body',now());
+         INSERT INTO world_versions(id,source_commit,status) VALUES ('00000000-0000-0000-0000-000000000049',repeat('a',40),'ready');
+         INSERT INTO world_entities(version_id,kind,key,data,publishable)
+         SELECT '00000000-0000-0000-0000-000000000049','Item','dragon-' || lpad(n::text,2,'0'),'{}',n<>1 FROM generate_series(1,24) n;
+         INSERT INTO world_visibility(kind,key,allowed) SELECT kind,key,key<>'dragon-02' FROM world_entities",
+    ).execute(&db.pool).await?;
+    let state = SearchState {
+        pool: db.pool.clone(),
+        world: Some(WorldProvider {
+            selection: Arc::new(|| {
+                Box::pin(async { Ok(Some("00000000-0000-0000-0000-000000000049".into())) })
+            }),
+            reader: Arc::new(|_, _, key| {
+                Box::pin(async move { Ok((key != "dragon-03").then_some(key)) })
+            }),
+        }),
+        characters: Some(Arc::new(|lang, q, page| {
+            Box::pin(async move {
+                Ok(if q == "dragon" && page == 1 {
+                    vec![Hit {
+                        title: "Dragon".into(),
+                        href: format!("/{lang}/characters/Dragon"),
+                        kind: "characters".into(),
+                    }]
+                } else {
+                    vec![]
+                })
+            })
+        })),
+    };
+    let app = routes(state.clone());
+    let path = "/en/search?q=dragon";
+    let (first, replay) = tokio::join!(get(app.clone(), path), get(app.clone(), path));
+    let (status, html) = first?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(html, replay?.1);
+    assert_eq!(html.matches("/en/wiki/items/").count(), 20);
+    assert!(html.contains("/en/news/dragon"));
+    assert!(html.contains("/en/characters/Dragon"));
+    for hidden in ["01", "02", "03", "24"] {
+        assert!(!html.contains(&format!("dragon-{hidden}")));
+    }
+    assert!(html.contains("Next page"));
+    let (status, second) = get(app.clone(), "/en/search?q=dragon&page=2").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second.matches("<article").count(), 1);
+    assert!(second.contains("/en/wiki/items/dragon-24"));
+    assert!(!second.contains("Next page"));
+    let (_, editorial) = get(app.clone(), "/en/search?q=dragon&kind=editorial").await?;
+    assert_eq!(editorial.matches("<article").count(), 1);
+    assert!(editorial.contains("/en/news/dragon"));
+    assert_eq!(
+        get(app, "/en/search?q=dr%FF").await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    // Without a published world a wide search is complete, not degraded.
+    let unpublished = routes(SearchState {
+        world: Some(WorldProvider {
+            selection: Arc::new(|| Box::pin(async { Ok(None) })),
+            reader: Arc::new(|_, _, _| Box::pin(async { Ok(None) })),
+        }),
+        ..state.clone()
+    });
+    let (status, html) = get(unpublished, path).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("/en/news/dragon"));
+    assert!(!html.contains("Some results are unavailable"));
+    assert!(!html.contains("/en/wiki/items/"));
+    let partial = routes(SearchState {
+        characters: Some(Arc::new(|_, _, _| {
+            Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+        })),
+        ..state
+    });
+    let (status, html) = get(partial, path).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Some results are unavailable"));
+    assert!(html.contains("/en/news/dragon"));
+    assert!(html.contains("/en/wiki/items/dragon-04"));
+    assert!(!html.contains("/en/characters/"));
     db.close().await
 }

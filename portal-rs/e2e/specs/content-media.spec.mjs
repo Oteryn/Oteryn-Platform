@@ -149,7 +149,7 @@ editorial('editorial library pagination reaches entries beyond each first-page l
   const cases = [
    [page, '/admin/news', 'a[href^="/admin/news/"][href*="/edit"]', news.map(row => row.id)],
    [page, '/admin/pages', 'a[href^="/admin/pages/"]', [prefix]],
-   [page, '/admin/announcements', 'a[href^="/admin/announcements/"][href$="/edit"]', announcements.map(row => row.id)],
+   [page, '/admin/announcements', `a[href^="/admin/announcements/"][href$="/edit?lang=${lang}"]`, announcements.map(row => row.id)],
    [page, '/admin/media', 'img[src^="/admin/media/"]', media.map(row => row.id)],
    [page, '/admin/events', 'a[href^="/admin/events/"][href$="/edit"]', events.map(row => row.event_id)],
    [publicPage, `/${lang}/news`, `a[href^="/${lang}/news/"]`, news.map(row => row.slug)],

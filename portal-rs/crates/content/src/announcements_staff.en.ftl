@@ -21,3 +21,5 @@ announcements-title_pl = Title (Polish)
 announcements-body_pl = Body (Polish)
 announcements-action_label_pl = Action label (Polish)
 announcements-translation_published_at = Translation approved at (UTC)
+announcements-preview-en = Preview in English
+announcements-preview-pl = Preview in Polish

@@ -126,6 +126,7 @@ test('Atlas pins copied coordinates to the displayed publication', async ({ page
     const shares = [];
     for (const target of [atlas, `${atlas}/7/100/120`]) {
       expect((await page.goto(target)).status()).toBe(200);
+      if (page.viewportSize().width <= 640) await page.locator('#atlas-controls > summary').click();
       await page.locator('#east').click();
       const place = page.locator('.spawn-panel nav a');
       await expect(place).toHaveAttribute('href', new RegExp(`[?&]version=${version}(?:&|$)`));

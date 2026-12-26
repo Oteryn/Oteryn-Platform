@@ -379,6 +379,12 @@ pub async fn banner(
     axum::response::Response::from_parts(parts, Body::from(html))
 }
 
+/// Pages where switching the staff language should keep the current editor.
+pub(crate) fn editor_path(path: &str) -> Option<String> {
+    let tail = path.strip_prefix("/admin/announcements")?;
+    (matches!(tail, "" | "/create") || tail.ends_with("/edit")).then(|| path.to_owned())
+}
+
 #[path = "announcements_staff.rs"]
 mod staff;
 pub use staff::{admin_router, configured_router, staff_router};

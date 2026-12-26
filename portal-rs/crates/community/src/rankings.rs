@@ -571,7 +571,11 @@ impl Entry {
 }
 
 const WATERMARK_MAX_AGE: i64 = 29;
-const SNAPSHOT_MAX_AGE: i64 = 299;
+/// Game recomputes the World rankings every 30 minutes (`HIGHSCORES0-RL-01`).
+const SNAPSHOT_INTERVAL: i64 = 30 * 60;
+/// One missed run plus delivery time. The watermark proves separately that the
+/// publisher is alive, and the page shows when the ranking was computed.
+const SNAPSHOT_MAX_AGE: i64 = 2 * SNAPSHOT_INTERVAL + 5 * 60;
 const CLOCK_UNCERTAINTY: i64 = 1;
 
 fn watermark_is_current(now: i64, complete_through: i64) -> bool {
@@ -791,6 +795,26 @@ mod entry_tests {
     use tower::ServiceExt;
     type Result = std::result::Result<(), Box<dyn std::error::Error>>;
     const WORLD: &str = "01900000-0000-7000-8000-000000000001";
+
+    #[test]
+    fn a_ranking_stays_current_between_two_game_runs() {
+        let now = 1_800_000_000;
+        for (age, current) in [
+            (0, true),
+            (299, true),
+            (1_800, true),
+            (3_900, true),
+            (3_901, false),
+        ] {
+            assert_eq!(
+                snapshot_is_current(now, now, now - age, now - age),
+                current,
+                "{age}"
+            );
+        }
+        assert!(!snapshot_is_current(now, now - 10, now - 5, now - 5));
+        assert!(!watermark_is_current(now, now - 30));
+    }
 
     #[tokio::test]
     async fn ranking_entry_locales_and_limits() -> Result {
