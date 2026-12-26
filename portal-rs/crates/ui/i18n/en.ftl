@@ -374,6 +374,7 @@ thais-foot-report = Report a bug
 thais-foot-language = Portal language
 
 shell-account-mfa = Two-factor authentication
+shell-account-devices = Your devices
 shell-account-remembered-devices = Remembered devices
 shell-account-email-change = Change email address
 shell-account-export = Download account data

@@ -374,6 +374,7 @@ thais-foot-report = Zgłoś błąd
 thais-foot-language = Język portalu
 
 shell-account-mfa = Uwierzytelnianie dwuskładnikowe
+shell-account-devices = Twoje urządzenia
 shell-account-remembered-devices = Zapamiętane urządzenia
 shell-account-email-change = Zmień adres e-mail
 shell-account-export = Pobierz dane konta

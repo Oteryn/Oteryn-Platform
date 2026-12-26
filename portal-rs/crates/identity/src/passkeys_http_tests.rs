@@ -1539,3 +1539,71 @@ async fn postgres_passkey_renewal_keeps_data_only_within_the_absolute_deadline()
         db.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn postgres_passkey_names_are_owner_scoped() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let mut keys = Vec::new();
+    for name in ["first", "second"] {
+        let owner: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES ($1,'unused','active',now(),'en') RETURNING id")
+            .bind(format!("{name}@example.test")).fetch_one(&db.pool).await?;
+        let key: Uuid = sqlx::query_scalar("INSERT INTO account_passkeys(account_id,credential_id,credential) VALUES ($1,$2,'{}') RETURNING id")
+            .bind(owner).bind(name.as_bytes()).fetch_one(&db.pool).await?;
+        keys.push((owner, key));
+    }
+    let app = app(&db, Some(keys[0].0)).await;
+    let rename = |key: Uuid, label: &str, csrf: &str| {
+        let mut req = request(
+            &format!("{key}/rename"),
+            &format!("_csrf={csrf}&label={label}"),
+            csrf,
+            true,
+        );
+        req.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        app.clone().oneshot(req)
+    };
+    let key = keys[0].1;
+    assert_eq!(
+        rename(key, "Home", "bad").await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for (id, label) in [(keys[1].1, "Home"), (key, "%0A")] {
+        assert_eq!(
+            rename(id, label, CSRF).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let (a, b) = tokio::join!(
+        rename(key, "%3CHome%3E", CSRF),
+        rename(key, "%3CHome%3E", CSRF)
+    );
+    let statuses = [a?.status(), b?.status()];
+    assert!(statuses.contains(&StatusCode::SEE_OTHER));
+    assert!(statuses.contains(&StatusCode::UNPROCESSABLE_ENTITY));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/pl/account/passkeys/manage")
+                .header(header::COOKIE, format!("{}={COOKIE}", session::COOKIE_NAME))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains("Home") && !html.contains("<Home>"));
+    assert!(html.contains("Jeszcze nie użyto"));
+    assert!(!html.contains(&keys[1].1.to_string()));
+    sqlx::query("DELETE FROM account_passkeys WHERE id=$1")
+        .bind(key)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        rename(key, "Gone", CSRF).await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    db.close().await
+}

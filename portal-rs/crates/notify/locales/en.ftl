@@ -1,7 +1,7 @@
 new-device = New device
 device-login = Device login
 password-changed = Password changed
-password-body = Your account password has been changed. All other sign-ins were ended, and your passkeys and account recovery key were revoked. Sign in and set up a new recovery key in your security settings. If you did not make this change, reset your password and contact support.
+password-body = Your account password has been changed. All other sign-ins were ended. If you changed your password while signed in or used a recovery key, your passkeys and account recovery key were revoked. After an email reset, your passkeys were removed but your recovery key may still work. Check your security settings and set up a new key if needed. If you did not make this change, reset your password and contact support.
 recovery-key-confirmed = Recovery key set up
 recovery-key-confirmed-body = A recovery key was set up for your account. If you did not do this, reset your password and contact support.
 totp-confirmed = Authenticator app set up

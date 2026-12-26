@@ -433,6 +433,14 @@ async fn replacement_and_concurrent_use() -> Result<(), Box<dyn std::error::Erro
         complete(p, input("reset@example.test", &new))
     );
     assert_ne!(a?, b?);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM email_outbox WHERE template_kind='password-changed'"
+        )
+        .fetch_one(p)
+        .await?,
+        1
+    );
     db.close().await
 }
 
@@ -622,6 +630,10 @@ async fn audit02_confirmed_backup_recovers_and_replacement_invalidates_link()
         complete(&db.pool, input("replacement@example.test", &new)).await?,
         Completion::Refused
     );
+    let recipients: Vec<String> = sqlx::query_scalar(
+        "SELECT recipient FROM email_outbox WHERE account_id=$1 AND template_kind='password-changed'",
+    ).bind(id).fetch_all(&db.pool).await?;
+    assert_eq!(recipients, ["reset@example.test"]);
     db.close().await
 }
 
@@ -1630,4 +1642,69 @@ fn staff_invite_proof_binds_recipient_roles_locale_and_issuer()
         assert_ne!(original, changed);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn reset_notice_rolls_back_and_checks_delivery_address()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = open().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let owner = account(pool).await?;
+    let email = "reset@example.test";
+    sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
+        .bind(owner)
+        .execute(pool)
+        .await?;
+    request(pool, email, &key()).await?;
+    let link = token(pool).await?;
+    sqlx::query("ALTER TABLE email_outbox ADD CONSTRAINT fixture_notice CHECK(template_kind <> 'password-changed')").execute(pool).await?;
+    assert!(complete(pool, input(email, &link)).await.is_err());
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT password_hash='old' FROM accounts WHERE id=$1")
+            .bind(owner)
+            .fetch_one(pool)
+            .await?
+    );
+    sqlx::query("ALTER TABLE email_outbox DROP CONSTRAINT fixture_notice")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        complete(pool, input(email, &link)).await?,
+        Completion::Completed
+    );
+    assert_eq!(
+        complete(pool, input(email, &link)).await?,
+        Completion::Refused
+    );
+    let notices: Vec<(String,String)> = sqlx::query_as("SELECT recipient,subject FROM email_outbox WHERE account_id=$1 AND category='security' AND template_kind='password-changed'")
+        .bind(owner).fetch_all(pool).await?;
+    assert_eq!(
+        notices,
+        vec![(email.to_owned(), "Zmieniono hasło".to_owned())]
+    );
+    let job = oteryn_db::outbox::claim(pool, 10, 60)
+        .await?
+        .into_iter()
+        .find(|job| job.kind == oteryn_notify::EMAIL_JOB)
+        .ok_or("notice job")?;
+    sqlx::query("UPDATE accounts SET email='current@example.test' WHERE id=$1")
+        .bind(owner)
+        .execute(pool)
+        .await?;
+    #[derive(Debug)]
+    struct DeliveryProbe(std::sync::atomic::AtomicBool);
+    impl oteryn_notify::EmailSender for DeliveryProbe {
+        fn send<'a>(&'a self, _: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let notifications =
+        crate::sessions::security_notifications(pool.clone()).map_err(|e| e.to_string())?;
+    let probe = DeliveryProbe(false.into());
+    assert!(notifications.deliver(&job, &probe).await.is_err());
+    assert!(!probe.0.into_inner());
+    db.close().await
 }

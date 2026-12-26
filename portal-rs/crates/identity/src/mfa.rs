@@ -79,6 +79,23 @@ pub fn random_token() -> Result<String, sqlx::Error> {
 pub(crate) fn valid_token(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
+pub(crate) fn device_label(value: &str) -> Option<&str> {
+    let label = value.trim();
+    (!label.is_empty() && label.chars().count() <= 48
+        && !value.chars().any(|c| c.is_control() || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')))
+        .then_some(label)
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct RememberedBrowser {
+    pub id: String,
+    pub label: Option<String>,
+    pub created: String,
+    pub used: Option<String>,
+    pub expires: String,
+    pub current: bool,
+}
+
 /// Debug always redacts encryption keys and provisioning material.
 #[derive(Clone)]
 pub struct Mfa {
@@ -125,6 +142,46 @@ impl std::fmt::Debug for ManagementResult {
             Self::Codes(_) => "Codes([redacted])",
         })
     }
+}
+
+async fn queue_code_notice(tx: &mut Tx<'_>, id: AccountId) -> Result<(), sqlx::Error> {
+    let (recipient, locale): (String, String) =
+        sqlx::query_as("SELECT email,coalesce(mail_locale,locale) FROM accounts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let (subject, body) = if locale == "pl" {
+        (
+            "Nowe kody zapasowe",
+            "Na Twoim koncie utworzono nowe kody zapasowe. Poprzednie kody już nie działają.",
+        )
+    } else {
+        (
+            "New backup codes",
+            "New backup codes were created for your account. Your previous codes no longer work.",
+        )
+    };
+    sqlx::query(
+        "INSERT INTO notifications(account_id,category,subject,body) VALUES($1,'security',$2,$3)",
+    )
+    .bind(id)
+    .bind(subject)
+    .bind(body)
+    .execute(&mut **tx)
+    .await?;
+    let mail: Uuid = sqlx::query_scalar("INSERT INTO email_outbox(account_id,category,recipient,subject,text_body,html_body) VALUES($1,'security',$2,$3,$4,$5) RETURNING id")
+        .bind(id).bind(recipient).bind(subject).bind(body).bind(format!("<p>{body}</p>"))
+        .fetch_one(&mut **tx).await?;
+    oteryn_db::outbox::enqueue(
+        tx,
+        oteryn_notify::EMAIL_JOB,
+        &serde_json::Value::String(mail.to_string()).to_string(),
+        &mail.to_string(),
+        sqlx::types::time::OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    Ok(())
 }
 
 impl Mfa {
@@ -590,6 +647,7 @@ impl Mfa {
             }
             ManagementAction::RotateCodes => {
                 let codes = Self::new_codes(&mut tx, id).await?;
+                queue_code_notice(&mut tx, id).await?;
                 (ManagementResult::Codes(codes), "mfa.recovery_codes_rotated")
             }
         };
@@ -1107,6 +1165,14 @@ impl Mfa {
         id: AccountId,
         grant: &str,
     ) -> Result<bool, sqlx::Error> {
+        Self::current_grant(tx, id, grant).await
+    }
+
+    async fn current_grant(
+        tx: &mut Tx<'_>,
+        id: AccountId,
+        grant: &str,
+    ) -> Result<bool, sqlx::Error> {
         let valid = Self::valid(tx, grant, "grant")
             .await?
             .is_some_and(|v| v.0 == id);
@@ -1209,6 +1275,65 @@ impl Mfa {
     pub async fn devices(&self, id: AccountId) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar("SELECT encode(COALESCE(parent_hash,token_hash),'hex') FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND expires_at>clock_timestamp() ORDER BY created_at DESC,token_hash LIMIT 50").bind(id).fetch_all(&self.pool).await
     }
+
+    pub async fn remembered_browsers(
+        pool: &PgPool,
+        id: AccountId,
+        grant: &str,
+        cookie: Option<&str>,
+    ) -> Result<Option<Vec<RememberedBrowser>>, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        if !Self::current_grant(&mut tx, id, grant).await? {
+            return Ok(None);
+        }
+        let rows = sqlx::query_as(
+            "SELECT encode(COALESCE(parent_hash,token_hash),'hex') AS id, label,
+             to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI') AS created,
+             CASE WHEN parent_hash IS NOT NULL THEN to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI') END AS used,
+             to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI') AS expires,
+             COALESCE(token_hash=$2,false) AS current
+             FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted'
+             AND expires_at>clock_timestamp() ORDER BY created_at DESC,token_hash LIMIT 50")
+            .bind(id).bind(cookie.filter(|c| valid_token(c)).map(digest)).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(rows))
+    }
+
+    pub async fn rename_device(
+        tx: &mut Tx<'_>,
+        actor: crate::mutation_actor::MutationActor,
+        grant: &str,
+        identifier: &str,
+        name: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let id = actor.account;
+        let Some(label) = device_label(name) else {
+            return Ok(false);
+        };
+        if !valid_token(identifier)
+            || !Self::current_grant(tx, id, grant).await?
+            || !actor.live(tx).await?
+        {
+            return Ok(false);
+        }
+        let changed = sqlx::query(
+            "UPDATE account_mfa_tokens SET label=$3 WHERE account_id=$1
+            AND purpose='trusted' AND COALESCE(parent_hash,token_hash)=decode($2,'hex')
+            AND expires_at>clock_timestamp() AND label IS DISTINCT FROM $3",
+        )
+        .bind(id)
+        .bind(identifier)
+        .bind(label)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            return Ok(false);
+        }
+        Self::audit(tx, Some(id), "mfa.device_renamed").await?;
+        actor.live_before_commit(tx).await
+    }
+
     pub async fn remove_device(
         &self,
         id: impl Into<crate::mutation_actor::MutationActor>,
@@ -1244,7 +1369,7 @@ impl Mfa {
         }
 
         let removed = if active && valid_token(identifier) {
-            sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND COALESCE(parent_hash,token_hash)=decode($2,'hex')").bind(id).bind(identifier).execute(&mut **tx).await?.rows_affected()==1
+            sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND expires_at>clock_timestamp() AND COALESCE(parent_hash,token_hash)=decode($2,'hex')").bind(id).bind(identifier).execute(&mut **tx).await?.rows_affected()==1
         } else {
             false
         };

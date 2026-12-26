@@ -1,0 +1,6 @@
+<strong>{% if let Some(name) = device.label %}<bdi>{{ name }}</bdi>{% else %}{% if lang == "pl" %}Przeglądarka{% else %}Browser{% endif %} {{ loop.index }}{% endif %}</strong>
+{% if device.current %} · {% if lang == "pl" %}Ta przeglądarka{% else %}This browser{% endif %}{% endif %}
+<p>{% if lang == "pl" %}Zapamiętano{% else %}Remembered{% endif %} {{ device.created }} UTC
+· {% if lang == "pl" %}Ostatnie użycie{% else %}Last used{% endif %}
+{% if let Some(date) = device.used %}{{ date }} UTC{% else if lang == "pl" %}Jeszcze nie użyto{% else %}Not yet used{% endif %}
+· {% if lang == "pl" %}Wygasa{% else %}Expires{% endif %} {{ device.expires }} UTC</p>
