@@ -116,6 +116,7 @@ ACTIONS = {
     "templates/forum/moderate_thread.html": [
         tuple(FORUM_STAFF + op for op in ("lock", "pin", "move", "thread-edit", "thread-delete", "thread-restore")),
     ],
+    "templates/forum/page.html": [("/{lang}/forum/search", "/admin/forum/search")],
     "templates/forum/post.html": [(FORUM_PUBLIC + "edit",), (FORUM_PUBLIC + "report",)],
     "templates/forum/preferences.html": [(FORUM_PUBLIC + op, FORUM_STAFF + op) for op in ("name", "email")],
     "templates/forum/thread.html": [

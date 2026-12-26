@@ -1004,6 +1004,124 @@ async fn browser_lifecycle(pool: &PgPool) {
     .await
     .unwrap();
     assert_eq!(audit_count, 1);
+    let revision: String = sqlx::query_scalar("SELECT updated_at::text FROM media WHERE id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let edit = |proof: &str, polish: &str| {
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("_csrf", proof)
+            .append_pair("lang", "pl")
+            .append_pair("reason", "Review cover description")
+            .append_pair("revision", &revision)
+            .append_pair("alt_text", "Image")
+            .append_pair("alt_text_pl", polish)
+            .append_pair("decorative_en", "true")
+            .finish();
+        Request::post(format!("/admin/media/{id}"))
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(edit(csrf, " ")).await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(edit("", "Mapa"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let (first, second) = tokio::join!(
+        app.clone().oneshot(edit(csrf, "Mapa")),
+        app.clone().oneshot(edit(csrf, "Mapa"))
+    );
+    let mut statuses = [first.unwrap().status(), second.unwrap().status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::FOUND, StatusCode::CONFLICT]);
+    assert_eq!(
+        app.clone()
+            .oneshot(edit(csrf, "Inny opis"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let edits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE target=$1 AND action='editorial_media.alt_updated'",
+    )
+    .bind(id.to_string())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(edits, 1);
+
+    let news = crate::news::public_router(pool.clone());
+    let asset = async |query: &str| {
+        let mut req = Request::get(format!("/news/media/{id}{query}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                1234,
+            ))));
+        news.clone().oneshot(req).await.unwrap()
+    };
+    sqlx::query("INSERT INTO news(slug,title,body,title_pl,body_pl,media_id) VALUES('cover-test','Map','Article','Mapa','Tekst',$1)").bind(id).execute(pool).await.unwrap();
+    for query in ["", "?size=full"] {
+        assert_eq!(asset(query).await.status(), StatusCode::NOT_FOUND);
+    }
+    sqlx::query("UPDATE news SET published_at=now()-interval '2 days',translation_published_at=now()-interval '2 days',translation_source_updated_at=updated_at WHERE media_id=$1").bind(id).execute(pool).await.unwrap();
+    for (lang, alt) in [("en", ""), ("pl", "Mapa")] {
+        let page = news
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/news/cover-test"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html =
+            String::from_utf8(to_bytes(page.into_body(), 100000).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains(&format!(r#"width="640" height="160" alt="{alt}""#)));
+        assert!(html.contains(&format!(
+            r#"srcset="/news/media/{id} 320w, /news/media/{id}?size=full 640w""#
+        )));
+    }
+    for (query, dimensions) in [("", (320, 80)), ("?size=full", (640, 160))] {
+        let image = asset(query).await;
+        assert_eq!(image.status(), StatusCode::OK);
+        let bytes = to_bytes(image.into_body(), MAX_BYTES).await.unwrap();
+        assert_eq!(
+            image::load_from_memory(&bytes).unwrap().dimensions(),
+            dimensions
+        );
+    }
+    assert_eq!(asset("?size=other").await.status(), StatusCode::BAD_REQUEST);
+    sqlx::query("UPDATE news SET expires_at=now()-interval '1 day' WHERE media_id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    for query in ["", "?size=full"] {
+        assert_eq!(asset(query).await.status(), StatusCode::NOT_FOUND);
+    }
+    sqlx::query("DELETE FROM news WHERE media_id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+
     assert_eq!(
         app.clone()
             .oneshot(make_upload(csrf, "Header image", true, "image/png"))

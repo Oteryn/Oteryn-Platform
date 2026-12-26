@@ -3,6 +3,7 @@ use crate::{
     model::{self, Audience, Error, Paging},
     player, view,
 };
+use axum::{body::Body, http::Request};
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -243,18 +244,8 @@ async fn forum_attempt_revoked_during_counter_wait_rolls_back() -> Result {
 }
 
 async fn attempt_counter_wait(pool: &PgPool) -> Result {
-    use axum::{Extension, body::Body, http::Request};
+    use axum::Extension;
     use oteryn_web::{csrf::CsrfConfig, session::COOKIE_NAME};
-
-    async fn send<S>(
-        mut app: S,
-        request: Request<Body>,
-    ) -> std::result::Result<S::Response, S::Error>
-    where
-        S: axum::ServiceExt<Request<Body>>,
-    {
-        app.call(request).await
-    }
 
     oteryn_db::migrate(pool).await?;
     let origin = "https://forum.example.test";
@@ -266,18 +257,8 @@ async fn attempt_counter_wait(pool: &PgPool) -> Result {
         }));
     for revoke in [true, false] {
         let actor = account(&mut *pool.acquire().await?, 2, true).await?;
-        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
         let csrf = "a".repeat(64);
-        sqlx::query(
-            "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,csrf_token,user_agent_summary,authorization_generation)
-             SELECT sha256(convert_to($2,'UTF8')),id,now()+interval '1 hour',now()+interval '1 day',$3,'forum fixture',native_security_generation
-             FROM accounts WHERE id=$1",
-        )
-        .bind(actor)
-        .bind(&token)
-        .bind(&csrf)
-        .execute(pool)
-        .await?;
+        let token = forum_session(pool, actor, &csrf).await?;
         sqlx::query("INSERT INTO forum_mutation_limits VALUES($1,clock_timestamp(),1)")
             .bind(actor)
             .execute(pool)
@@ -389,5 +370,506 @@ async fn subscription_limit(pool: &PgPool) -> Result {
         Err(Error::Limit)
     ));
     assert!(player::subscription(&mut tx, &mail, "public", reader, new, true, false).await?);
+    Ok(())
+}
+
+#[test]
+fn discovery_input_and_language_links() -> Result {
+    use model::Discovery;
+    for (q, view, page) in [
+        ("x", "recent", 1),
+        ("ab\n", "", 1),
+        ("abc", "other", 1),
+        ("", "", 0),
+        ("", "", 1001),
+        (&"ą".repeat(81), "", 1),
+    ] {
+        assert!(
+            Discovery {
+                q: q.into(),
+                view: view.into(),
+                page,
+                lang: None
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    for (lang, other) in [("pl", "en"), ("en", "pl")] {
+        let chrome = oteryn_ui::Registry::default().chrome(
+            lang,
+            &format!("/{lang}/forum/search"),
+            Default::default(),
+        );
+        let mut page = view::Page::new(chrome, lang.into(), false, view::Screen::Discovery);
+        let mut query = Discovery {
+            q: "  A   & B ".into(),
+            view: "unanswered".into(),
+            page: 2,
+            lang: None,
+        };
+        query.validate()?;
+        page.search = query.q;
+        page.view = query.view;
+        page.page = query.page;
+        page.set_alternate("/search");
+        assert_eq!(
+            page.chrome.alternate_url,
+            format!("/{other}/forum/search?page=2&view=unanswered&q=A+%26+B")
+        );
+        assert_eq!(page.page_url(3), "?page=3&view=unanswered&q=A+%26+B");
+        page.search.clear();
+        page.view.clear();
+        page.set_alternate("/boards/1");
+        assert_eq!(
+            page.chrome.alternate_url,
+            format!("/{other}/forum/boards/1?page=2")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_forum_discovery_readable_topics() -> Result {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    forum_database(&url, discovery_cases).await
+}
+
+async fn discovery_cases(pool: &PgPool) -> Result {
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    oteryn_db::migrate(pool).await?;
+    let mut tx = pool.begin().await?;
+    let owner = account(&mut tx, 2, true).await?;
+    let mut threads = vec![];
+    for scope in ["public", "signed-in", "staff"] {
+        let board: Uuid = sqlx::query_scalar(
+            "INSERT INTO forum_boards(name_pl,name_en,position,visibility)
+             VALUES($1,$1,10,$1) RETURNING id",
+        )
+        .bind(scope)
+        .fetch_one(&mut *tx)
+        .await?;
+        let thread = model::create_thread(&mut tx, board, owner, scope).await?;
+        model::add_post(&mut tx, thread, owner, "Map <route>", None).await?;
+        threads.push(thread);
+    }
+    let (reply, _) = model::add_post(&mut tx, threads[0], owner, "Later map", None).await?;
+    tx.commit().await?;
+    let mut query = model::Discovery {
+        q: "MAP".into(),
+        page: 1,
+        ..Default::default()
+    };
+    query.validate()?;
+    for (audience, count) in [
+        (Audience::Guest, 1),
+        (Audience::Player(owner), 2),
+        (Audience::Staff(owner), 3),
+    ] {
+        let results = model::discover(pool, audience, "en", &query).await?;
+        assert_eq!(results.len(), count);
+        assert_eq!(results[0].replies, 1);
+        assert_eq!(results[0].post, reply);
+    }
+    query.view = "unanswered".into();
+    assert!(
+        model::discover(pool, Audience::Guest, "en", &query)
+            .await?
+            .is_empty()
+    );
+    sqlx::query("UPDATE forum_posts SET deleted_at=now() WHERE id=$1")
+        .bind(reply)
+        .execute(pool)
+        .await?;
+    let read = || model::discover(pool, Audience::Guest, "en", &query);
+    let (one, two) = tokio::join!(read(), read());
+    for result in [one?, two?] {
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].snippet, "Map <route>");
+        assert_eq!(result[0].replies, 0);
+    }
+    let mut registry = oteryn_ui::Registry::default();
+    let app = player::configured_router(pool.clone(), &mut registry)?
+        .layer(Extension(registry.chrome(
+            "en",
+            "/en/forum/search",
+            Default::default(),
+        )))
+        .layer(Extension(oteryn_web::Language::En))
+        .layer(Extension(ConnectInfo(
+            "127.0.0.1:5500".parse::<std::net::SocketAddr>()?,
+        )));
+    let request = || Request::get("/en/forum/search?view=unanswered&q=map").body(Body::empty());
+    let r = send(app.clone(), request()?).await?;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = String::from_utf8(to_bytes(r.into_body(), 1_000_000).await?.to_vec())?;
+    assert!(body.contains("Map &#60;route&#62;"));
+    assert!(!body.contains("Later map"));
+    sqlx::query("UPDATE forum_threads SET deleted_at=now() WHERE id=$1")
+        .bind(threads[0])
+        .execute(pool)
+        .await?;
+    assert!(read().await?.is_empty());
+    let policy = oteryn_web::ratelimit::NamedPolicy::WikiSearch;
+    // Fill both sides of a possible minute boundary using the route's actual key.
+    let charged = sqlx::query("UPDATE web_rate_limits SET count=$1 WHERE limiter_name=$2")
+        .bind(policy.limit())
+        .bind(policy.name())
+        .execute(pool)
+        .await?;
+    assert_eq!(charged.rows_affected(), 1);
+    sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold)
+      SELECT limiter_name,key_hash,window_start+interval '1 minute',count,limit_threshold FROM web_rate_limits WHERE limiter_name=$1")
+      .bind(policy.name()).execute(pool).await?;
+    assert_eq!(
+        send(app, request()?).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    Ok(())
+}
+
+async fn forum_session(pool: &PgPool, actor: Uuid, csrf: &str) -> Result<String> {
+    let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,csrf_token,user_agent_summary,authorization_generation)
+             SELECT sha256(convert_to($2,'UTF8')),id,now()+interval '1 hour',now()+interval '1 day',$3,'forum fixture',native_security_generation
+             FROM accounts WHERE id=$1",
+        )
+        .bind(actor)
+        .bind(&token)
+        .bind(csrf)
+        .execute(pool)
+        .await?;
+    Ok(token)
+}
+
+async fn send<S>(mut app: S, request: Request<Body>) -> std::result::Result<S::Response, S::Error>
+where
+    S: axum::ServiceExt<Request<Body>>,
+{
+    app.call(request).await
+}
+
+#[tokio::test]
+async fn player_discussion_through_router() -> Result {
+    forum_database(&std::env::var("PORTAL_TEST_DATABASE_URL")?, discussion).await
+}
+
+async fn discussion(pool: &PgPool) -> Result {
+    use axum::{Extension, http::StatusCode};
+    use oteryn_web::{csrf::CsrfConfig, session::COOKIE_NAME};
+    oteryn_db::migrate(pool).await?;
+    let origin = "https://forum.example.test";
+    let router = player::configured_router(pool.clone(), &mut oteryn_ui::Registry::default())?
+        .layer(Extension(oteryn_ui::Chrome::default()))
+        .layer(Extension(CsrfConfig {
+            trusted_origins: vec![origin.into()],
+            ..Default::default()
+        }));
+    let board: Uuid = sqlx::query_scalar("INSERT INTO forum_boards(name_pl,name_en,position,visibility) VALUES('Dyskusje','Discussions',100,'public') RETURNING id").fetch_one(pool).await?;
+    let csrf = "a".repeat(64);
+    let mut users = Vec::new();
+    for handle in ["Author", "Reader"] {
+        let actor = account(&mut *pool.acquire().await?, 2, true).await?;
+        let token = forum_session(pool, actor, &csrf).await?;
+        player::save_handle(&mut *pool.acquire().await?, actor, handle).await?;
+        users.push((actor, token));
+    }
+    let submit = async |user: usize, action: &str, fields: String| -> Result<_> {
+        let req = Request::post(format!("/en/forum/actions/{action}"))
+            .header("cookie", format!("{COOKIE_NAME}={}", users[user].1))
+            .header("origin", origin)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(fields))?;
+        Ok(send(router.clone(), req).await?)
+    };
+    let fields = format!("id={board}&title=Discussion&body=%3Cem%3Ehello%3C%2Fem%3E");
+    assert_eq!(
+        submit(0, "new-thread", fields.clone()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        submit(
+            0,
+            "new-thread",
+            format!("id={board}&title=Empty&_csrf={csrf}")
+        )
+        .await?
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let created = submit(0, "new-thread", format!("{fields}&_csrf={csrf}")).await?;
+    assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    let thread_path = created.headers()["location"].to_str()?;
+    let thread: Uuid = thread_path
+        .strip_prefix("/en/forum/threads/")
+        .ok_or("missing thread redirect")?
+        .parse()?;
+    for (lang, empty) in [
+        ("pl", "Na tej stronie nie ma wpisów do wyświetlenia."),
+        ("en", "There are no posts to show on this page."),
+    ] {
+        let page = format!("/{lang}/forum/threads/{thread}");
+        let read = async |uri: String| -> Result<_> {
+            Ok(send(router.clone(), Request::get(uri).body(Body::empty())?).await?)
+        };
+        let response = read(page.clone()).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains("&lt;em&gt;hello&lt;/em&gt;"));
+        assert!(!html.contains("<em>hello</em>"));
+        let last = read(format!("{page}?page=10000")).await?;
+        assert_eq!(last.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(last.into_body(), 1024 * 1024).await?;
+        assert!(std::str::from_utf8(&html)?.contains(empty));
+        for outside in [0, 10001] {
+            assert_eq!(
+                read(format!("{page}?page={outside}")).await?.status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+    }
+    let reply = submit(1, "reply", format!("id={thread}&body=Reply&_csrf={csrf}")).await?;
+    assert_eq!(reply.status(), StatusCode::SEE_OTHER);
+    let post: Uuid = reply.headers()["location"]
+        .to_str()?
+        .strip_prefix("/en/forum/posts/")
+        .ok_or("missing reply redirect")?
+        .parse()?;
+    let version: i64 = sqlx::query_scalar("SELECT version FROM forum_posts WHERE id=$1")
+        .bind(post)
+        .fetch_one(pool)
+        .await?;
+    let edit = format!("id={thread}&post_id={post}&version={version}&body=Updated&_csrf={csrf}");
+    assert_eq!(
+        submit(0, "edit", edit.clone()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let (a, b) = tokio::join!(submit(1, "edit", edit.clone()), submit(1, "edit", edit));
+    let mut statuses = [a?.status(), b?.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
+    let stored: (String, i64) = sqlx::query_as("SELECT body,version FROM forum_posts WHERE id=$1")
+        .bind(post)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(stored, ("Updated".into(), version + 1));
+    let report = format!(
+        "id={thread}&post_id={post}&category=spam&reason=Repeated+advertising&_csrf={csrf}"
+    );
+    let first = submit(0, "report", report.clone()).await?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let again = submit(0, "report", report).await?;
+    assert_eq!(again.headers()["location"], first.headers()["location"]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM player_reports WHERE forum_post_id=$1 AND reporter_account_id=$2"
+        )
+        .bind(post)
+        .bind(users[0].0)
+        .fetch_one(pool)
+        .await?,
+        1
+    );
+    sqlx::query(
+        "UPDATE forum_mutation_limits SET attempts=30,window_starts=now() WHERE account_id=$1",
+    )
+    .bind(users[0].0)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        submit(0, "reply", format!("id={thread}&body=Another&_csrf={csrf}"))
+            .await?
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Keep a valid CSRF proof while moving the session to a signed-out state.
+    sqlx::query(
+        "UPDATE web_sessions SET account_id=NULL,authorization_generation=NULL WHERE account_id=$1",
+    )
+    .bind(users[0].0)
+    .execute(pool)
+    .await?;
+    let refused = submit(
+        0,
+        "reply",
+        format!("id={thread}&body=Signed+out&_csrf={csrf}"),
+    )
+    .await?;
+    assert_eq!(refused.headers()["location"], "/en/login");
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(users[1].0)
+        .execute(pool)
+        .await?;
+    let refused = submit(
+        1,
+        "reply",
+        format!("id={thread}&body=Suspended&_csrf={csrf}"),
+    )
+    .await?;
+    // Session invalidation can reject at CSRF verification or redirect to sign-in.
+    if refused.status() != StatusCode::FORBIDDEN {
+        assert_eq!(refused.status(), StatusCode::SEE_OTHER);
+        assert_eq!(refused.headers()["location"], "/en/login");
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT last_position FROM forum_threads WHERE id=$1")
+            .bind(thread)
+            .fetch_one(pool)
+            .await?,
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn staff_discussion_changes_are_versioned_and_audited() -> Result {
+    const CHILD: &str = "FORUM_STAFF_ROUTER_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "tests::staff_discussion_changes_are_versioned_and_audited",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", "staff.example.test")
+            .env("OTERYN_MFA_KEY", "27".repeat(32))
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    forum_database(
+        &std::env::var("PORTAL_TEST_DATABASE_URL")?,
+        staff_discussion,
+    )
+    .await
+}
+
+async fn staff_discussion(pool: &PgPool) -> Result {
+    use axum::{Extension, http::StatusCode};
+    use oteryn_web::session::COOKIE_NAME;
+    oteryn_db::migrate(pool).await?;
+    let mut tx = pool.begin().await?;
+    let moderator = account(&mut tx, 2, true).await?;
+    let author = account(&mut tx, 2, true).await?;
+    let board = sqlx::query_scalar("INSERT INTO forum_boards(name_pl,name_en,position,visibility) VALUES('Dyskusje','Discussions',100,'public') RETURNING id").fetch_one(&mut *tx).await?;
+    let thread = model::create_thread(&mut tx, board, author, "Community events").await?;
+    let (post, _) = model::add_post(&mut tx, thread, author, "Meet at noon.", None).await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
+        .bind(moderator).execute(&mut *tx).await?;
+    let grant = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    sqlx::query("WITH enrollment AS (
+        INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,sha256(convert_to($2,'UTF8')),true)
+        RETURNING generation)
+        INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+        SELECT sha256(convert_to($2,'UTF8')),a.id,generation,sha256(convert_to(a.password_hash,'UTF8')),'grant',now()+interval '10 minutes'
+        FROM enrollment,accounts a WHERE a.id=$1").bind(moderator).bind(&grant).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let csrf = "b".repeat(64);
+    let cookie = forum_session(pool, moderator, &csrf).await?;
+    sqlx::query(
+        "UPDATE web_sessions SET data=jsonb_build_object('mfa_grant',$2::text) WHERE account_id=$1",
+    )
+    .bind(moderator)
+    .bind(grant)
+    .execute(pool)
+    .await?;
+    let router = player::configured_router(pool.clone(), &mut oteryn_ui::Registry::default())?
+        .layer(Extension(oteryn_ui::Chrome::default()));
+    let moderate = async |action: &str, fields: String| -> Result<_> {
+        let req = Request::post(format!("/admin/forum/actions/{action}?lang=en"))
+            .header("host", "staff.example.test")
+            .header("origin", "https://staff.example.test")
+            .header("cookie", format!("{COOKIE_NAME}={cookie}"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "id={thread}&post_id={post}&reason=Community+guidelines&{fields}"
+            )))?;
+        Ok(send(router.clone(), req).await?.status())
+    };
+    assert_eq!(
+        moderate("lock", "version=1".into()).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        moderate("lock", format!("_csrf={csrf}")).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let lock = format!("version=1&_csrf={csrf}");
+    let (first, second) = tokio::join!(moderate("lock", lock.clone()), moderate("lock", lock));
+    let mut results = [first?, second?];
+    results.sort();
+    assert_eq!(results, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT locked FROM forum_threads WHERE id=$1")
+            .bind(thread)
+            .fetch_one(pool)
+            .await?
+    );
+    assert_eq!(
+        moderate("post-edit", format!("body=Updated&version=1&_csrf={csrf}")).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        moderate("post-delete", format!("version=2&_csrf={csrf}")).await?,
+        StatusCode::SEE_OTHER
+    );
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(moderator)
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        moderate("post-restore", format!("version=3&_csrf={csrf}")).await?,
+        StatusCode::FORBIDDEN
+    );
+    let stored: (String, bool, i64) =
+        sqlx::query_as("SELECT body,deleted_at IS NOT NULL,version FROM forum_posts WHERE id=$1")
+            .bind(post)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(stored, ("Updated".into(), true, 3));
+    for (target, action) in [
+        (thread, "forum.thread.lock"),
+        (post, "forum.post.edit"),
+        (post, "forum.post.delete"),
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE actor=$1 AND target=$2 AND action=$3"
+            )
+            .bind(moderator)
+            .bind(target.to_string())
+            .bind(action)
+            .fetch_one(pool)
+            .await?,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn forum_pagination_preserves_valid_page_offsets() -> Result {
+    for (query, offset, has_next) in [
+        ("", 0, true),
+        ("?page=2", model::PAGE_SIZE, true),
+        ("?page=10000", 9999 * model::PAGE_SIZE, false),
+    ] {
+        let uri = format!("/pl/forum/boards/general{query}").parse()?;
+        let paging = axum::extract::Query::<Paging>::try_from_uri(&uri)?;
+        assert_eq!(paging.offset()?, offset);
+        assert!(!paging.has_next(model::PAGE_SIZE as usize));
+        assert_eq!(paging.has_next(model::PAGE_SIZE as usize + 1), has_next);
+    }
     Ok(())
 }

@@ -5554,6 +5554,9 @@
     "fields": [
       "_csrf",
       "alt_text",
+      "alt_text_pl",
+      "decorative_en",
+      "decorative_pl",
       "lang",
       "reason",
       "revision"
@@ -5564,7 +5567,7 @@
   },
   {
     "template": "templates/content/media.html",
-    "line": 70,
+    "line": 74,
     "action": "/admin/media/{id}/delete",
     "method": "POST",
     "route_pattern": "/admin/media/{id}/delete",
@@ -6032,6 +6035,38 @@
     ]
   },
   {
+    "template": "templates/forum/page.html",
+    "line": 20,
+    "action": "/admin/forum/search",
+    "method": "GET",
+    "route_pattern": null,
+    "crate": "web",
+    "fields": [
+      "lang",
+      "q",
+      "view"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/forum/page.html",
+    "line": 20,
+    "action": "/{lang}/forum/search",
+    "method": "GET",
+    "route_pattern": null,
+    "crate": "web",
+    "fields": [
+      "lang",
+      "q",
+      "view"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/forum/post.html",
     "line": 27,
     "action": "/{lang}/forum/actions/edit",
@@ -6267,6 +6302,10 @@
     "route_pattern": "/houses",
     "crate": "community",
     "fields": [
+      "availability",
+      "max_size",
+      "min_size",
+      "town",
       "world"
     ],
     "buttons": [
@@ -6281,6 +6320,10 @@
     "route_pattern": "/{lang}/houses",
     "crate": "community",
     "fields": [
+      "availability",
+      "max_size",
+      "min_size",
+      "town",
       "world"
     ],
     "buttons": [

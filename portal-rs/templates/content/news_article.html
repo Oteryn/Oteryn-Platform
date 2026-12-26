@@ -1,6 +1,11 @@
-<article>
+<p>{% if public %}<a href="/{{ lang }}/{{ section }}">{{ section_label }}</a>{% else %}{{ section_label }}{% endif %}</p>
+<article class="op-stack">
   {% if let Some(image) = image %}
-  <img src="/news/media/{{ image.id }}" width="{{ image.width }}" alt="{{ image.alt }}">
+  <picture class="hx-main">
+    <img src="{{ image.src }}" width="{{ image.width }}" height="{{ image.height }}" alt="{{ image.alt }}"
+      {% if let Some((small, width)) = image.thumbnail %}srcset="{{ small }} {{ width }}w, {{ image.src }} {{ image.width }}w" sizes="(max-width: 74rem) calc(100vw - 4rem), 70rem"{% endif %}>
+  </picture>
   {% endif %}
   <p>{{ body|safe }}</p>
 </article>
+{% if let Some((slug, label)) = discussion %}<p><a href="/{{ lang }}/news/{{ slug }}/discussion">{{ label }}</a></p>{% endif %}

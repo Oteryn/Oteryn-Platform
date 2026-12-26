@@ -9,6 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use oteryn_web::chrome::AlternateUrl;
 use serde::Deserialize;
 use sqlx::PgPool;
 
@@ -582,14 +583,20 @@ async fn search(
     words: &[String],
     page: u32,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
+    // Preserve link labels, omitting inline destinations, reference definitions and tags.
     sqlx::query_as(
-        "SELECT substring(p.slug FROM 5), e.title
+        r"SELECT substring(p.slug FROM 5), e.title
            FROM pages p
            JOIN editorial_pages e ON e.page_id = p.id
            JOIN editorial_pages source ON source.page_id = p.id AND source.locale = 'en'
           CROSS JOIN LATERAL (
+                SELECT regexp_replace(e.body,
+                    $pattern$(?n)^ {0,3}\[[^]]+\]:[^\n]*|\]\(([^()]|\([^()]*\))*\)|\]\[[^]]*\]|</?[[:alpha:]][^>]*>$pattern$,
+                    ' ', 'g') AS body
+          ) visible
+          CROSS JOIN LATERAL (
                 SELECT lower(translate(e.title, 'ĄĆĘŁŃÓŚŹŻąćęłńóśźż', 'ACELNOSZZacelnoszz')) AS title,
-                       lower(translate(e.body, 'ĄĆĘŁŃÓŚŹŻąćęłńóśźż', 'ACELNOSZZacelnoszz')) AS body
+                       lower(translate(visible.body, 'ĄĆĘŁŃÓŚŹŻąćęłńóśźż', 'ACELNOSZZacelnoszz')) AS body
           ) folded
           CROSS JOIN LATERAL (
                 SELECT count(*) FILTER (WHERE strpos(folded.title, word) > 0) AS in_title,
@@ -720,9 +727,17 @@ fn blank<'a>(lang: &'a str, state: &PublicPages, query: &'a str) -> FaqPage<'a> 
         empty: String::new(),
         previous: None,
         next: None,
-        // A visitor must be able to sign in before opening a ticket.
-        contact: contact(lang, state.actions.tickets && state.actions.login),
+        contact: contact(lang, state.actions.tickets),
     }
+}
+
+fn selection_query(key: &str, value: &str, page: u32) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair(key, value);
+    if page > 0 {
+        query.append_pair("page", &page.to_string());
+    }
+    format!("?{}", query.finish())
 }
 
 pub(super) async fn index(state: &PublicPages, lang: &str, query: FaqQuery) -> Response {
@@ -740,7 +755,20 @@ pub(super) async fn index(state: &PublicPages, lang: &str, query: FaqQuery) -> R
         Ok(None)
     };
     match page {
-        Ok(Some(page)) => oteryn_web::render(&page),
+        Ok(Some(page)) => {
+            let suffix = if !words.is_empty() {
+                selection_query("q", &query.q, query.page)
+            } else if !query.topic.is_empty() {
+                selection_query("topic", &query.topic, query.page)
+            } else {
+                String::new()
+            };
+            let mut response = oteryn_web::render(&page);
+            response
+                .extensions_mut()
+                .insert(AlternateUrl::localized(lang, "/faq", &suffix));
+            response
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -931,5 +959,14 @@ mod tests {
         assert_eq!(search_words(" Zmiana HASŁA, 2? "), ["zmiana", "hasla", "2"]);
         assert_eq!(search_words("%_\\\0'"), Vec::<String>::new());
         assert_eq!(search_words("a b c d e f g h i j").len(), 8);
+    }
+    #[test]
+    fn faq_switch_keeps_selected_page() {
+        for (key, value, encoded) in [
+            ("topic", "rules", "?topic=rules&page=2"),
+            ("q", "świat & dom", "?q=%C5%9Bwiat+%26+dom&page=2"),
+        ] {
+            assert_eq!(super::selection_query(key, value, 2), encoded);
+        }
     }
 }

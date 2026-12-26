@@ -63,7 +63,7 @@ fn translation(
 }
 #[derive(askama::Template)]
 #[template(
-    source = "<!doctype html><html class=\"op-theme\" lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><link rel=\"stylesheet\" href=\"/static/css/app.css\"><title>{{ title }}</title></head><body class=\"op-theme\"><main class=\"op-stack\">{% include \"content/preview_notice.html\" %}<h1>{{ title }}</h1>{{ body|safe }}</main></body></html>",
+    source = "<!doctype html><html class=\"op-theme\" lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/home.css\"><title>{{ title }}</title></head><body class=\"op-theme\"><main class=\"op-stack\">{% include \"content/preview_notice.html\" %}<h1>{{ title }}</h1>{{ body|safe }}</main></body></html>",
     ext = "html",
     config = "src/pages/askama.toml"
 )]
@@ -428,8 +428,8 @@ async fn article(pool: &PgPool, lang: &str, slug: &str) -> Result<Html<String>, 
     let row = sqlx::query(
         "SELECT is_changelog, CASE WHEN $1='pl' THEN title_pl ELSE title END AS title,
                 CASE WHEN $1='pl' THEN body_pl ELSE body END AS body,
-                m.id AS media_id, m.alt_text,
-                least(m.width, greatest(1, round(m.width::numeric * 320 / greatest(m.width, m.height))::int)) AS image_width
+                news.media_id, m.alt_text, m.alt_text_pl, m.decorative_en, m.decorative_pl,
+                m.width, m.height, m.thumbnail IS NOT NULL AS has_thumbnail
          FROM news LEFT JOIN media m ON m.id=news.media_id
          WHERE published_at<=now() AND slug=$2
            AND (expires_at IS NULL OR now() < expires_at) AND ($1='en' OR
@@ -442,50 +442,115 @@ async fn article(pool: &PgPool, lang: &str, slug: &str) -> Result<Html<String>, 
     .await
     .map_err(unavailable)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(page(
+        lang,
+        row.get("title"),
+        article_body(&row, lang, Some(slug))?,
+    ))
+}
+
+fn article_body(
+    row: &sqlx::postgres::PgRow,
+    lang: &str,
+    public_slug: Option<&str>,
+) -> Result<String, StatusCode> {
     let section = if row.get("is_changelog") {
         "changelog"
     } else {
         "news"
     };
-    let discussion_link = if section == "news" {
-        format!(
-            "<p><a href=\"/{lang}/news/{slug}/discussion\">{}</a></p>",
-            label(lang, "discussion-title")
-        )
-    } else {
-        String::new()
-    };
-    let image = row
-        .get::<Option<Uuid>, _>("media_id")
-        .map(|id| ArticleImage {
-            id,
-            alt: row.get("alt_text"),
-            width: row.get("image_width"),
+    let image = if let Some(id) = row.get::<Option<Uuid>, _>("media_id") {
+        let alt = row
+            .get::<Option<String>, _>("alt_text")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let decorative = row.get(if lang == "pl" {
+            "decorative_pl"
+        } else {
+            "decorative_en"
         });
-    let article = Article {
+        let alt = if decorative {
+            String::new()
+        } else if lang == "pl" {
+            row.get::<Option<String>, _>("alt_text_pl").unwrap_or(alt)
+        } else {
+            alt
+        };
+        Some(ArticleImage::new(
+            id,
+            alt,
+            row.get("width"),
+            row.get("height"),
+            row.get("has_thumbnail"),
+            public_slug.is_none(),
+        ))
+    } else {
+        None
+    };
+    Article {
+        lang,
+        section,
+        section_label: label(lang, section),
+        discussion: public_slug
+            .filter(|_| section == "news")
+            .map(|slug| (slug, label(lang, "discussion-title"))),
+        public: public_slug.is_some(),
         image,
         body: escape(row.get("body")).replace('\n', "<br>"),
-    };
-    Ok(page(
-        lang,
-        row.get("title"),
-        format!(
-            "<p><a href=\"/{lang}/{section}\">{}</a></p>{}{discussion_link}",
-            label(lang, section),
-            article.render().map_err(unavailable)?
-        ),
-    ))
+    }
+    .render()
+    .map_err(unavailable)
 }
 
 struct ArticleImage {
-    id: Uuid,
+    src: String,
+    thumbnail: Option<(String, i32)>,
     alt: String,
     width: i32,
+    height: i32,
+}
+
+impl ArticleImage {
+    fn new(
+        id: Uuid,
+        alt: String,
+        width: i32,
+        height: i32,
+        has_thumbnail: bool,
+        staff: bool,
+    ) -> Self {
+        let (src, small) = if staff {
+            (
+                format!("/admin/media/{id}/content"),
+                format!("/admin/media/{id}/thumbnail"),
+            )
+        } else {
+            (
+                format!("/news/media/{id}?size=full"),
+                format!("/news/media/{id}"),
+            )
+        };
+        let edge = crate::media::THUMBNAIL_EDGE as i32;
+        let longest = width.max(height);
+        let small_width = ((width * edge + longest / 2) / longest).max(1);
+        let thumbnail = (has_thumbnail && small_width < width).then_some((small, small_width));
+        Self {
+            src,
+            thumbnail,
+            alt,
+            width,
+            height,
+        }
+    }
 }
 
 #[derive(askama::Template)]
 #[template(path = "content/news_article.html")]
-struct Article {
+struct Article<'a> {
+    lang: &'a str,
+    section: &'static str,
+    section_label: String,
+    discussion: Option<(&'a str, String)>,
+    public: bool,
     image: Option<ArticleImage>,
     body: String,
 }
@@ -517,32 +582,20 @@ struct NewsQueueRow {
     end: String,
 }
 
-fn article_page<'a>(
-    lang: &'a str,
-    title: &'a str,
-    body: &str,
-    preview_notice: String,
-) -> NewsPage<'a> {
-    NewsPage {
-        lang,
-        title,
-        body: format!(
-            "<article><p>{}</p></article>",
-            escape(body).replace('\n', "<br>")
-        ),
-        preview_notice,
-    }
-}
 async fn preview(
     State(pool): State<PgPool>,
-    Extension(_): Extension<CheckContext>,
+    Extension(context): Extension<CheckContext>,
+    Extension(auth): Extension<MutationAuthorization>,
     Path((id, lang, revision)): Path<(Uuid, String, i64)>,
 ) -> Result<Response, StatusCode> {
     let lang = preview::locale(&lang)?;
-    let (title, body): (String, String) = sqlx::query_as(
-        "SELECT CASE WHEN $2='pl' THEN title_pl ELSE title END,
-                CASE WHEN $2='pl' THEN body_pl ELSE body END
-         FROM news WHERE id=$1 AND (extract(epoch FROM updated_at)*1000000)::bigint=$3
+    let row = sqlx::query(
+        "SELECT is_changelog, CASE WHEN $2='pl' THEN title_pl ELSE title END AS title,
+                CASE WHEN $2='pl' THEN body_pl ELSE body END AS body,
+                news.media_id, m.alt_text, m.alt_text_pl, m.decorative_en, m.decorative_pl,
+                m.width, m.height, m.thumbnail IS NOT NULL AS has_thumbnail
+         FROM news LEFT JOIN media m ON m.id=news.media_id
+         WHERE news.id=$1 AND (extract(epoch FROM news.updated_at)*1000000)::bigint=$3
          AND ($2='en' OR (title_pl IS NOT NULL AND body_pl IS NOT NULL))",
     )
     .bind(id)
@@ -551,9 +604,21 @@ async fn preview(
     .fetch_optional(&pool)
     .await
     .map_err(unavailable)?
-    .filter(|(title, body): &(String, String)| preview::complete(title, body))
+    .filter(|row| preview::complete(row.get("title"), row.get("body")))
     .ok_or(StatusCode::NOT_FOUND)?;
-    let page = article_page(lang, &title, &body, preview::notice(lang));
+    if let Some(media_id) = row.get::<Option<Uuid>, _>("media_id") {
+        if !crate::media::can_manage(&pool, &auth, context, Permission::ManageMedia).await? {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let mut connection = pool.acquire().await.map_err(unavailable)?;
+        crate::media::verify_asset(&mut connection, media_id).await?;
+    }
+    let page = NewsPage {
+        lang,
+        title: row.get("title"),
+        body: article_body(&row, lang, None)?,
+        preview_notice: preview::notice(lang),
+    };
     Ok(preview::response(oteryn_web::render(&page), lang))
 }
 async fn admin_index(
