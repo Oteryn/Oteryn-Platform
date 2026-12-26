@@ -64,6 +64,15 @@ is closed before the TLS handshake and counted in `/metrics` as
 logins at once, 382 succeeded with 64 and all 500 with 512. Every connection uses a file
 descriptor, so keep the process limit well above this number.
 
+`OTERYN_NATIVE_TLS_HOST` (optional, one lower-case host name) gives that listener its own
+public name. It is required before the listener is reachable from outside the host. The
+listener then answers only this name (421 otherwise), serves only the machine paths of
+native clients (`/oauth/token`, `/api/v1/*`, `/v1/client/directory`,
+`/v1/client/channel-probes`, `/updates/*`, `/healthz`) and redirects every other `GET`
+to the same path on `OTERYN_PUBLIC_ORIGIN`, so a client can use one platform address and
+still sign in on the website. Internal, metrics and release paths answer 404. The name
+must differ from the website and staff hosts, and the website origin must be `https`.
+
 After migrating, use an existing active account with a verified email,
 confirmed TOTP MFA, and no pending closure. Run first-administrator bootstrap
 from the operator console with the portal's database configuration.
