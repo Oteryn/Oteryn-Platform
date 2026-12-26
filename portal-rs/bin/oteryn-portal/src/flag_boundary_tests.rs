@@ -334,6 +334,7 @@ mod flag_boundary {
         "email.staff_invitation",
         "email.verify",
         "identity.email-change",
+        "identity.retention-archive",
         "league.ingest",
         "operations.refresh-statistics",
         "referrals.process",
@@ -1058,6 +1059,7 @@ mod flag_boundary {
         command
             .env("OTERYN_ATLAS_DIRECTORY", tls)
             .env("OTERYN_RESET_DELIVERY_KEY", "02".repeat(32))
+            .env("OTERYN_RETENTION_ARCHIVE_KEY", "03".repeat(32))
             .env("PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX", key_hex)
             .env("PORTAL_ACCOUNT_CLOSURE_KEY_ID", "boundary")
             .env("PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION", "1")
@@ -2463,6 +2465,7 @@ mod flag_boundary {
         "OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED",
         "OTERYN_REFUNDS_ENABLED",
         "OTERYN_REPORTS_ENABLED",
+        "OTERYN_RETENTION_ARCHIVE_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
         "OTERYN_SEASON_PASS_REWARDS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED",

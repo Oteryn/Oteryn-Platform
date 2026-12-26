@@ -971,6 +971,18 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             pool.clone(),
         )),
     )?;
+    if let Some(archive) =
+        oteryn_identity::termination::retention_archive::RetentionArchive::configured(
+            pool.clone(),
+            lookup,
+        )
+    {
+        registry.cleanup(
+            oteryn_identity::termination::retention_archive::JOB_KIND,
+            3600,
+            Arc::new(archive),
+        )?;
+    }
     register_security_notifications(&mut registry, pool.clone())?;
     if std::env::var(money_events::ENABLED_ENV).as_deref() == Ok("true") {
         registry.cleanup(

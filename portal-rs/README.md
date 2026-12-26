@@ -316,6 +316,14 @@ separate bounds on recovery-key work still apply inside this one, so recovery
 requests cannot fill the queue used by sign-in. Recovery work waits in the same
 queue, so it slows down while many players sign in.
 
+## Data retention with a backup
+
+`OTERYN_RETENTION_ARCHIVE_ENABLED=true` lets the worker remove old e-mail
+addresses, address-change mail and sanction evidence. It stores an encrypted
+copy first and needs `OTERYN_RETENTION_ARCHIVE_KEY`. It is off by default. The
+[closure and retention guide](crates/identity/src/termination/README.md#retention-archive)
+lists the periods and the `retention-archive` restore command.
+
 ## Staff invitations
 
 Role managers can open Staff invitations from the Roles page or the Access

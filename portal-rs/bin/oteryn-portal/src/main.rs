@@ -173,6 +173,9 @@ async fn main() -> ExitCode {
     if arg.as_deref() == Some("closure-reconcile") {
         return closure_reconcile_cli::main().await;
     }
+    if arg.as_deref() == Some("retention-archive") {
+        return retention_archive_cli::main().await;
+    }
     if std::env::args().nth(1).as_deref() == Some("commerce-refunds-reconcile") {
         return refund_reconcile_cli::main().await;
     }
@@ -1511,6 +1514,7 @@ mod code_routes;
 mod game_route_cli;
 mod puzzles_cli;
 mod refund_reconcile_cli;
+mod retention_archive_cli;
 
 #[cfg(test)]
 mod browser_configuration_tests {
