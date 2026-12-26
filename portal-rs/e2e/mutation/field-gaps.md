@@ -11,8 +11,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | admin | 679 | 666 |
 | content | 150 | 150 |
 | identity | 137 | 137 |
+| web | 92 | 92 |
 | forum | 91 | 91 |
-| web | 91 | 91 |
 | bazaar | 90 | 90 |
 | wiki | 68 | 68 |
 | minigames | 59 | 59 |
@@ -21,8 +21,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | support | 32 | 32 |
 | stats | 31 | 31 |
 | playerdata | 27 | 27 |
+| payments | 16 | 16 |
 | gameauth | 13 | 13 |
-| payments | 13 | 13 |
 | oteryn-portal | 11 | 11 |
 | characters | 10 | 10 |
 | store | 8 | 8 |
@@ -277,6 +277,24 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/identity/email_change.html:24` · `POST /{lang}/email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
 - `templates/identity/email_change.html:24` · `POST /{lang}/email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
 
+## web
+
+- `templates/account/correct-email.html:6` · `POST /{lang}/verify-email/correct` · `email`, `new_email`, `password`
+- `templates/account/mfa/page.html:28` · `POST /{lang}/mfa/challenge{native_query}{login_query}{report_query}` · `code`, `remember`
+- `templates/account/mfa/page.html:28` · `POST /{lang}/mfa/oauth{oauth_query}` · `code`, `remember`
+- `templates/account/register.html:9` · `POST /{lang}/register{native_query}` · `character_name`, `password`, `password_confirmation`, `privacy`, `sex`, `terms`, `vocation`, `work_nonce`, `work_token`, `world`
+- `templates/badges/selection.html:6` · `POST /account/badges` · `achievement`, `badge`, `profile`, `ranking`, `version`
+- `templates/profile/settings.html:15` · `POST /account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
+- `templates/profile/settings.html:15` · `POST /{lang}/account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
+- `templates/search/index.html:4` · `GET /{lang}/search` · `kind`, `q`
+- `templates/search/index.html:18` · `GET /search` · `kind`, `page`, `q`
+- `templates/search/index.html:18` · `GET /{lang}/search` · `kind`, `page`, `q`
+- `templates/services/manage.html:29` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `request_id`
+- `templates/services/manage.html:44` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `deletion_operation_id`, `request_id`
+- `templates/services/manage.html:63` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `confirm`, `confirmed_name`, `confirmed_revision`, `namelock`, `request_id`, `requested_name`
+- `templates/services/manage.html:87` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `request_id`, `requested_sex`, `source_world_id`
+- `templates/services/manage.html:107` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `character_revision`, `confirm`, `destination_world_id`, `request_id`, `source_world_id`
+
 ## forum
 
 - `templates/forum/board.html:24` · `POST /admin/forum/actions/new-thread` · `body`, `id`, `title`
@@ -305,34 +323,16 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/forum/thread.html:41` · `POST /admin/forum/actions/reply` · `body`, `id`, `quote`
 - `templates/forum/thread.html:41` · `POST /{lang}/forum/actions/reply` · `body`, `id`, `quote`
 
-## web
-
-- `templates/account/correct-email.html:6` · `POST /{lang}/verify-email/correct` · `email`, `new_email`, `password`
-- `templates/account/mfa/page.html:28` · `POST /{lang}/mfa/challenge{native_query}{login_query}{report_query}` · `code`, `remember`
-- `templates/account/mfa/page.html:28` · `POST /{lang}/mfa/oauth{oauth_query}` · `code`, `remember`
-- `templates/account/register.html:9` · `POST /{lang}/register{native_query}` · `character_name`, `password`, `password_confirmation`, `privacy`, `sex`, `terms`, `vocation`, `work_nonce`, `work_token`, `world`
-- `templates/badges/selection.html:6` · `POST /account/badges` · `achievement`, `badge`, `profile`, `ranking`, `version`
-- `templates/profile/settings.html:15` · `POST /account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
-- `templates/profile/settings.html:15` · `POST /{lang}/account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
-- `templates/search/index.html:4` · `GET /{lang}/search` · `kind`, `q`
-- `templates/search/index.html:18` · `GET /search` · `kind`, `page`, `q`
-- `templates/search/index.html:18` · `GET /{lang}/search` · `kind`, `page`, `q`
-- `templates/services/manage.html:29` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `request_id`
-- `templates/services/manage.html:44` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `deletion_operation_id`, `request_id`
-- `templates/services/manage.html:62` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `confirm`, `confirmed_name`, `confirmed_revision`, `request_id`, `requested_name`
-- `templates/services/manage.html:85` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `request_id`, `requested_sex`, `source_world_id`
-- `templates/services/manage.html:105` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `character_revision`, `confirm`, `destination_world_id`, `request_id`, `source_world_id`
-
 ## bazaar
 
-- `templates/bazaar/auction_payment.html:30` · `POST /{lang}/account/bazaar/{listing}/control` · `action`, `request_id`
+- `templates/bazaar/auction_payment.html:36` · `POST /{lang}/account/bazaar/{listing}/control` · `action`, `request_id`
 - `templates/bazaar/characters.html:11` · `POST /{lang}/account/bazaar/sell` · `character_id`, `currency`, `duration_days`, `publish_snapshot`, `request_id`, `starting_bid`
 - `templates/bazaar/characters.html:37` · `GET /{lang}/bazaar/{listing}` · `item`
 - `templates/bazaar/characters.html:44` · `POST /{lang}/account/bazaar/{listing}/bids` · `amount`, `request_id`
 - `templates/bazaar/discovery.html:20` · `GET /{lang}/bazaar/discovery` · `currency`, `kind`, `level_max`, `level_min`, `price_max`, `price_min`, `sort`, `tab`, `text`, `with_bids`, `world`
 - `templates/bazaar/discovery.html:61` · `POST /{lang}/bazaar/discovery` · `action`, `name`
 - `templates/bazaar/discovery.html:71` · `POST /{lang}/bazaar/discovery` · `action`, `name`
-- `templates/bazaar/discovery.html:96` · `POST /{lang}/bazaar/discovery` · `action`, `listing`
+- `templates/bazaar/discovery.html:97` · `POST /{lang}/bazaar/discovery` · `action`, `listing`
 - `templates/bazaar/history.html:20` · `GET /{lang}/account/bazaar/history` · `currency`, `form`, `from`, `max_price`, `min_price`, `to`
 - `templates/bazaar/history.html:20` · `GET /{lang}/bazaar/history` · `currency`, `form`, `from`, `max_price`, `min_price`, `to`
 - `templates/bazaar/history.html:44` · `POST /{lang}/account/bazaar/history` · `action`, `currency`, `form`, `from`, `max_price`, `min_price`, `name`, `to`
@@ -477,20 +477,21 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/playerdata/reports/email_settings.html:5` · `POST /{lang}/account/journal/reports/email` · `revision`, `week`
 - `templates/playerdata/reports/weekly-note.html:19` · `POST /{lang}/account/journal/reports/weekly-note` · `body`, `revision`
 
+## payments
+
+- `crates/payments/templates/account/statement.html:14` · `GET /{lang}/panel/payments/statement` · `from`, `kind`, `to`
+- `crates/payments/templates/coin/browser.html:27` · `POST /{lang}/panel/payments/coin-checkout` · `action`, `package`, `quote`, `request`
+- `crates/payments/templates/coin/browser.html:40` · `POST /{lang}/panel/payments/coin-checkout` · `action`, `package`
+- `crates/payments/templates/coin/checkout.html:23` · `POST /native-account/coin-checkout/{order_id}` · `action`
+- `crates/payments/templates/coin/checkout.html:31` · `POST /native-account/coin-checkout/{order_id}` · `action`
+- `crates/payments/templates/coin/checkout.html:36` · `POST /native-account/coin-checkout/{order_id}` · `action`
+- `crates/payments/templates/coin/checkout.html:44` · `POST /native-account/coin-checkout/{order_id}` · `action`
+- `crates/payments/templates/coin/checkout.html:51` · `POST /native-account/coin-checkout/{order_id}` · `action`, `coins`, `refund_request`
+
 ## gameauth
 
 - `templates/oauth/challenge.html:10` · `POST /oauth/challenge` · `answer`, `challenge_id`, `client_id`, `redirect_uri`, `state`
 - `templates/oauth/consent.html:7` · `POST /oauth/authorize` · `client_id`, `code_challenge`, `code_challenge_method`, `decision`, `redirect_uri`, `response_type`, `scope`, `state`
-
-## payments
-
-- `crates/payments/templates/coin/browser.html:27` · `POST /{lang}/panel/payments/coin-checkout` · `action`, `package`, `quote`, `request`
-- `crates/payments/templates/coin/browser.html:40` · `POST /{lang}/panel/payments/coin-checkout` · `action`, `package`
-- `crates/payments/templates/coin/checkout.html:22` · `POST /native-account/coin-checkout/{order_id}` · `action`
-- `crates/payments/templates/coin/checkout.html:30` · `POST /native-account/coin-checkout/{order_id}` · `action`
-- `crates/payments/templates/coin/checkout.html:35` · `POST /native-account/coin-checkout/{order_id}` · `action`
-- `crates/payments/templates/coin/checkout.html:43` · `POST /native-account/coin-checkout/{order_id}` · `action`
-- `crates/payments/templates/coin/checkout.html:50` · `POST /native-account/coin-checkout/{order_id}` · `action`, `coins`, `refund_request`
 
 ## oteryn-portal
 
@@ -505,7 +506,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 ## store
 
-- `templates/bazaar/auction_payment.html:30` · `POST /{lang}/shop/authorize-auction/{listing}` · `action`, `request_id`
+- `templates/bazaar/auction_payment.html:36` · `POST /{lang}/shop/authorize-auction/{listing}` · `action`, `request_id`
 - `templates/store/op_confirmation.html:15` · `POST /{lang}/shop` · `proof`, `{{ name }}`
 - `templates/store/op_confirmation.html:15` · `POST /{lang}/shop/authorize-auction/{listing}` · `proof`, `{{ name }}`
 - `templates/store/op_confirmation.html:15` · `POST /{lang}/shop/transfer` · `proof`, `{{ name }}`

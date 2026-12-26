@@ -17,13 +17,13 @@ EDITORIAL_HISTORY = (
 )
 BAZAAR_HISTORY = ("/{lang}/bazaar/history", "/{lang}/account/bazaar/history")
 RUNTIME_ACTIONS = {
-    "crates/payments/templates/account/statement.html": [("/{lang}/panel/payments/statement",)],
     "{{ self.journal_action() }}": "/{lang}/account/privacy/export?include_journal=true",
 }
 
 # Shared templates and implicit actions derive their destinations from Rust
 # renderers. Keep the concrete alternatives for each form here.
 ACTIONS = {
+    "crates/payments/templates/account/statement.html": [("/{lang}/panel/payments/statement",)],
     "bin/oteryn-portal/templates/code_issuance.html": [
         ("/{lang}/admin/store/codes",),
     ],

@@ -1081,6 +1081,26 @@
     ]
   },
   {
+    "template": "crates/payments/templates/account/statement.html",
+    "line": 14,
+    "action": "/{lang}/panel/payments/statement",
+    "method": "GET",
+    "route_pattern": null,
+    "crate": "payments",
+    "fields": [
+      "from",
+      "kind",
+      "to"
+    ],
+    "buttons": [
+      null,
+      {
+        "name": "csv",
+        "value": "true"
+      }
+    ]
+  },
+  {
     "template": "crates/payments/templates/coin/browser.html",
     "line": 27,
     "action": "/{lang}/panel/payments/coin-checkout",
@@ -1116,7 +1136,7 @@
   },
   {
     "template": "crates/payments/templates/coin/checkout.html",
-    "line": 22,
+    "line": 23,
     "action": "/native-account/coin-checkout/{order_id}",
     "method": "POST",
     "route_pattern": "/native-account/coin-checkout/{order_id}",
@@ -1131,7 +1151,7 @@
   },
   {
     "template": "crates/payments/templates/coin/checkout.html",
-    "line": 30,
+    "line": 31,
     "action": "/native-account/coin-checkout/{order_id}",
     "method": "POST",
     "route_pattern": "/native-account/coin-checkout/{order_id}",
@@ -1146,7 +1166,7 @@
   },
   {
     "template": "crates/payments/templates/coin/checkout.html",
-    "line": 35,
+    "line": 36,
     "action": "/native-account/coin-checkout/{order_id}",
     "method": "POST",
     "route_pattern": "/native-account/coin-checkout/{order_id}",
@@ -1161,7 +1181,7 @@
   },
   {
     "template": "crates/payments/templates/coin/checkout.html",
-    "line": 43,
+    "line": 44,
     "action": "/native-account/coin-checkout/{order_id}",
     "method": "POST",
     "route_pattern": "/native-account/coin-checkout/{order_id}",
@@ -1176,7 +1196,7 @@
   },
   {
     "template": "crates/payments/templates/coin/checkout.html",
-    "line": 50,
+    "line": 51,
     "action": "/native-account/coin-checkout/{order_id}",
     "method": "POST",
     "route_pattern": "/native-account/coin-checkout/{order_id}",
@@ -4231,7 +4251,7 @@
   },
   {
     "template": "templates/bazaar/auction_payment.html",
-    "line": 30,
+    "line": 36,
     "action": "/{lang}/account/bazaar/{listing}/control",
     "method": "POST",
     "route_pattern": "/{lang}/account/bazaar/{listing}/control",
@@ -4250,7 +4270,7 @@
   },
   {
     "template": "templates/bazaar/auction_payment.html",
-    "line": 30,
+    "line": 36,
     "action": "/{lang}/shop/authorize-auction/{listing}",
     "method": "POST",
     "route_pattern": "/{lang}/shop/authorize-auction/{listing}",
@@ -4381,7 +4401,7 @@
   },
   {
     "template": "templates/bazaar/discovery.html",
-    "line": 96,
+    "line": 97,
     "action": "/{lang}/bazaar/discovery",
     "method": "POST",
     "route_pattern": "/{lang}/bazaar/discovery",
@@ -7014,7 +7034,7 @@
   },
   {
     "template": "templates/services/manage.html",
-    "line": 62,
+    "line": 63,
     "action": "/{lang}/account/characters/{character}/services",
     "method": "POST",
     "route_pattern": "/{lang}/account/characters/{character}/services",
@@ -7026,6 +7046,7 @@
       "confirm",
       "confirmed_name",
       "confirmed_revision",
+      "namelock",
       "request_id",
       "requested_name"
     ],
@@ -7035,7 +7056,7 @@
   },
   {
     "template": "templates/services/manage.html",
-    "line": 85,
+    "line": 87,
     "action": "/{lang}/account/characters/{character}/services",
     "method": "POST",
     "route_pattern": "/{lang}/account/characters/{character}/services",
@@ -7055,7 +7076,7 @@
   },
   {
     "template": "templates/services/manage.html",
-    "line": 105,
+    "line": 107,
     "action": "/{lang}/account/characters/{character}/services",
     "method": "POST",
     "route_pattern": "/{lang}/account/characters/{character}/services",
