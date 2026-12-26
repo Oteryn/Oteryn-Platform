@@ -214,11 +214,11 @@ Own portal-rs/bin/oteryn-portal/src/internal_tls.rs, portal-rs/bin/oteryn-portal
 <a id="admin-19"></a>
 ### ADMIN-19 · Agent health and rollups have storage without a typed shape
 
-**Open, blocked on a versioned Game shape.** The agent routes in `crates/admin/src/control/http.rs` store the health object, the rollup payloads and the stream chunks as opaque content. The signed envelope proves who sent them. No pinned contract says what the health or rollup members mean, so no page shows them. Stream chunks are read again only to verify a retry and by the legacy bridge in `crates/admin/src/control/bridge.rs`.
+**Open, blocked on a versioned Game shape.** The agent routes in `crates/admin/src/control/http.rs` store the health object, the rollup payloads and the stream chunks as opaque content. The signed envelope proves who sent them. No pinned contract says what the health or rollup members mean, so no page presents them as measurements. Stream chunks are read again only to verify a retry and by the legacy bridge in `crates/admin/src/control/bridge.rs`.
 
-The data browser lists these tables with their agent, epoch and time columns and leaves the payload out. The console shows typed agent metadata, and the game analytics overview shows typed signed query answers.
+The read-only data browser can show the raw health and rollup payloads as stored text. It leaves the chunk payload out. The console shows typed agent metadata, and the game analytics overview shows typed signed query answers.
 
-To close it, Game publishes a versioned schema for health and rollups. Platform then validates that schema on write, adds a small console view and sets a retention period. Until then neither payload is displayed.
+To close it, Game publishes a versioned schema for health and rollups. Platform then validates that schema on write, adds a small console view and sets a retention period. Until then no typed view is added.
 
 <a id="admin-20"></a>
 ### ADMIN-20 · Accepted analytics lacks end-to-end release qualification
@@ -232,7 +232,7 @@ Own portal-rs/crates/admin/src/analytics/, portal-rs/bin/oteryn-portal/src/game_
 <a id="admin-21"></a>
 ### ADMIN-21 · Analytics ingest separated from browser routes
 
-**Closed.** `configured_routers` in `crates/admin/src/analytics/mod.rs` returns the staff pages and the Game ingest wire as two routers. `main.rs` merges the pages into the shared application and the wire into the internal listener only. The peer, body and JSON guards are unchanged. See `public_listener_guard.rs` for the external 404, `postgres_split_routers_keep_ingest_on_the_internal_wire` for the split, accepted input and bad input, and `global_registry_refuses_analytics_and_public_before_dispatch` for the internal wrong-peer refusal.
+**Closed.** `configured_routers` in `crates/admin/src/analytics/mod.rs` returns the staff pages and the Game ingest wire as two routers. `main.rs` merges the pages into the shared application and the wire into the internal listener only. The peer, body and JSON guards are unchanged. `public_listener_guard.rs` covers the external 404 on a running container without the staff panel. See `postgres_split_routers_keep_ingest_on_the_internal_wire` for the split, accepted input and bad input, and `global_registry_refuses_analytics_and_public_before_dispatch` for the wrong-peer refusal. Both use an injected peer. `postgres_analytics_ingest_answers_over_the_internal_listener` sends an accepted page, bad input and a wrong peer through the real mutual-TLS listener.
 
 <a id="admin-22"></a>
 ### ADMIN-22 · IP bans have no policy and v2 command implementation

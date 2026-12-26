@@ -1821,7 +1821,7 @@ async fn postgres_split_routers_keep_ingest_on_the_internal_wire() {
     };
     // The helper also seeds the authority fence that both envelopes need.
     store(pool.clone()).await;
-    let (presentation, wire) = routers_from_lookup(pool.clone(), &|key| {
+    let lookup = |key: &str| {
         match key {
             "OTERYN_ADMIN_ANALYTICS_INGEST" | "OTERYN_ADMIN_ANALYTICS_PRESENT" => Some("true"),
             "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game"),
@@ -1830,8 +1830,8 @@ async fn postgres_split_routers_keep_ingest_on_the_internal_wire() {
             _ => None,
         }
         .map(str::to_owned)
-    })
-    .unwrap();
+    };
+    let (presentation, wire) = routers_from_lookup(pool.clone(), &lookup).unwrap();
     let send = |app: &Router, operation: &str, body: Vec<u8>| {
         let mut request = Request::post(format!("/internal/v1/admin-analytics/{operation}"))
             .header("content-type", "application/json")
@@ -1848,7 +1848,17 @@ async fn postgres_split_routers_keep_ingest_on_the_internal_wire() {
     recent(&mut p);
     let page_body = serde_json::to_vec(&p).unwrap();
     let commit_body = serde_json::to_vec(&commit(&p)).unwrap();
-    // The browser half has no ingest route, even for the qualified peer.
+    // Merged halves answer the qualified peer, so the 404 below means no route.
+    let merged = router_from_lookup(pool.clone(), &lookup).unwrap();
+    for operation in ["page", "commit", "watermark"] {
+        let response = send(&merged, operation, b"{}".to_vec()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{operation}");
+        let response = send(&presentation, operation, b"{}".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{operation}");
+    }
+    // A valid page changes nothing there either.
     for operation in ["page", "commit", "watermark"] {
         let response = send(&presentation, operation, page_body.clone())
             .await
