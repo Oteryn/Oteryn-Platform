@@ -618,8 +618,15 @@ async fn run_configured(
                 .browser_store_settings(config.environment, internal_listener_configured);
             let app = app.merge(shop_web::router(db.clone(), store_settings));
             let account_oauth = oteryn_gameauth::oauth::Config::from_env();
-            let account_reads = oteryn_admin::web::AccountReadStatus {
-                configured: account_oauth.has_registered_client(),
+            use oteryn_admin::web::{AccountReadStatus, ReadAvailability};
+            let configured = account_oauth.has_registered_client();
+            // The deployed dashboard uses default flags and the Unavailable adapter.
+            // The private feed has no wallet registration in this deployment.
+            let dashboard = oteryn_playerdata::dashboard::Flags::default();
+            let account_reads = AccountReadStatus {
+                configured,
+                journal: ReadAvailability::from_source(dashboard.dashboard, false),
+                coins: ReadAvailability::from_source(false, configured),
             };
             let app = app
                 .merge(oteryn_player_api::account_feed::configured_router(

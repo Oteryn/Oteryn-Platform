@@ -82,6 +82,26 @@
   <section id="maintenance" aria-labelledby="maintenance-title">
     <h2 id="maintenance-title">{{ labels.get("maintenance") }}</h2>
     {% for window in maintenance %}{% call status::notice(window) %}{% endcall %}
+    {% if can_schedule && !window.cancelled %}
+    <div class="status-forms">
+      {% if window.revision < 99 %}
+      <form class="op-stack" method="post" action="/admin/status/maintenance/{{ window.id }}?lang={{ lang }}">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="publication_key" value="{{ self.publication_key() }}">
+        <input type="hidden" name="revision" value="{{ window.revision }}">
+        <label class="op-field">{{ labels.get("starts") }}<input class="op-input" type="datetime-local" name="starts_at" required></label>
+        <label class="op-field">{{ labels.get("ends") }}<input class="op-input" type="datetime-local" name="ends_at" required></label>
+        <button class="op-button" name="action" value="reschedule">{{ labels.get("reschedule") }}</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/admin/status/maintenance/{{ window.id }}?lang={{ lang }}">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="publication_key" value="{{ self.publication_key() }}">
+        <input type="hidden" name="revision" value="{{ window.revision }}">
+        <button class="op-button" name="action" value="cancel">{{ labels.get("cancel-maintenance") }}</button>
+      </form>
+    </div>
+    {% endif %}
     {% else %}<p class="status-meta">{{ labels.get("empty-maintenance") }}</p>{% endfor %}
   </section>
 </main>

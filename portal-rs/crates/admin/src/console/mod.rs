@@ -485,7 +485,7 @@ pub struct Console<P, C> {
 }
 /// Off by default; additionally requires the existing admin host/session/MFA guard.
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let enabled = std::env::var("OTERYN_ADMIN_CONSOLE").is_ok_and(|v| v == "true");
+    let enabled = access::enabled();
     if !enabled {
         return Ok(Router::new());
     }
@@ -658,23 +658,33 @@ async fn landing<P: Permissions, C: Channel>(
     q.validate()?;
     s.permissions.navigation(context).await?;
     let language = lang(&headers, chrome.as_deref(), &q);
-    let links = section_navigation(&s.permissions, context, language).await;
+    let url = landing_destination(&s.permissions, &s.pool, context, language)
+        .await
+        .ok_or(Error::Denied)?;
+    Ok(Redirect::to(&url).into_response())
+}
+
+pub(crate) async fn landing_destination<P: Permissions>(
+    permissions: &P,
+    pool: &PgPool,
+    context: CheckContext,
+    language: &str,
+) -> Option<String> {
+    let links = section_navigation(permissions, context, language).await;
     if links.is_empty()
-        && let Some(report) = monitoring::links(&s.permissions, context, language)
+        && let Some(report) = monitoring::links(permissions, context, language)
             .await
             .first()
     {
-        return Ok(Redirect::to(&report.url).into_response());
+        return Some(report.url.clone());
     }
-    if links.is_empty() && integrity::visible(&s.pool, context, s.enabled).await {
-        let language = lang(&headers, chrome.as_deref(), &q);
-        return Ok(Redirect::to(&format!("/console/integrity?lang={language}")).into_response());
+    if links.is_empty() && integrity::visible(pool, context, true).await {
+        return Some(format!("/console/integrity?lang={language}"));
     }
-    if links.is_empty() && s.enabled && integrity_rules::visible(&s.pool, context).await {
-        return Ok(Redirect::to(integrity_rules::RULES).into_response());
+    if links.is_empty() && integrity_rules::visible(pool, context).await {
+        return Some(integrity_rules::RULES.to_owned());
     }
-    let first = links.first().ok_or(Error::Denied)?;
-    Ok(Redirect::to(&first.url).into_response())
+    links.into_iter().next().map(|link| link.url)
 }
 
 /// Embedders must wrap these routes with web::guarded (trusted staff context + CSRF).

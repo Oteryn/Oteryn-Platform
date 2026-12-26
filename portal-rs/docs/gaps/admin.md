@@ -3,9 +3,9 @@
 | ID | Gap | Severity | Effort | Game or owner dependency | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | [ADMIN-01](#admin-01) | Staff edge qualification is manual | blocker-for-launch | M | Game no. Owner approves production edge policy. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:122`<br>`portal-rs/crates/admin/src/web.rs:454` |
-| [ADMIN-02](#admin-02) | Staff navigation omits mounted modules | important | M | Game no. Owner no. | `portal-rs/crates/admin/src/web.rs:907`<br>`portal-rs/crates/admin/src/web.rs:1127` |
-| [ADMIN-03](#admin-03) | Console navigation ignores destination permissions | important | S | Game no. Owner no. | `portal-rs/templates/admin/roles.html:22`<br>`portal-rs/crates/admin/src/console/templates/read.html:3` |
-| [ADMIN-04](#admin-04) | Account read readiness contains static labels | important | S | Game no for observability. Owner no. | `portal-rs/bin/oteryn-portal/src/main.rs:395`<br>`portal-rs/crates/admin/src/web.rs:704` |
+| [ADMIN-02](#admin-02) | Closed · Staff module links | important | M | Game no. Owner no. | See section |
+| [ADMIN-03](#admin-03) | Closed · Console destination permissions | important | S | Game no. Owner no. | See section |
+| [ADMIN-04](#admin-04) | Partial · Account read readiness | important | S | Game no for observability. Owner no. | See section |
 | [ADMIN-05](#admin-05) | Native login readiness cannot record evidence | important | M | Game yes for end-to-end receipts. Owner approves rollout. | `portal-rs/crates/admin/src/native_login.rs:9`<br>`portal-rs/crates/admin/src/native_login.rs:62` |
 | [ADMIN-06](#admin-06) | Feature flags have observation only | important | M | Game no. Owner decides which flags may change at runtime. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:244`<br>`portal-rs/crates/admin/src/system/mod.rs:32` |
 | [ADMIN-07](#admin-07) | Protected role lifecycle lacks a safe edit workflow | important | M | Game no. Owner decides which changes and exceptions are permitted. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:232`<br>`portal-rs/crates/admin/src/rbac/storage.rs:9` |
@@ -14,7 +14,7 @@
 | [ADMIN-10](#admin-10) | Scoped planners and sanction reviewers lack a provisioning path | important | M | Game no for Platform scopes. Owner decides how scopes are delegated. | `portal-rs/crates/admin/src/world_operations/http.rs:43`<br>`portal-rs/crates/admin/src/world_operations/store.rs:111` |
 | [ADMIN-11](#admin-11) | Player character lookup cannot qualify in production | blocker-for-launch | M | Game yes for qualified LCFA source. Owner approves production enablement. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:239`<br>`portal-rs/crates/admin/src/players/projection.rs:31` |
 | [ADMIN-12](#admin-12) | Ticket-scoped private journal read has no qualified policy or route | important | L | Game yes for qualified source. Owner resolves privacy and scope. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:504`<br>`portal-rs/crates/playerdata/src/dashboard/README.md:11` |
-| [ADMIN-13](#admin-13) | Staff audit diff omits core action families | important | M | Game no. Owner no. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:676`<br>`portal-rs/crates/admin/src/console/audit.rs:288` |
+| [ADMIN-13](#admin-13) | Closed · Ticket, sanction, appeal and shop audit changes | important | M | Game no. Owner no. | See section |
 | [ADMIN-14](#admin-14) | Audit investigations lack time-window search and joined navigation | important | M | Game yes for Game-side filtering/pagination if needed. Owner no for Platform search. | `portal-rs/crates/admin/src/console/audit.rs:45`<br>`portal-rs/crates/admin/src/console/audit.rs:345` |
 | [ADMIN-15](#admin-15) | Game-control approvals and request-bound step-up cannot authorize | blocker-for-launch | L | Game yes for signed previews/receipts. Owner approves command rollout. | `portal-rs/crates/admin/src/control/controls_http.rs:53`<br>`portal-rs/crates/admin/src/control/controls_http.rs:330` |
 | [ADMIN-16](#admin-16) | Staff-actions v1 defines operations without executable delivery | important | L | Game yes. Owner approves joint rollout. | `portal-rs/crates/admin/src/control/catalog.rs:11`<br>`portal-rs/crates/admin/src/control/catalog.rs:336` |
@@ -44,12 +44,12 @@
 | [ADMIN-40](#admin-40) | Balance adjustment threshold has no configured policy | important | S | Game no. Owner sets threshold and whether small changes need approval. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:246`<br>`portal-rs/crates/admin/src/commerce/mod.rs:70` |
 | [ADMIN-41](#admin-41) | Finance readiness and account search (**DONE**) | important | M | Game no. Owner no for UI. | `portal-rs/crates/admin/src/commerce/http.rs:452`<br>`portal-rs/crates/admin/src/commerce/panels/payments.rs:645` |
 | [ADMIN-42](#admin-42) | Operator CLI discovery and staff access lifecycle are incomplete | important | M | Game no. Owner chooses break-glass interfaces. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:22`<br>`portal-rs/bin/oteryn-portal/src/main.rs:73` |
-| [ADMIN-43](#admin-43) | Configured role CLI lacks actor-to-result executable tests | important | S | Game no. Owner no. | `portal-rs/bin/oteryn-portal/src/admin_cli.rs:20`<br>`portal-rs/bin/oteryn-portal/src/admin_cli.rs:74` |
+| [ADMIN-43](#admin-43) | Closed · Role grant executable coverage | important | S | Game no. Owner no. | See section |
 | [ADMIN-44](#admin-44) | Control and scoped review tests bypass configured entry points | important | M | Game yes for real agent test. Owner no. | `portal-rs/crates/admin/src/control/integration_tests.rs:92`<br>`portal-rs/crates/admin/src/control/integration_tests.rs:235` |
 | [ADMIN-45](#admin-45) | Flag boundary documentation lags mounted support and console routes | important | S | Game no. Owner no. | `portal-rs/docs/FLAG_BOUNDARY.md:61`<br>`portal-rs/docs/FLAG_BOUNDARY.md:64` |
 | [ADMIN-46](#admin-46) | Character sanction form has no configured command handler | blocker-for-launch | M | Game yes for execution proof. Owner no for wiring. | `portal-rs/docs/FLAG_BOUNDARY.md:143`<br>`portal-rs/crates/admin/src/support_web.rs:618` |
 | [ADMIN-47](#admin-47) | Game sanction issuer and staff receipt view retain default adapters | blocker-for-launch | M | Game yes for mTLS execution/receipt qualification. Owner no for wiring. | `portal-rs/crates/admin/src/support.rs:378`<br>`portal-rs/crates/admin/src/support.rs:409` |
-| [ADMIN-48](#admin-48) | Ratified hello silently accepts unknown versions on phase-two names | important | S | Game no for Platform fix. Owner no. | `docs/contracts/ADMIN_CONTROL_AGENT_WIRE_RATIFICATION.md:20`<br>`portal-rs/crates/admin/src/control/http.rs:330` |
+| [ADMIN-48](#admin-48) | Closed · Agent hello operation versions | important | S | Game no for Platform fix. Owner no. | See section |
 | [ADMIN-49](#admin-49) | Historical · Fresh PostgreSQL migration fails before admin/support cases initialize | blocker-for-launch | M | Game no. Owner or integration maintainer must authorize migration remediation. | [portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:8](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8)<br>[portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql:25](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L25)  · [Current folded migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9) |
 | [ADMIN-50](#admin-50) | Staff appeal inbox excludes typed enforcement cases | important | M | Game no for queue. Owner no. | `portal-rs/crates/admin/src/support_web.rs:354`<br>`portal-rs/crates/admin/src/support_web.rs:364` |
 | [ADMIN-51](#admin-51) | Staff cannot work a live enforcement exception queue | important | M | Game yes for peer reconciliation. Owner no for Platform display. | `portal-rs/bin/oteryn-portal/src/worker.rs:62`<br>`portal-rs/bin/oteryn-portal/src/worker.rs:222` |
@@ -79,31 +79,19 @@ The plan requires the separate staff host, Cloudflare Access and MFA. The panel 
 Own deploy/oracle/, portal-rs/crates/admin/src/web.rs and portal-rs/e2e/. Qualify the admin hostname and protected origin path, verify rejection on the player hostname and at the origin boundary, and exercise successful staff login and rejection without Access, portal MFA or a valid session. Use the trusted ingress boundary for any edge assertion.
 
 <a id="admin-02"></a>
-### ADMIN-02 · Staff navigation omits mounted modules
+### ADMIN-02 · Staff module links
 
-**Evidence.** `portal-rs/crates/admin/src/web.rs:907`, `portal-rs/crates/admin/src/web.rs:1127`, `portal-rs/templates/admin/roles.html:4`, `portal-rs/crates/admin/src/analytics/web.rs:114`, `portal-rs/crates/admin/src/bazaar.rs:174`, `portal-rs/crates/wiki/src/web.rs:93`, `portal-rs/bin/oteryn-portal/src/main.rs:503`, `portal-rs/crates/content/src/media.rs:154`.
-
-The staff landing links do not lead to the Game analytics or Bazaar moderation pages, or the wiki and media roots. Some modules have secondary links, such as the media picker in news, but their authorized specialists lack a landing-page entry. The console hub and the landing also expose different subsets of staff routes.
-
-Own portal-rs/crates/admin/src/web.rs, portal-rs/templates/admin/roles.html and the module navigation adapters. Register each route from the same feature predicate and permissions as its router and test direct access and navigation together under minimal roles in both locales.
+**Closed.** The staff landing includes the wiki and media library for their respective grants. It retains the analytics and Bazaar registrations. The GM link uses the console landing destination, including report and integrity fallbacks. See `crates/admin/src/web.rs`, `console/mod.rs` and `database_navigation_authorization_csrf_and_owner`.
 
 <a id="admin-03"></a>
-### ADMIN-03 · Console navigation ignores destination permissions
+### ADMIN-03 · Console destination permissions
 
-**Evidence.** `portal-rs/templates/admin/roles.html:22`, `portal-rs/crates/admin/src/console/templates/read.html:3`, `portal-rs/crates/admin/src/console/templates/audit.html:15`, `portal-rs/crates/admin/src/console/access.rs:471`.
-
-An auditor or Game player investigator can enter with the relevant read grant. The console templates still offer Access and Approvals, both of which require ManageRoles on the destination. Server-side permission enforcement refuses these users after they follow the links.
-
-Own portal-rs/crates/admin/src/console/ and its navigation-facing tests. Compute visible destinations from current grants and configured capabilities, hide unavailable links, and test the audit-only, dossier-only and manager flows using the normal entry points.
+**Closed.** The console derives Players, Audit and Access links from the same permission sets used by the route guards. Approvals also requires review capability. See `crates/admin/src/console/access.rs`, `postgres_a_refused_players_or_audit_open_is_audited_once` and `postgres_query_only_console_has_no_approval_review`.
 
 <a id="admin-04"></a>
-### ADMIN-04 · Account read readiness contains static labels
+### ADMIN-04 · Account read readiness
 
-**Evidence.** `portal-rs/bin/oteryn-portal/src/main.rs:395`, `portal-rs/crates/admin/src/web.rs:704`, `portal-rs/templates/admin/roles.html:36`, `portal-rs/crates/admin/src/web_tests.rs:249`.
-
-The account-read tile receives actual OAuth registration state, but the journal and coin sections always print fixed pending/off strings. The production page assembly supplies no journal or coin readiness and the current test expects the fixed copy.
-
-Own portal-rs/crates/admin/src/web.rs, portal-rs/bin/oteryn-portal/src/main.rs and portal-rs/templates/admin/roles.html. Source each status from the real dashboard/feed gate and qualified source availability, distinguish configuration from operational readiness, and test enabled, unavailable and disabled configurations.
+**Partial.** The admin page distinguishes disabled, enabled without data and ready in both languages. The deployed dashboard uses default flags and an unavailable source. The feed has no wallet configured. The private router constructors still need to publish these inputs to the composition root. See `crates/playerdata/src/dashboard/web.rs` and `crates/player-api/src/account_feed.rs`.
 
 <a id="admin-05"></a>
 ### ADMIN-05 · Native login readiness cannot record evidence
@@ -174,13 +162,9 @@ The plan calls for audited, permissioned staff access in a support case. The pri
 Own portal-rs/crates/playerdata/, portal-rs/crates/admin/src/character_cases/ and portal-rs/crates/admin/src/rbac/. Resolve whether a minimal support view is permitted by the current privacy decision, then qualify a ticket/owner-bound read with separate permission, current provenance, expiry, safe field projection and a pre-release audit. Preserve the owner-only export boundary.
 
 <a id="admin-13"></a>
-### ADMIN-13 · Staff audit diff omits core action families
+### ADMIN-13 · Ticket, sanction, appeal and shop audit changes
 
-**Evidence.** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:676`, `portal-rs/crates/admin/src/console/audit.rs:288`, `portal-rs/crates/admin/src/console/audit.rs:310`, `portal-rs/crates/support/src/tickets/mod.rs:364`, `portal-rs/crates/support/src/sanctions/store.rs:826`, `portal-rs/crates/admin/src/commerce/mod.rs:358`.
-
-The console stores and pages audit event headers, but its typed field allowlist renders an empty before/after for ticket, sanction, appeal and commerce actions, among others. The ticket and sanction writers already record bounded versions and states. The separate sealed evidence export has a different purpose and does not fill the case-view gap.
-
-Own portal-rs/crates/admin/src/console/audit.rs, its tests, and affected audit writers. Enumerate typed, bounded diffs for in-scope actions, including outcome and changes in authority, and exercise audit display against actual domain writes with redaction, refusal and malformed-data assertions.
+**Closed.** The console projects bounded, typed fields for ticket states, assignments, sanctions, appeal decisions and commerce outcomes. It accepts both commerce snapshot formats and excludes free text and reason hashes. See `crates/admin/src/console/audit.rs`, `staff_changes_use_typed_case_and_shop_fields` and `postgres_shop_decision_diff_reaches_audit_page`.
 
 <a id="admin-14"></a>
 ### ADMIN-14 · Audit investigations lack time-window search and joined navigation
@@ -436,13 +420,9 @@ The binary dispatches working first-admin, catalog, game route, refund reconcili
 Own portal-rs/bin/oteryn-portal/src/main.rs, portal-rs/bin/oteryn-portal/src/admin_cli.rs and portal-rs/crates/admin/src/rbac/staff.rs. Provide one checked command registry and bounded readback/revoke paths with attributable audit, session revocation and last-eligible-admin protection. Run real executable success, refusal and invalid-argument cases.
 
 <a id="admin-43"></a>
-### ADMIN-43 · Configured role CLI lacks actor-to-result executable tests
+### ADMIN-43 · Role grant executable coverage
 
-**Evidence.** `portal-rs/bin/oteryn-portal/src/admin_cli.rs:20`, `portal-rs/bin/oteryn-portal/src/admin_cli.rs:74`, `portal-rs/crates/admin/src/rbac/staff_tests.rs:27`, `portal-rs/bin/oteryn-portal/src/first_admin_cli_tests.rs:112`.
-
-The grant-role executable body invokes Config, pool creation and operator_grant and maps outcomes to process exit status. Its only local test exercises grant_args; existing real database tests call the service directly and first-admin has independent tests. Absent search rg -n 'admin-cli.*staff|grant_args\(' portal-rs/bin portal-rs/e2e mapped no executable grant-role success/refusal/bad-input matrix.
-
-Own portal-rs/bin/oteryn-portal/src/admin_cli.rs and its bin integration tests. Spawn the shipped binary against an isolated migrated schema and assert successful audit and session effects, no-op replay, refused target/role, malformed flags and process exit codes.
+**Closed.** The binary tests in `bin/oteryn-portal/tests/first_admin_pair.rs` cover argument errors, refused targets and roles, competing grants, audit attribution, session invalidation and replay.
 
 <a id="admin-44"></a>
 ### ADMIN-44 · Control and scoped review tests bypass configured entry points
@@ -481,13 +461,9 @@ The configured StaffSupport backend only implements the ordinary load/apply path
 Own portal-rs/crates/support/src/tickets/staff.rs, portal-rs/crates/support/src/sanctions/issuance.rs and portal-rs/crates/admin/src/support_web.rs. Install one concrete issuer and snapshot-consistent reader, share the lifecycle with the character form, and return only current digest-matched result evidence. Test configured issuance, profile-off and validation refusals, and transitions from pending to terminal receipts.
 
 <a id="admin-48"></a>
-### ADMIN-48 · Ratified hello silently accepts unknown versions on phase-two names
+### ADMIN-48 · Agent hello operation versions
 
-**Evidence.** `docs/contracts/ADMIN_CONTROL_AGENT_WIRE_RATIFICATION.md:20`, `portal-rs/crates/admin/src/control/http.rs:330`, `portal-rs/crates/admin/src/control/http.rs:338`, `portal-rs/crates/admin/src/control/catalog.rs:220`.
-
-Ratification says an unknown name or version refuses the whole hello with ADM_UNKNOWN_OPERATION. The HTTP adapter skips phase-two operation names before checking their version. A hello containing a phase-two name and an unrecognized version can register the remainder instead of rejecting the request. Skipping recognized deferred entries is distinct from accepting an unknown version.
-
-Own portal-rs/crates/admin/src/control/http.rs, portal-rs/crates/admin/src/control/catalog.rs and portal-rs/crates/admin/src/control/http_tests.rs. Validate the pair against the catalog before dropping disabled-but-known capabilities, retaining ratified wire bytes and typed error codes. Prove successful registered read hello, known-disabled phase-two behavior and whole-request refusal for an unknown version.
+**Closed.** The HTTP adapter checks each deferred operation against its catalog wire version before consulting the allowlist. Unknown pairs refuse the whole hello with `ADM_UNKNOWN_OPERATION`. See `game_wire_bad_input_is_refused_before_storage` and `postgres_game_hello_registers_catalogue_kinds`.
 
 <a id="admin-49"></a>
 ### ADMIN-49 · Fresh PostgreSQL migration fails before admin/support cases initialize
