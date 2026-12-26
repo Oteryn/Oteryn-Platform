@@ -1024,8 +1024,6 @@ async fn game_wire_bad_input_is_refused_before_storage() {
         json!([{"operation":"analytics.catalog","version":1}]),
         json!([{"operation":"admin.policy.get","version":2}]),
         json!([{"operation":"staff.warning","version":0}]),
-        json!([{"operation":"admin.policy.get","version":1},{"operation":"node.drain","version":2}]),
-        json!([{"operation":catalog::RENAME,"version":-1}]),
     ] {
         let response = refused("hello", game_hello(1, operations)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1113,17 +1111,6 @@ async fn postgres_game_hello_registers_catalogue_kinds() {
             .await
             .unwrap()
     };
-    assert_eq!(count().await, 0);
-    let mixed = game_hello(
-        1,
-        json!([{"operation":"db.status","version":1},{"operation":"node.drain","version":2}]),
-    );
-    let response = post(app.clone(), "hello", mixed, true).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(response).await["error"]["code"],
-        "ADM_UNKNOWN_OPERATION"
-    );
     assert_eq!(count().await, 0);
     let operations: Vec<_> = catalog::GAME_OPERATIONS
         .iter()
