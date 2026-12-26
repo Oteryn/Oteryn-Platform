@@ -3420,11 +3420,17 @@ impl oteryn_notify::EmailSender for RefusingSender {
     }
 }
 
-#[derive(Debug)]
-struct StalledSender;
+#[derive(Debug, Default)]
+struct StalledSender(std::sync::Mutex<Vec<String>>);
 impl oteryn_notify::EmailSender for StalledSender {
-    fn send<'a>(&'a self, _: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
-        Box::pin(std::future::pending())
+    fn send<'a>(&'a self, email: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(async {
+            self.0
+                .lock()
+                .map_err(|_| "mail capture")?
+                .push(email.text.clone());
+            std::future::pending().await
+        })
     }
 }
 
@@ -3451,17 +3457,44 @@ async fn postgres_refused_closure_mail_waits_and_is_given_up() -> TestResult {
         .await?;
     send().await?;
     assert_eq!(attempts(), 2);
-    sqlx::query("UPDATE email_outbox SET created_at=now(),updated_at=now()")
+    // The wait doubles after every attempt.
+    sqlx::query("UPDATE email_outbox SET created_at=now()-interval '3 hours',updated_at=now()-interval '119 minutes'")
         .execute(&db.pool)
         .await?;
-    let stalled = receipts::dispatch(&db.pool, &StalledSender, "https://portal.example.test");
+    send().await?;
+    assert_eq!(attempts(), 2);
+    sqlx::query("UPDATE email_outbox SET updated_at=now()-interval '121 minutes'")
+        .execute(&db.pool)
+        .await?;
+    let sender = StalledSender::default();
+    let stalled = receipts::dispatch(&db.pool, &sender, "https://portal.example.test");
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(20), stalled)
             .await?
             .is_err()
     );
+    // The mail server may still deliver that mail, and a later attempt succeeds.
+    sqlx::query("UPDATE email_outbox SET updated_at=now()-interval '5 hours'")
+        .execute(&db.pool)
+        .await?;
+    let capture = oteryn_notify::CaptureSender::default();
+    receipts::dispatch(&db.pool, &capture, "https://portal.example.test").await?;
+    let mut texts = sender.0.lock().map_err(|_| "mail capture")?.clone();
+    texts.extend(
+        capture
+            .emails
+            .lock()
+            .map_err(|_| "mail capture")?
+            .iter()
+            .map(|email| email.text.clone()),
+    );
+    assert_eq!(texts.len(), 2);
+    for text in texts {
+        let (_, code) = text.rsplit_once("?code=").ok_or("receipt link")?;
+        assert!(receipts::read(&db.pool, code).await?.is_some());
+    }
     let recorded: bool = sqlx::query_scalar(
-        "SELECT updated_at>created_at AND delivered_at IS NULL FROM email_outbox",
+        "SELECT delivered_at IS NOT NULL AND cardinality(closure_receipt_hashes)=4 FROM email_outbox",
     )
     .fetch_one(&db.pool)
     .await?;

@@ -1,8 +1,10 @@
--- The receipt is readable only until the existing mail disposal removes it.
-ALTER TABLE email_outbox ADD COLUMN closure_receipt_hash bytea
-    CHECK (closure_receipt_hash IS NULL OR (octet_length(closure_receipt_hash) = 32 AND category = 'security'));
-CREATE UNIQUE INDEX email_closure_receipt ON email_outbox(closure_receipt_hash)
-    WHERE closure_receipt_hash IS NOT NULL;
+-- One hash for each attempt to send the mail, because a mail server can deliver
+-- an attempt that it never confirmed. The receipt is readable only until the
+-- existing mail disposal removes it.
+ALTER TABLE email_outbox ADD COLUMN closure_receipt_hashes bytea[] NOT NULL DEFAULT '{}'
+    CHECK (closure_receipt_hashes = '{}' OR category = 'security');
+CREATE INDEX email_closure_receipt ON email_outbox USING gin(closure_receipt_hashes)
+    WHERE closure_receipt_hashes <> '{}';
 
 -- Keep private settings, short-lived holds and browser request records on
 -- the same disposal boundary as their parent account data.

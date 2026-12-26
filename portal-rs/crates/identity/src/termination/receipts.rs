@@ -59,8 +59,9 @@ pub async fn read(pool: &PgPool, code: &str) -> Result<Option<Receipt>> {
         "SELECT e.termination_id,e.kind,t.scheduled_for,e.created_at
          FROM email_outbox m JOIN account_termination_events e ON e.id=m.id
          JOIN account_terminations t ON t.id=e.termination_id AND t.account_id=m.account_id
-         WHERE m.closure_receipt_hash=$1 AND m.delivered_at IS NOT NULL
-           AND m.delivered_at > now()-interval '720 hours' AND t.disposed_at IS NULL",
+         WHERE m.closure_receipt_hashes<>'{}' AND m.closure_receipt_hashes @> ARRAY[$1::bytea]
+           AND coalesce(m.delivered_at,m.updated_at) > now()-interval '720 hours'
+           AND t.disposed_at IS NULL",
     )
     .bind(Sha256::digest(code.as_bytes()).to_vec())
     .fetch_optional(pool)
@@ -107,13 +108,16 @@ pub(super) async fn event(tx: &mut Transaction<'_, Postgres>, id: Uuid, kind: &s
 const SEND_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 const DISPATCH_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A failed address waits an hour between attempts and is given up after a week.
+/// A failed address waits 1, 2, 4 and more hours between attempts and is given up
+/// after a week. Each attempt is recorded with its receipt code before the mail
+/// leaves, so the link works even when the mail server never confirms the mail.
 pub(super) async fn dispatch(pool: &PgPool, sender: &dyn EmailSender, origin: &str) -> Result<()> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT m.id FROM email_outbox m JOIN account_termination_events e ON e.id=m.id
          WHERE m.delivered_at IS NULL AND m.category='security'
            AND m.created_at>clock_timestamp()-interval '7 days'
-           AND (m.updated_at=m.created_at OR m.updated_at<=clock_timestamp()-interval '1 hour')
+           AND (m.closure_receipt_hashes='{}' OR m.updated_at<=clock_timestamp()
+                -make_interval(hours=>1<<(cardinality(m.closure_receipt_hashes)-1)))
          ORDER BY m.updated_at,m.id LIMIT 20",
     )
     .fetch_all(pool)
@@ -129,7 +133,8 @@ pub(super) async fn dispatch(pool: &PgPool, sender: &dyn EmailSender, origin: &s
             "SELECT m.recipient,m.subject,m.text_body,m.html_body,coalesce(a.mail_locale,a.locale)
              FROM email_outbox m JOIN accounts a ON a.id=m.account_id
              WHERE m.id=$1 AND m.delivered_at IS NULL
-               AND (m.updated_at=m.created_at OR m.updated_at<=clock_timestamp()-interval '1 hour')
+               AND (m.closure_receipt_hashes='{}' OR m.updated_at<=clock_timestamp()
+                    -make_interval(hours=>1<<(cardinality(m.closure_receipt_hashes)-1)))
              FOR UPDATE OF m SKIP LOCKED",
         )
         .bind(id)
@@ -141,6 +146,15 @@ pub(super) async fn dispatch(pool: &PgPool, sender: &dyn EmailSender, origin: &s
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
         let code = hex::encode(bytes);
+        sqlx::query(
+            "UPDATE email_outbox SET updated_at=clock_timestamp(),
+             closure_receipt_hashes=closure_receipt_hashes||$2::bytea WHERE id=$1",
+        )
+        .bind(id)
+        .bind(Sha256::digest(code.as_bytes()).to_vec())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         let url = format!("{origin}/{lang}/closure-receipt?code={code}");
         let label = if lang == "pl" {
             "Zobacz potwierdzenie"
@@ -160,17 +174,12 @@ pub(super) async fn dispatch(pool: &PgPool, sender: &dyn EmailSender, origin: &s
             Ok(Ok(()))
         );
         failed |= !sent;
-        sqlx::query(
-            "UPDATE email_outbox SET updated_at=clock_timestamp(),
-            delivered_at=CASE WHEN $2 THEN clock_timestamp() END,
-            closure_receipt_hash=CASE WHEN $2 THEN $3::bytea END WHERE id=$1",
-        )
-        .bind(id)
-        .bind(sent)
-        .bind(Sha256::digest(code.as_bytes()).to_vec())
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
+        if sent {
+            sqlx::query("UPDATE email_outbox SET delivered_at=clock_timestamp() WHERE id=$1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+        }
     }
     if failed {
         return Err(Error::Unavailable);

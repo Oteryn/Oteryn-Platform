@@ -2199,7 +2199,7 @@ mod deletion_tests {
         assert_eq!(work_count, 1);
         let code = "a".repeat(64);
         sqlx::query(
-            "UPDATE email_outbox m SET delivered_at=now(),closure_receipt_hash=$2
+            "UPDATE email_outbox m SET delivered_at=now(),closure_receipt_hashes=ARRAY[$2::bytea]
                      FROM account_termination_events e WHERE m.id=e.id AND m.account_id=$1",
         )
         .bind(account)
