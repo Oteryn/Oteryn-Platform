@@ -17,6 +17,7 @@ EDITORIAL_HISTORY = (
 )
 BAZAAR_HISTORY = ("/{lang}/bazaar/history", "/{lang}/account/bazaar/history")
 RUNTIME_ACTIONS = {
+    "crates/payments/templates/account/statement.html": [("/{lang}/panel/payments/statement",)],
     "{{ self.journal_action() }}": "/{lang}/account/privacy/export?include_journal=true",
 }
 
