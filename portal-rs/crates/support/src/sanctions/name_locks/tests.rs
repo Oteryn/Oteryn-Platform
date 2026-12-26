@@ -322,10 +322,10 @@ async fn the_game_reads_every_revision_in_order_and_again() -> TestResult {
     }
     assert_eq!(read, expected);
     // The same cursor continues with what came later; a repeat changes nothing.
-    let later = db.lock(staff).await?.to_string();
+    let later = [db.lock(staff).await?.to_string()];
     for _ in 0..2 {
         let (_, bytes) = send(&app, Some(READER), &request(after.as_deref(), 500)?).await?;
-        assert_eq!(streams(&bytes)?.0, [later.clone()]);
+        assert_eq!(streams(&bytes)?.0, later);
     }
     let (_, bytes) = send(&app, Some(READER), FIRST).await?;
     assert_eq!(streams(&bytes)?.0.len(), 4);
