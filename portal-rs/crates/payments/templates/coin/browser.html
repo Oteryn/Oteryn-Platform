@@ -67,6 +67,7 @@
         <dt>{{ locale.text("sandbox-coins") }}</dt><dd>{{ order.coins }}</dd>
         <dt>{{ locale.text("amount") }}</dt><dd>{{ order.price.display() }}</dd>
         <dt>{{ locale.text("status") }}</dt><dd>{{ locale.text(order.display_state()) }}</dd>
+        {% if order.credit_held() %}<dt>{{ locale.text("sandbox-coins") }}</dt><dd>{{ locale.text("coins-held") }}</dd>{% endif %}
       </dl>
       {% if order.review_required %}<p>{{ locale.text("sandbox-review") }}</p>{% endif %}
     </article>

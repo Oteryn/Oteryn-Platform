@@ -100,6 +100,7 @@ impl Accounts for Allow {
 }
 #[derive(Clone, Default)]
 struct View {
+    barrier: Option<Arc<tokio::sync::Barrier>>,
     listings: Vec<PublicListing>,
     hidden: bool,
 }
@@ -124,6 +125,9 @@ impl PublicViews for View {
         }))
     }
     async fn listing_visible(&self, _: &mut PgConnection, _: Uuid) -> Result<bool, Error> {
+        if let Some(barrier) = &self.barrier {
+            barrier.wait().await;
+        }
         Ok(!self.hidden)
     }
 }
@@ -660,6 +664,74 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
 }
 
 #[tokio::test]
+async fn postgres_promotion_claims_one_listing_per_id() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let owner = Uuid::now_v7();
+    let first = db.listing(owner).await;
+    let second = db.listing(owner).await;
+    db.staff(Uuid::now_v7(), fees()).await?;
+    let mut api = db.api(View::default(), Ledger::default());
+    let quote = api.promotion_quote(owner, first).await?;
+    api.views.barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let id = Uuid::now_v7();
+    let results = tokio::join!(
+        api.promote(owner, first, id, quote),
+        api.promote(owner, second, id, quote)
+    );
+    assert!(matches!(
+        results,
+        (Ok(()), Err(Error::IdempotencyConflict)) | (Err(Error::IdempotencyConflict), Ok(()))
+    ));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM test_promotion_debits")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(count, 1);
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_promotion_requires_live_listing_after_debit() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let owner = Uuid::now_v7();
+    let listing = db.listing(owner).await;
+    db.staff(Uuid::now_v7(), fees()).await?;
+    let api = db.api(View::default(), Ledger::default());
+    let quote = api.promotion_quote(owner, listing).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION expire_on_debit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            UPDATE bazaar_listings SET ends_at=clock_timestamp()
+            WHERE id=(SELECT listing_id FROM bazaar_promotions WHERE id=NEW.id);
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER expire_on_debit AFTER INSERT ON test_promotion_debits
+        FOR EACH ROW EXECUTE FUNCTION expire_on_debit()",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        api.promote(owner, listing, Uuid::now_v7(), quote).await,
+        Err(Error::Denied)
+    ));
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM bazaar_promotions),
+        (SELECT count(*) FROM test_promotion_debits)",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(counts, (0, 0));
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_promotion_debit_is_atomic_and_idempotent() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::new().await? else {
@@ -811,6 +883,7 @@ async fn postgres_seller_profile_filters_holds_foreign_and_hidden_listings() -> 
     let foreign = db.listing(Uuid::now_v7()).await;
     db.staff(Uuid::now_v7(), suspend(held_listing)).await?;
     let view = View {
+        barrier: None,
         hidden: false,
         listings: [good, held_listing, foreign]
             .into_iter()
@@ -825,6 +898,13 @@ async fn postgres_seller_profile_filters_holds_foreign_and_hidden_listings() -> 
     let profile = api.seller(owner).await?;
     assert_eq!(profile.listings.len(), 1);
     assert_eq!(profile.listings[0].id, good);
+    db.staff(Uuid::now_v7(), fees()).await?;
+    let quote = api.promotion_quote(owner, good).await?;
+    api.promote(owner, good, Uuid::now_v7(), quote).await?;
+    assert!(api.seller(owner).await?.listings[0].featured);
+    let mut disabled = api;
+    disabled.flags.promotions = false;
+    assert!(!disabled.seller(owner).await?.listings[0].featured);
     let api = db.api(
         View {
             hidden: true,

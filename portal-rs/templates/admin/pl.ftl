@@ -209,6 +209,7 @@ system-flag-oteryn-character-services-cancel-enabled = Pozwala anulować zaplano
 system-flag-oteryn-character-services-enabled = Udostępnia usługi związane z postaciami.
 system-flag-oteryn-character-services-exchange-enabled = Umożliwia wymianę postaci.
 system-flag-oteryn-character-services-projection-enabled = Umożliwia przyjmowanie aktualizacji danych usług postaci.
+system-flag-oteryn-character-namelock-rename-enabled = Umożliwia jedną bezpłatną zmianę zablokowanego imienia postaci.
 system-flag-oteryn-character-services-rename-enabled = Umożliwia zmianę nazwy postaci.
 system-flag-oteryn-character-services-schedule-enabled = Umożliwia zaplanowanie usunięcia postaci.
 system-flag-oteryn-collection-enabled = Udostępnia kolekcję gracza.

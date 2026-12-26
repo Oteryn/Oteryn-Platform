@@ -1729,7 +1729,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:694",
+          "source": "bin/oteryn-portal/src/game_routes.rs:709",
           "guard": {
             "kind": "mtls"
           },
@@ -1756,7 +1756,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:694",
+          "source": "bin/oteryn-portal/src/game_routes.rs:709",
           "guard": {
             "kind": "mtls"
           },
@@ -1783,7 +1783,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:694",
+          "source": "bin/oteryn-portal/src/game_routes.rs:709",
           "guard": {
             "kind": "mtls"
           },
@@ -2489,7 +2489,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:719",
+          "source": "bin/oteryn-portal/src/game_routes.rs:734",
           "guard": {
             "kind": "mtls"
           },
@@ -2533,7 +2533,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:719",
+          "source": "bin/oteryn-portal/src/game_routes.rs:734",
           "guard": {
             "kind": "mtls"
           },
@@ -2560,7 +2560,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:745",
+          "source": "bin/oteryn-portal/src/game_routes.rs:760",
           "guard": {
             "kind": "mtls"
           },
@@ -2587,7 +2587,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:719",
+          "source": "bin/oteryn-portal/src/game_routes.rs:734",
           "guard": {
             "kind": "mtls"
           },
@@ -2614,7 +2614,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:719",
+          "source": "bin/oteryn-portal/src/game_routes.rs:734",
           "guard": {
             "kind": "mtls"
           },
@@ -2769,7 +2769,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:746",
+          "source": "bin/oteryn-portal/src/game_routes.rs:761",
           "guard": {
             "kind": "mtls"
           },
@@ -22415,7 +22415,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:325",
+          "source": "crates/bazaar/src/moderation_web.rs:342",
           "guard": {
             "kind": "logged-in"
           }
@@ -22428,7 +22428,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:325",
+          "source": "crates/bazaar/src/moderation_web.rs:342",
           "guard": {
             "kind": "logged-in"
           },
@@ -22442,7 +22442,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:325",
+          "source": "crates/bazaar/src/moderation_web.rs:342",
           "guard": {
             "kind": "logged-in"
           }
@@ -22455,7 +22455,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:310",
+          "source": "crates/bazaar/src/moderation_web.rs:327",
           "guard": {
             "kind": "logged-in"
           }
@@ -22468,7 +22468,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:310",
+          "source": "crates/bazaar/src/moderation_web.rs:327",
           "guard": {
             "kind": "logged-in"
           },
@@ -22482,7 +22482,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:310",
+          "source": "crates/bazaar/src/moderation_web.rs:327",
           "guard": {
             "kind": "logged-in"
           }
@@ -24462,7 +24462,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:319",
+          "source": "crates/bazaar/src/moderation_web.rs:336",
           "guard": {
             "kind": "anonymous"
           }
@@ -24475,7 +24475,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:319",
+          "source": "crates/bazaar/src/moderation_web.rs:336",
           "guard": {
             "kind": "anonymous"
           },
@@ -25515,7 +25515,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/payments/src/account.rs:66",
+          "source": "crates/payments/src/account.rs:67",
           "guard": {
             "kind": "logged-in"
           }
@@ -25525,6 +25525,33 @@
     {
       "listener": "public",
       "path": "/{lang}/panel/payments/receipts/{id}",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/payments/src/account.rs:67",
+          "guard": {
+            "kind": "logged-in"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/panel/payments/statement",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/payments/src/account.rs:66",
+          "guard": {
+            "kind": "logged-in"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/panel/payments/statement",
       "method": "HEAD",
       "registrations": [
         {
@@ -26992,7 +27019,7 @@
           }
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:328",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:438",
           "guard": {
             "kind": "logged-in"
           }
@@ -27012,7 +27039,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:328",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:438",
           "guard": {
             "kind": "logged-in"
           },
@@ -27032,7 +27059,7 @@
           }
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:329",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:439",
           "guard": {
             "kind": "logged-in"
           }
@@ -27052,7 +27079,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:329",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:439",
           "guard": {
             "kind": "logged-in"
           },
@@ -27066,7 +27093,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:329",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:439",
           "guard": {
             "kind": "logged-in"
           }
@@ -27079,7 +27106,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:333",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:443",
           "guard": {
             "kind": "logged-in"
           }
@@ -27092,7 +27119,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:334",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:444",
           "guard": {
             "kind": "logged-in"
           }
@@ -27312,7 +27339,7 @@
           }
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:322",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:432",
           "guard": {
             "kind": "anonymous"
           }
@@ -27332,7 +27359,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:322",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:432",
           "guard": {
             "kind": "anonymous"
           },
@@ -27346,7 +27373,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:324",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:434",
           "guard": {
             "kind": "anonymous"
           }
@@ -27359,7 +27386,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:324",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:434",
           "guard": {
             "kind": "anonymous"
           },
@@ -27373,7 +27400,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:324",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:434",
           "guard": {
             "kind": "anonymous"
           }
@@ -27386,7 +27413,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:323",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:433",
           "guard": {
             "kind": "anonymous"
           },
@@ -27414,7 +27441,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:323",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:433",
           "guard": {
             "kind": "anonymous"
           },
@@ -27466,7 +27493,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:330",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:440",
           "guard": {
             "kind": "logged-in"
           },
@@ -27494,7 +27521,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:330",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:440",
           "guard": {
             "kind": "logged-in"
           },
@@ -27590,7 +27617,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:332",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:442",
           "guard": {
             "kind": "anonymous"
           },
@@ -27604,7 +27631,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:332",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:442",
           "guard": {
             "kind": "anonymous"
           },
@@ -27652,7 +27679,7 @@
           }
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:331",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:441",
           "guard": {
             "kind": "anonymous"
           }
@@ -27672,7 +27699,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:331",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:441",
           "guard": {
             "kind": "anonymous"
           },

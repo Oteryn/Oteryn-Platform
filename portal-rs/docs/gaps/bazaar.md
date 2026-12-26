@@ -11,11 +11,11 @@
 | [BAZAAR-07](#bazaar-07) | Wanted listings and seller response deposits | blocker-for-launch | L | Game | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:356` |
 | [BAZAAR-08](#bazaar-08) | Buy now before the first accepted bid | important | L | Game + owner (standalone character fixed price) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:354` |
 | [BAZAAR-09](#bazaar-09) | Ad renewal and retirement of dead item paths | important | M | Owner | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:355` |
-| [BAZAAR-10](#bazaar-10) | Auction duration begins in draft and elapsed auctions can appear active | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:354` |
+| [BAZAAR-10](#bazaar-10) | Implemented · Full duration from publication | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:354` |
 | [BAZAAR-11](#bazaar-11) | Gold bid feedback and destination | important | M | Game (reason mapping) | `portal-rs/crates/bazaar/src/game/runtime/mod.rs:487` |
 | [BAZAAR-12](#bazaar-12) | Deposit quote and seller receipt | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:50` |
 | [BAZAAR-13](#bazaar-13) | Deposit treatment on never-published Game-refused drafts | important | M | Owner | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:50` |
-| [BAZAAR-14](#bazaar-14) | Payment and annulment self-service | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57` |
+| [BAZAAR-14](#bazaar-14) | Implemented · Winner payment and return details | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57` |
 | [BAZAAR-15](#bazaar-15) | Seller proceeds and commission breakdown | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:379` |
 | [BAZAAR-16](#bazaar-16) | Custody reconciliation work queue and escalation | blocker-for-launch | L | Game + owner | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:351` |
 | [BAZAAR-17](#bazaar-17) | Unused internal fallback and stale integration documentation | important | S | Owner (retirement) | `portal-rs/crates/internal-api/src/bazaar.rs:1` |
@@ -24,18 +24,18 @@
 | [BAZAAR-20](#bazaar-20) | Populated optional Character snapshot sections are unsupported | important | M | Game (populated signed fixtures) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:406` |
 | [BAZAAR-21](#bazaar-21) | Player-facing asset and destination selection | important | L | Game (item selection provenance) | `portal-rs/crates/bazaar/src/game/runtime/browser.rs:47` |
 | [BAZAAR-22](#bazaar-22) | Character cards and item details lack useful presentation | important | M | Game (catalogue metadata) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:403` |
-| [BAZAAR-23](#bazaar-23) | Misleading controls and opaque refusal states | important | M | No | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:362` |
+| [BAZAAR-23](#bazaar-23) | Implemented · Auction controls and refusal guidance | important | M | No | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:362` |
 | [BAZAAR-24](#bazaar-24) | My bids, private proxy position and receipts | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:400` |
 | [BAZAAR-25](#bazaar-25) | Discovery facets, tabs and search capacity | important | L | Game (missing facets) + owner (rare-name policy) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:388` |
 | [BAZAAR-26](#bazaar-26) | Completed auctions and market statistics | important | L | Owner (public publication policy) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:400` |
-| [BAZAAR-27](#bazaar-27) | Unit price and market deviation warnings | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:360` |
+| [BAZAAR-27](#bazaar-27) | Implemented · Item unit prices and price warnings | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:360` |
 | [BAZAAR-28](#bazaar-28) | Seller profiles and listing reports use unavailable adapters | important | M | Owner (public seller identity choice) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:418` |
 | [BAZAAR-29](#bazaar-29) | Paid promotion has no configured ledger or catalogue placement | nice-to-have | M | Owner | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:440` |
 | [BAZAAR-30](#bazaar-30) | Staff catalogue and reversible item policy | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:242` |
 | [BAZAAR-31](#bazaar-31) | Staff cannot lift a reversible hold or decline invalidation | important | M | Owner (permission policy) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:242` |
-| [BAZAAR-32](#bazaar-32) | Payment and annulment notice worker is unregistered | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57` |
+| [BAZAAR-32](#bazaar-32) | Implemented · Payment and annulment notices | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57` |
 | [BAZAAR-33](#bazaar-33) | Auction and offer notification delivery channels | important | L | Game (native client) + owner (preferences) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:432` |
-| [BAZAAR-34](#bazaar-34) | Bazaar sales never populate character statistics | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:456` |
+| [BAZAAR-34](#bazaar-34) | Implemented · Character sale statistics | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:456` |
 | [BAZAAR-35](#bazaar-35) | Hireling loot and bound minigame reward tradeability coverage | important | M | Game | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:566` |
 | [BAZAAR-36](#bazaar-36) | Historical · Reversal migrations cannot be applied together on clean PostgreSQL | blocker-for-launch | M | Owner (merged migration remediation) | [portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:3](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L3)  · [Current folded migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9) |
 | [BAZAAR-37](#bazaar-37) | Browser create and owner resume qualification | important | M | No | `portal-rs/crates/bazaar/src/game/runtime/browser.rs:936` |
@@ -47,7 +47,7 @@
 | [BAZAAR-43](#bazaar-43) | Participant support, reconciliation receipts and export | nice-to-have | M | Owner (retention and export fields) | `portal-rs/crates/bazaar/src/history/mod.rs:24` |
 | [BAZAAR-44](#bazaar-44) | Scoped bid proof does not check the submitting browser session | blocker-for-launch | M | No | DONE 8692e4a65123e0abc971649dbab8241d841beced · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:1196` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:442` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:527` · `portal-rs/crates/bazaar/src/game/coin_ports.rs:71` · `portal-rs/crates/bazaar/src/game/listing_deposit_tests.rs:1533` · `portal-rs/crates/bazaar/src/game/listing_deposit_tests.rs:1545` · `portal-rs/crates/bazaar/src/game/listing_deposit_tests.rs:1565` · `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:84` |
 | [BAZAAR-45](#bazaar-45) | Authoritative seller selection before fresh listing debit and issuance | important | M | Game (item preflight) | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:353` |
-| [BAZAAR-46](#bazaar-46) | Unsold expiry and cancellation share the terminal label | important | S | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:383` |
+| [BAZAAR-46](#bazaar-46) | Implemented · Unsold expiry and cancellation labels | important | S | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:383` |
 | [BAZAAR-47](#bazaar-47) | Global command capacity can impede independent progress | important | M | Owner (capacity policy) | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:90` |
 | [BAZAAR-48](#bazaar-48) | Stored scoped authorization can be bypassed by changing the rollout flag | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:55` |
 | [BAZAAR-49](#bazaar-49) | Buyer delivery destination cannot be corrected before item handoff | nice-to-have | M | Game + owner | `portal-rs/crates/bazaar/src/game/runtime/mod.rs:500` |
@@ -133,11 +133,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-10
 
-**Auction duration begins in draft and elapsed auctions can appear active.** The chosen duration starts before Game custody is ready. The worker can activate after the deadline or publish a shorter auction than selected. The main catalogue/detail path checks state and custody without checking elapsed time. Discovery independently excludes elapsed rows.
-
-**Evidence** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:354,371,920` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:348–363` · `portal-rs/crates/bazaar/src/game/runtime/worker.rs:403–463` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:311–319,617–621,1135–1153`
-
-**Implementation** Set initial close from verified activation, or explicitly expire delayed drafts under the accepted time rule. Unify public active/closed eligibility and preserve deadlines and anti-sniping extensions on already published auctions. Own portal-rs/crates/bazaar/src/game/runtime/mod.rs, portal-rs/crates/bazaar/src/game/runtime/worker.rs, portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/lifecycle.rs and additive schema.
+**Implemented.** The worker reads the chosen days from the saved auction request. The draft becomes active and receives its deadline in one update after custody and seller checks. Retries preserve live deadlines and bid extensions. The catalogue filters elapsed rows before pagination and the detail page rechecks the clock under the listing lock.
 
 ### BAZAAR-11
 
@@ -165,11 +161,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-14
 
-**Payment and annulment self-service.** The winner sees applied reserve, excess release, deadline, amount due and Wallet payment. The page has no top-up return path, private forfeiture/refund receipt, failure reason or annulment return/unlock progress. The read model reduces funding failure and reversal to a boolean. A failed window can hide the buyer's details, and a failed close before window creation has no buyer in the account page query.
-
-**Evidence** `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57–60,91,101` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:289–302,320–327,383–400,1135–1151` · `portal-rs/crates/bazaar/src/game/runtime/funding.rs:423–449,488–505` · `portal-rs/templates/bazaar/auction_payment.html:1–22`
-
-**Implementation** Provide a Wallet/top-up return path with explicit pay confirmation. Read the durable failure/annulment reason and project party-specific dates, forfeit, release, refund and return/unlock progress. Distinguish a failed sale from buyer nonpayment. Own portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/game/runtime/funding.rs, portal-rs/templates/bazaar/auction_payment.html and portal-rs/e2e/bazaar/funding.spec.mjs.
+**Implemented.** The winner can open the shop in a separate tab when enabled and return to confirm payment. Private cards show the payment deadline, reserve loss or release and return progress, including failures before a payment window opened. Sellers see their deposit disposition. The worker still controls all money movements.
 
 ### BAZAAR-15
 
@@ -237,11 +229,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-23
 
-**Misleading controls and opaque refusal states.** Detail displays Resume and Cancel on most noncompleted seller states including bid auctions where cancellation is refused. Resume only replaces a session hash. Anonymous visitors get a bid form on active detail. Many inputs, policy refusals and Game blockers map to the same generic label, with draft, compensation and stale evidence often presented alike.
-
-**Evidence** `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:362,366` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:47,176–210,277–282,383–398,913–934` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:670–745` · `portal-rs/crates/bazaar/src/game/runtime/worker.rs:281–335`
-
-**Implementation** Project action eligibility from the same rules as mutations, offer sign-in or step-up guidance and render localized, safe refusal codes and next actions. Distinguish market state from custody and use neutral private/public copy as applicable. Own portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/game/runtime/mod.rs, portal-rs/crates/bazaar/src/game/runtime/worker.rs and runtime Fluent catalogs.
+**Implemented.** The listing page offers sign-in and identity confirmation, hides unavailable bidding controls and explains refused actions in English and Polish. Seller controls and cancellation use the same deadline check. The page translates known game refusals without displaying internal codes.
 
 ### BAZAAR-24
 
@@ -269,11 +257,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-27
 
-**Unit price and market deviation warnings.** Live auction data stores total clearing price and quantity. The UI displays the two separately and does not show the unit rate or apply the existing generic ±25% warning against a matching per-definition market price.
-
-**Evidence** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:360–364,445,920` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:355–362,403–404` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:47,351–356,392–398` · `portal-rs/crates/bazaar/src/stats.rs:184–201` · `portal-rs/crates/bazaar/src/history/prices.sql:1–9`
-
-**Implementation** Define total-to-unit normalization and rounding, show total and unit at quote, bid and detail, and share sufficiently sampled medians without substituting unrelated price buckets. Own portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/stats.rs, portal-rs/crates/bazaar/src/history/ and portal-rs/templates/bazaar.
+**Implemented.** Published item cards, discovery and the bidding detail show the current price per item. A warning requires a deviation greater than 25% from the median of shared sales for the same world, currency, definition and revision, with at least five sellers and five buyers.
 
 ### BAZAAR-28
 
@@ -309,11 +293,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-32
 
-**Payment and annulment notice worker is unregistered.** The notify crate already builds portal/email due, reminder, forfeit and deposit refund notices. Its README requires periodic scheduling. The binary registers PortalNotices and Bazaar reconciliation but never schedules money_events::Worker. Turning on the documented flag cannot start the scanner. Search used rg -n 'money_events::Worker|notify.money-events|money_events::' portal-rs.
-
-**Evidence** `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57,91` · `portal-rs/docs/FLAG_BOUNDARY.md:90` · `portal-rs/crates/notify/src/money_events.rs:1–46` · `portal-rs/crates/notify/src/money_events.sql:4–30` · `portal-rs/crates/notify/README.md:57–73` · `portal-rs/bin/oteryn-portal/src/worker.rs:590–596`
-
-**Implementation** Register the scanner with the shared queue and test the enabled and disabled worker using a real stored payment window and refund. Exclude advancement failures or reversals from live due reminders, and verify notices expire or suppress after payment. Own portal-rs/bin/oteryn-portal/src/worker.rs, portal-rs/crates/notify/src/money_events.sql, portal-rs/crates/notify/src/money_events_tests.rs and the flag inventory.
+**Implemented.** The periodic worker is registered when OTERYN_NOTIFY_MONEY_EVENTS=true. Payment notices check the payment window during scanning and again before email delivery.
 
 ### BAZAAR-33
 
@@ -325,11 +305,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-34
 
-**Bazaar sales never populate character statistics.** Character statistics and rankings read bazaar_sale events, and tests seed them via source_event. The production worker uses that function for deaths. Bazaar updates the sale and listing without sending a sale event in either currency. Search used rg -n 'source_event\\(|bazaar_sale' portal-rs/crates/stats portal-rs/crates/bazaar portal-rs/bin.
-
-**Evidence** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:456–466,825` · `portal-rs/crates/stats/src/store.rs:171–195` · `portal-rs/crates/stats/src/worker.rs:250–276` · `portal-rs/crates/stats/src/rankings.rs:283` · `portal-rs/crates/bazaar/src/game/runtime/worker.rs:572–580` · `portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs:473–488`
-
-**Implementation** Emit one privacy-filtered character sale event per verified settlement at the agreed unlock boundary. Reuse the stats ingest and privacy readers and cover both currencies, replay and withdrawn visibility. Own portal-rs/crates/bazaar/src/lifecycle.rs, portal-rs/crates/bazaar/src/game/runtime/worker.rs, portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs and portal-rs/crates/stats/src/worker.rs.
+**Implemented.** An audited, committed buyer unlock on a completed character sale records one bazaar_sale event for the listing. Gold and coin sales feed the existing visibility-filtered statistics readers.
 
 ### BAZAAR-35
 
@@ -423,11 +399,7 @@ The migration fold resolved this fresh database failure. [Current folded migrati
 
 ### BAZAAR-46
 
-**Unsold expiry and cancellation share the terminal label.** The runtime handles safe return for unsold expiry and explicit owner cancel, but both coin close branches call return_unsold and eventually write Cancelled. The Gold path similarly calls the same return workflow. Account UI cannot distinguish a natural no-bid close from voluntary cancellation or identify an unsold auction for a success-rate calculation.
-
-**Evidence** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:383–384` · `portal-rs/crates/bazaar/src/game/runtime/worker.rs:465–469,978–995,1165–1183` · `portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs:320–333` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:47,383–400`
-
-**Implementation** Record and display the initiating close reason while keeping proof-based return and deposit dispositions. Classify historical states conservatively and test natural expiry, voluntary cancel and Game refusal separately in both currencies. Own portal-rs/crates/bazaar/src/game/runtime/worker.rs, portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs, portal-rs/crates/bazaar/src/lifecycle.rs, portal-rs/crates/bazaar/src/game/runtime/browser.rs and an additive reason field if needed.
+**Implemented.** The runtime records an unbid expiry or an explicit cancellation on the listing’s custody record for both currencies. Bazaar listing cards distinguish those outcomes after confirmed return. Older returns of unknown origin keep a neutral label. The separate activity feed and export still use the underlying custody state.
 
 ### BAZAAR-47
 

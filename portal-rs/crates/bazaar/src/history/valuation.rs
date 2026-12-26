@@ -47,6 +47,16 @@ pub(super) struct Cohort {
 }
 
 impl Cohort {
+    pub(super) fn query(&self) -> String {
+        format!(
+            "&valuation_world={}&valuation_vocation={}&valuation_band={}&valuation_currency={}",
+            self.world,
+            self.vocation,
+            self.band,
+            self.currency()
+        )
+    }
+
     pub(super) fn currency(&self) -> &'static str {
         match self.currency {
             Currency::Coins => "coins",

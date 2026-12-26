@@ -36,14 +36,14 @@ test('Bazaar seller lists and safely cancels an item after an unfunded bidder is
   test.setTimeout(300_000);
   const lang = info.project.metadata.locale;
   const l = lang === 'pl' ? {
-    title: 'Bazar', own: 'Twoje aukcje', sell: 'Wystaw na sprzedaż',
+    title: 'Bazar', each: 'za sztukę', own: 'Twoje aukcje', sell: 'Wystaw na sprzedaż',
     coins: 'Coiny', gold: 'Złoto', item: 'Przedmiot', active: 'Aukcja otwarta',
-    bid: 'Złóż ofertę', resume: 'Wznów z aktualnym uprawnieniem',
+    bid: 'Złóż ofertę', resume: 'Potwierdź szkic ponownie',
     cancel: 'Poproś o bezpieczny zwrot', cancelled: 'Anulowano po potwierdzonym bezpiecznym zwrocie',
   } : {
-    title: 'Bazaar', own: 'Your listings', sell: 'List for sale',
+    title: 'Bazaar', each: 'each', own: 'Your listings', sell: 'List for sale',
     coins: 'Coins', gold: 'Gold', item: 'Item', active: 'Open for bids',
-    bid: 'Place bid', resume: 'Resume with current authorization',
+    bid: 'Place bid', resume: 'Confirm this draft again',
     cancel: 'Request safe return', cancelled: 'Cancelled after verified safe return',
   };
   const buyerContext = await browser.newContext({ ...info.project.use });
@@ -81,7 +81,7 @@ test('Bazaar seller lists and safely cancels an item after an unfunded bidder is
     }, { timeout: 45_000 }).toBe(state);
     await waitState('active');
     await expect(card.getByText(l.active, { exact: true })).toBeVisible();
-    await expect(card.getByText(`${l.item} · 10000 ${l.coins}`, { exact: true })).toBeVisible();
+    await expect(card.getByText(`${l.item} · 10000 ${l.coins} · 10000 ${l.coins} ${l.each}`, { exact: true })).toBeVisible();
 
     await buyerPage.goto(`${path}/items/${id}`);
     const bid = buyerPage.locator('main form[action$="/bids"]');

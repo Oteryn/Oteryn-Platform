@@ -357,6 +357,23 @@ async fn settled_item_quote_counts_fractional_gold_lots_within_utc_consent_windo
         store::settled_item_quote(&mut tx, world, "item:ruby", "rev-2").await?,
         None
     );
+    let quoted = boundary_listing.ok_or("missing item listing")?;
+    for (price, currency, expected) in [
+        (62, crate::Currency::Gold, false),
+        (63, crate::Currency::Gold, true),
+        (37, crate::Currency::Gold, true),
+        (38, crate::Currency::Gold, false),
+        (63, crate::Currency::Coins, false),
+    ] {
+        let (quantity, warning): (i64, bool) =
+            sqlx::query_as(include_str!("../game/runtime/item_price.sql"))
+                .bind(quoted)
+                .bind(i64::from(price))
+                .bind(currency)
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!((quantity, warning), (100, expected));
+    }
     sqlx::query("UPDATE bazaar_history_shares SET buyer_at=NULL WHERE listing=$1")
         .bind(boundary_listing.ok_or("missing lower-bound settlement")?)
         .execute(&mut *tx)
@@ -440,6 +457,25 @@ fn character_valuation_history_renders_insufficient_sample() -> Result<(), askam
     let body = page.render()?;
     assert!(body.contains("data-character-valuation-insufficient"));
     assert!(!body.contains("data-character-valuation>"));
+    Ok(())
+}
+
+#[test]
+fn history_links_keep_filters_and_valuation() -> Result<(), Box<dyn std::error::Error>> {
+    let world = Uuid::now_v7();
+    let search = serde_urlencoded::from_str::<Search>(&format!(
+        "currency=gold&page=1&valuation_world={world}&valuation_vocation=4&valuation_currency=coins&valuation_band=106"
+    ))?;
+    for page in [0, 2] {
+        let link = search.page_url(page, search.cohort()?.as_ref());
+        let next: Search = serde_urlencoded::from_str(&link[1..])?;
+        assert_eq!(next.page, page);
+        assert_eq!(next.filters.currency, "gold");
+        assert_eq!(next.valuation_world, Some(world));
+        assert_eq!(next.valuation_vocation, Some(4));
+        assert_eq!(next.valuation_band, Some(106));
+        assert_eq!(next.valuation_currency.as_deref(), Some("coins"));
+    }
     Ok(())
 }
 
@@ -574,13 +610,13 @@ async fn character_valuation_db_currency_and_daily_cache() -> Result<(), Box<dyn
                 .execute(&pool)
                 .await?;
         }
-        // Put the captured fixture in the closed UTC window, including the late insert.
+        // Facts can arrive after the settlement window closes.
         let facts = sqlx::query(
             "UPDATE bazaar_character_sale_facts SET recorded_at=$2 WHERE listing_id=$1
              AND world_id=$3 AND vocation=4 AND level=100",
         )
         .bind(listing)
-        .bind(at)
+        .bind(end)
         .bind(world)
         .execute(&pool)
         .await?;
@@ -592,6 +628,17 @@ async fn character_valuation_db_currency_and_daily_cache() -> Result<(), Box<dyn
                 Some(vec!["150".into(), "130".into(), "180".into()])
             );
             assert_eq!(valuation::daily(&pool, &gold, day).await?, None);
+            let prices: Vec<i64> = sqlx::query_scalar(include_str!("valuation.sql"))
+                .bind(world)
+                .bind(4_i16)
+                .bind(100)
+                .bind(100)
+                .bind("gold")
+                .bind(start)
+                .bind(end)
+                .fetch_all(&pool)
+                .await?;
+            assert_eq!(prices, vec![5000]);
         }
     }
     assert_eq!(

@@ -81,7 +81,7 @@ test('Game refusal stays closed: no listing activation, transfer or credit',asyn
  const lang=info.project.metadata.locale,page=await sellerContext.newPage();
  try{
   const {id,asset}=await list(page,lang,'item',true);
-  await expect.poll(async()=>{await page.reload();return await page.locator('main').innerText();},{timeout:30000,intervals:[1000]}).toContain(lang==='pl'?'Gra odrzuciła':'Game authority refused');
+  await expect.poll(async()=>{await page.reload();return await page.locator('main').innerText();},{timeout:30000,intervals:[1000]}).toContain(lang==='pl'?'Wybierz postać lub przedmiot, które można sprzedać.':'Choose a character or item that can be traded.');
   const db=pool();try{
    // A refused item deposit closes the draft (crates/bazaar refused_item_deposit_closes_draft).
    expect((await db.query('SELECT state::text FROM bazaar_listings WHERE id=$1',[id])).rows[0].state).toBe('cancelled');

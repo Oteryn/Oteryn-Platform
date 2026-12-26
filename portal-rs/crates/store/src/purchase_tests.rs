@@ -2362,18 +2362,35 @@ async fn package_credit_and_provider_reversal_history() {
     // A paid Bazaar featuring debit is the player's own spend, not a staff one.
     let promotion = Uuid::now_v7();
     sqlx::query(
-        "WITH operation AS (
+        "WITH listing AS (
+             INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+             VALUES(uuidv7(),$2,'character','auction','coins',10,false,'active',now()+interval '1 day')
+             RETURNING id,owner
+         ), fee AS (
+             INSERT INTO bazaar_fee_revisions(id,actor,coin_bps,gold_bps,listing_fee,promotion_price,reason)
+             VALUES(uuidv7(),$3,1000,250,0,1,'Featuring price for history') RETURNING id,promotion_price
+         )
+         INSERT INTO bazaar_promotions(id,listing_id,owner,fee_revision,amount)
+         SELECT $1,listing.id,listing.owner,fee.id,fee.promotion_price FROM listing CROSS JOIN fee",
+    )
+    .bind(promotion)
+    .bind(seller)
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let debit = "WITH operation AS (
              INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
              VALUES($1,'adjustment',$2,-1,$1,'bazaar-promotion') RETURNING id
          )
          INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
-         SELECT uuidv7(),id,$2,-1,0 FROM operation",
-    )
-    .bind(promotion)
-    .bind(seller)
-    .execute(&db.pool)
-    .await
-    .unwrap();
+         SELECT uuidv7(),id,$2,-1,0 FROM operation";
+    sqlx::query(debit)
+        .bind(promotion)
+        .bind(seller)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let after = db
         .service(settings())
         .read(&read_request(true, &seller.to_string(), "0", 32), true)
@@ -2398,6 +2415,23 @@ async fn package_credit_and_provider_reversal_history() {
             .filter(|kind| **kind == "OPERATOR_ADJUSTMENT")
             .count()
     );
+
+    // The same debit without a corresponding purchase is an operator adjustment.
+    sqlx::query(debit)
+        .bind(Uuid::now_v7())
+        .bind(seller)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let history = db
+        .service(settings())
+        .read(&read_request(true, &seller.to_string(), "0", 32), true)
+        .await
+        .unwrap();
+    let history = value(&history);
+    let entries = array(&history, "entries");
+    assert_eq!(string(&entries[0], "kind"), "OPERATOR_ADJUSTMENT");
+    assert_eq!(string(&entries[1], "kind"), "OTHER");
 
     let seller = Uuid::now_v7();
     db.account(&seller.to_string(), "active").await;

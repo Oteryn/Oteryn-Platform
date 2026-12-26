@@ -80,6 +80,8 @@ async function start() {
  env.PORTAL_GAME_RESTORE_NOTICE_ENABLED='false';
  // The catalogue push needs publisher settings and refuses startup next to the pinned catalogue file used here.
  env.OTERYN_WORLD_CATALOG_PUSH_ENABLED='false';
+ // Name-lock rename needs character services and signed staff control before startup.
+ env.OTERYN_CHARACTER_NAMELOCK_RENAME_ENABLED=process.env.OTERYN_CHARACTER_NAMELOCK_RENAME_ENABLED ?? 'false';
  // Turnstile needs real site and secret keys and has its own profile (account-flows/start.sh).
  env.OTERYN_TURNSTILE_ENABLED='false';
  // The default browser suite exercises legacy coin routes with the legacy Game

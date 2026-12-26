@@ -470,7 +470,20 @@ impl Authority {
             .bind(e.event_id).bind(e.transaction_id).bind(e.ordinal as i32).bind(e.count as i32).bind(e.operation_id).bind(self.fence.recovery_generation.to_string()).bind(peer).bind(raw).bind(Sha256::digest(raw).to_vec()).bind(semantics).execute(&mut **db).await?;
         super::delivery_work::mark_operation(db, e.operation_id).await?;
         // Cache no-effect only after exact receipt and audit verification.
-        self.retained(db, e.operation_id).await?;
+        if let Some((intent, receipt)) = self.retained(db, e.operation_id).await?
+            && intent.command == super::Command::Unlock
+            && receipt.committed
+        {
+            let facts = receipt.value.get("result_data").ok_or(Error::Invalid)?;
+            sqlx::query("INSERT INTO stats_character_events(character_ref, day, kind, event_key, details)
+                SELECT $2, (completed_at AT TIME ZONE 'UTC')::date, 'bazaar_sale', id::text, '{}'::jsonb
+                FROM bazaar_history_settled WHERE id=$1 AND kind='character' AND buyer=$3
+                ON CONFLICT (character_ref,kind,event_key) DO NOTHING")
+                .bind(id(text(&intent.value,"listing_id")?)?)
+                .bind(id(text(facts,"character_id")?)?)
+                .bind(id(text(facts,"current_account_id")?)?)
+                .execute(&mut **db).await?;
+        }
         Ok(ReceiptResult::Stored)
     }
 }

@@ -2359,12 +2359,17 @@ impl BrowserFixture {
     pub(super) async fn new() -> Self {
         Self::deposited_item(true).await
     }
-    pub(super) async fn seed_unwatched_listings(&self, listing: Uuid) -> Result<(), sqlx::Error> {
+    pub(super) async fn seed_unwatched_listings(
+        &self,
+        listing: Uuid,
+        count: i32,
+        earlier_seconds: i32,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "WITH listings AS (
                  INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
-                 SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at,state
-                 FROM bazaar_listings CROSS JOIN generate_series(1,10000) WHERE id=$1
+                 SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at-make_interval(secs=>$3::int),state
+                 FROM bazaar_listings CROSS JOIN generate_series(1,$2) WHERE id=$1
                  RETURNING id
              ) INSERT INTO bazaar_authority_assets
                  (listing_id,request_id,world_id,seller_character_id,asset_id,
@@ -2373,7 +2378,7 @@ impl BrowserFixture {
                     a.session_hash,a.quantity,true,a.input_binding
              FROM listings l CROSS JOIN bazaar_authority_assets a WHERE a.listing_id=$1",
         )
-        .bind(listing)
+        .bind(listing).bind(count).bind(earlier_seconds)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2766,6 +2771,45 @@ async fn postgres_browser_typed_bans_unknown_states_and_lifted_expired_bids() {
     );
 }
 #[tokio::test]
+async fn postgres_owner_items_without_assets_render_without_unit_prices() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = BrowserFixture::new().await;
+    let owner = uid("11");
+    let cookie = character_sale_session(&db, owner).await;
+    let app = db.runtime.browser_router();
+    let listings: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         SELECT uuidv7(),$1,'item','auction','coins',123,false,state,now()+interval '1 day'
+         FROM unnest(enum_range(NULL::bazaar_state)) AS states(state)
+         RETURNING id",
+    )
+    .bind(owner)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let (status, html) = character_sale_get(&app, "/en/account/bazaar".into(), &cookie).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(html.contains("10000 Coins each"));
+    let (_, public) = db.get("/en/bazaar").await;
+    assert!(!listings.is_empty());
+    for listing in listings {
+        let marker = format!(r#"data-listing="{listing}""#);
+        let card = html
+            .split_once(&marker)
+            .unwrap()
+            .1
+            .split_once("</article>")
+            .unwrap()
+            .0;
+        assert!(card.contains("123 Coins"));
+        assert!(!card.contains(" each"));
+        assert!(!card.contains("differs by more than 25%"));
+        assert!(!public.contains(&marker));
+    }
+    db.end().await;
+}
+
+#[tokio::test]
 async fn postgres_browser_approved_item_attributes_quantity_and_deadline() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let started = std::time::Instant::now();
@@ -2779,6 +2823,8 @@ async fn postgres_browser_approved_item_attributes_quantity_and_deadline() {
         assert!(body.contains("fixture-sword"));
         assert!(body.contains("<dt>Tier</dt><dd>2</dd>"));
         assert!(body.contains("<dt>Quantity</dt><dd>1</dd>"));
+        assert!(body.contains("10000 Coins · 10000 Coins each"));
+        assert!(!body.contains("differs by more than 25%"));
         assert!(body.contains("Deadline:"));
     }
     db.end().await;
@@ -3765,6 +3811,7 @@ async fn postgres_cancelled_character_unlock_retries_both_currencies() {
                 .unwrap()
                 .contains(&uid("30"))
         );
+        assert_sale_count(&db, 0).await;
         // An audit conflict revokes completion and puts the listing back in cleanup.
         let mut tx = db.pool.begin().await.unwrap();
         super::authority::register_writer(&mut tx).await.unwrap();
@@ -4377,8 +4424,8 @@ async fn assert_character_settlement_panels(db: &BrowserFixture) {
     let seller = character_sale_session(db, uid("11")).await;
     let buyer = character_sale_session(db, uid("13")).await;
     for (lang, pending) in [
-        ("en", "Waiting for verified Game authority evidence."),
-        ("pl", "Oczekiwanie na potwierdzone dane z gry."),
+        ("en", "Waiting for the game to confirm delivery."),
+        ("pl", "Czekamy na potwierdzenie dostawy z gry."),
     ] {
         let detail = format!("/{lang}/bazaar/{}", uid("30"));
         for (path, cookie) in [
@@ -4455,13 +4502,13 @@ async fn assert_unsold_character_pages(db: &BrowserFixture, cancelled: bool) {
         (
             "en",
             "Bidding closed. The result is pending.",
-            "Cancelled after verified safe return",
+            "Auction ended without bids. Returned to the seller.",
             "Cancelled",
         ),
         (
             "pl",
             "Licytacja zakończona. Wynik jest w trakcie ustalania.",
-            "Anulowano po potwierdzonym bezpiecznym zwrocie",
+            "Aukcja zakończyła się bez ofert. Zwrot do sprzedającego potwierdzony.",
             "Anulowana",
         ),
     ] {
@@ -4545,6 +4592,12 @@ async fn postgres_legacy_expired_unsold_return_bind_retries_and_closes_both_curr
     let listing = uid("30");
     for currency in ["coins", "gold"] {
         let db = unsold_character_fixture(currency).await;
+        assert!(matches!(
+            db.runtime
+                .control(uid("11"), [1; 32], listing, Uuid::now_v7(), "cancel")
+                .await,
+            Err(Error::Denied)
+        ));
         db.runtime.clean().await.unwrap();
         let first = newest_intent(&db, listing, Command::Bind).await;
         assert_eq!(
@@ -6792,7 +6845,29 @@ async fn postgres_cached_character_gold_payout_expiry_retries_after_delivery() {
     assert_completed_gold_payout_exports(&db).await;
     assert_completed_gold_payout_panels(&db, false).await;
 
-    let unlock = newest_intent(&db, uid("30"), Command::Unlock).await;
+    assert_sale_count(&db, 0).await;
+    verify_buyer_unlock(&db).await;
+    assert_sale_count(&db, 1).await;
+    worker.tick().await.unwrap();
+    assert_completed_gold_payout_panels(&db, true).await;
+    db.end().await;
+}
+
+async fn assert_sale_count(db: &BrowserFixture, expected: i64) {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM stats_character_events
+        WHERE kind='bazaar_sale' AND character_ref=$1 AND event_key=$2 AND details='{}'::jsonb",
+    )
+    .bind(uid("31"))
+    .bind(uid("30").to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, expected);
+}
+
+async fn verify_buyer_unlock(db: &BrowserFixture) {
+    let unlock = newest_intent(db, uid("30"), Command::Unlock).await;
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
     let revision = number(&unlock.value, "expected_lock_revision").unwrap() + 1;
@@ -6802,10 +6877,46 @@ async fn postgres_cached_character_gold_payout_expiry_retries_after_delivery() {
         text(&unlock.value, "lock_id").unwrap(),
         uid("13")
     );
-    committed_fact(authority, &mut tx, &unlock, &data, now).await;
+    committed_fact(db.runtime.authority(), &mut tx, &unlock, &data, now).await;
+    let operation = id(text(&unlock.value, "operation_id").unwrap()).unwrap();
+    let envelope: Vec<u8> = sqlx::query_scalar(
+        "SELECT envelope_semantics FROM bazaar_authority_decisions WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
-    worker.tick().await.unwrap();
-    assert_completed_gold_payout_panels(&db, true).await;
+    let replay = || async {
+        let mut tx = db.pool.begin().await.unwrap();
+        let authority = db.runtime.authority();
+        let result = authority
+            .ingest_decision(
+                &mut tx,
+                &authority.config.projection_authority,
+                &envelope,
+                now,
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        result
+    };
+    assert_eq!(
+        tokio::join!(replay(), replay()),
+        (ReceiptResult::Duplicate, ReceiptResult::Duplicate)
+    );
+}
+
+#[tokio::test]
+async fn verified_coin_sale_records_one_event() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = delivered_character_sale("coins").await;
+    db.runtime.tick().await.unwrap();
+    assert_sale_count(&db, 0).await;
+    verify_buyer_unlock(&db).await;
+    db.runtime.tick().await.unwrap();
+    assert_sale_count(&db, 1).await;
     db.end().await;
 }
 

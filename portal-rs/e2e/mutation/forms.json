@@ -2155,7 +2155,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/auction_payment.html:30",
+      "source": "templates/bazaar/auction_payment.html:36",
       "ordinal": 1,
       "action": "{% if payment.scoped %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/control{% endif %}",
       "actionVariants": [
@@ -2249,7 +2249,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/discovery.html:96",
+      "source": "templates/bazaar/discovery.html:97",
       "ordinal": 1,
       "action": "{{ current_url }}",
       "actionVariants": [],
@@ -3706,7 +3706,7 @@
       ]
     },
     {
-      "source": "templates/services/manage.html:62",
+      "source": "templates/services/manage.html:63",
       "ordinal": 1,
       "action": "/{{ lang }}/account/characters/{{ character }}/services",
       "actionVariants": [],
@@ -3714,6 +3714,7 @@
         "_csrf",
         "request_id",
         "action",
+        "namelock",
         "confirmed_name",
         "confirmed_revision",
         "accepted_price",
@@ -3729,7 +3730,7 @@
       ]
     },
     {
-      "source": "templates/services/manage.html:85",
+      "source": "templates/services/manage.html:87",
       "ordinal": 1,
       "action": "/{{ lang }}/account/characters/{{ character }}/services",
       "actionVariants": [],
@@ -3751,7 +3752,7 @@
       ]
     },
     {
-      "source": "templates/services/manage.html:105",
+      "source": "templates/services/manage.html:107",
       "ordinal": 1,
       "action": "/{{ lang }}/account/characters/{{ character }}/services",
       "actionVariants": [],
@@ -5141,7 +5142,7 @@
       ]
     },
     {
-      "source": "crates/bazaar/src/game/runtime/browser.rs:68",
+      "source": "crates/bazaar/src/game/runtime/browser.rs:164",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/sell",
       "actionVariants": [],
@@ -5198,7 +5199,7 @@
       ]
     },
     {
-      "source": "crates/bazaar/src/game/runtime/browser.rs:68",
+      "source": "crates/bazaar/src/game/runtime/browser.rs:164",
       "ordinal": 2,
       "action": "/{{ lang }}/account/bazaar/{{ card.id }}/control",
       "actionVariants": [],
@@ -5219,7 +5220,7 @@
       ]
     },
     {
-      "source": "crates/bazaar/src/game/runtime/browser.rs:68",
+      "source": "crates/bazaar/src/game/runtime/browser.rs:164",
       "ordinal": 3,
       "action": "{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}",
       "actionVariants": [
@@ -5241,7 +5242,7 @@
       ]
     },
     {
-      "source": "crates/bazaar/src/moderation_web.rs:410",
+      "source": "crates/bazaar/src/moderation_web.rs:427",
       "ordinal": 1,
       "action": "",
       "actionVariants": [
@@ -5480,7 +5481,7 @@
       ]
     },
     {
-      "source": "crates/payments/templates/coin/checkout.html:22",
+      "source": "crates/payments/templates/coin/checkout.html:23",
       "ordinal": 1,
       "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
       "actionVariants": [
@@ -5500,7 +5501,7 @@
       ]
     },
     {
-      "source": "crates/payments/templates/coin/checkout.html:30",
+      "source": "crates/payments/templates/coin/checkout.html:31",
       "ordinal": 1,
       "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
       "actionVariants": [
@@ -5520,7 +5521,7 @@
       ]
     },
     {
-      "source": "crates/payments/templates/coin/checkout.html:35",
+      "source": "crates/payments/templates/coin/checkout.html:36",
       "ordinal": 1,
       "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
       "actionVariants": [
@@ -5540,7 +5541,7 @@
       ]
     },
     {
-      "source": "crates/payments/templates/coin/checkout.html:43",
+      "source": "crates/payments/templates/coin/checkout.html:44",
       "ordinal": 1,
       "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
       "actionVariants": [
@@ -5560,7 +5561,7 @@
       ]
     },
     {
-      "source": "crates/payments/templates/coin/checkout.html:50",
+      "source": "crates/payments/templates/coin/checkout.html:51",
       "ordinal": 1,
       "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
       "actionVariants": [
@@ -7729,7 +7730,7 @@
           "handler": "create::"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:329",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:439",
           "handler": "create"
         }
       ]
@@ -7743,7 +7744,7 @@
           "handler": "bid::"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:333",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:443",
           "handler": "bid"
         }
       ]
@@ -7753,7 +7754,7 @@
       "route": "/{lang}/account/bazaar/{listing}/control",
       "sources": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:334",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:444",
           "handler": "control"
         }
       ]
@@ -7763,7 +7764,7 @@
       "route": "/{lang}/account/bazaar/{listing}/promote",
       "sources": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:325",
+          "source": "crates/bazaar/src/moderation_web.rs:342",
           "handler": "promote::"
         }
       ]
@@ -7773,7 +7774,7 @@
       "route": "/{lang}/account/bazaar/{listing}/report",
       "sources": [
         {
-          "source": "crates/bazaar/src/moderation_web.rs:310",
+          "source": "crates/bazaar/src/moderation_web.rs:327",
           "handler": "report::"
         }
       ]
@@ -8365,7 +8366,7 @@
       "route": "/{lang}/bazaar/discovery",
       "sources": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:324",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:434",
           "handler": "set_preference"
         }
       ]

@@ -959,6 +959,7 @@ async fn record_result(
             "SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)",
         ).bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
         if outcome == "ordinary_result" && duplicate {
+            store::project_retained_namelock(&mut tx, &request).await?;
             tx.commit().await?;
             return Ok(Json(json!({"status":"recorded"})));
         }
@@ -1039,6 +1040,7 @@ async fn record_result(
         )
         .await?
     {
+        store::project_retained_namelock(&mut tx, &request).await?;
         tx.commit().await?;
         return Ok(Json(json!({"status":"recorded"})));
     }
@@ -1089,6 +1091,16 @@ async fn record_result(
                 store::Error::Conflict if delivery.is_some() => dispatch_conflict(),
                 error => error.into(),
             })?;
+    }
+    if phase2 {
+        store::project_namelock(
+            &mut tx,
+            &request,
+            status,
+            &e.result.0,
+            e.game_ledger_id.as_deref(),
+        )
+        .await?;
     }
     if let Some(row) = bare_delivery.as_ref().or(delivery.as_ref())
         && row.outcome.is_none()
@@ -1386,6 +1398,17 @@ async fn rollups(
 #[cfg(test)]
 #[path = "http_tests.rs"]
 pub(super) mod tests;
+
+pub fn namelock_ready() -> Result<bool, Box<dyn std::error::Error>> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    Ok(store::Config::from_env().enabled
+        && store::Phase2Allowlist::from_env()?
+            .operation("staff.namelock", 1)
+            .is_some()
+        && configured_bindings()?.iter().any(|binding| {
+            !binding.allowed_worlds.is_empty() && binding.current_result_key(now).is_some()
+        }))
+}
 
 /// Startup configuration contains public identities and public verification keys only.
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {

@@ -80,9 +80,10 @@ impl Search {
         Ok(Some(selection))
     }
 
-    fn page_url(&self, page: u16) -> String {
+    fn page_url(&self, page: u16, cohort: Option<&valuation::Cohort>) -> String {
         let query = serde_urlencoded::to_string(&self.filters).unwrap_or_default();
-        format!("?{query}&page={page}")
+        let valuation = cohort.map(valuation::Cohort::query).unwrap_or_default();
+        format!("?{query}{valuation}&page={page}")
     }
 }
 
@@ -327,11 +328,11 @@ async fn load(
         sales.sort_by_key(|sale| sale.id != ids[0]);
     } else {
         if sales.len() > PAGE_SIZE && search.page < MAX_PAGE {
-            page.next = Some(search.page_url(search.page + 1));
+            page.next = Some(search.page_url(search.page + 1, cohort.as_ref()));
         }
         sales.truncate(PAGE_SIZE);
         if search.page > 0 {
-            page.previous = Some(search.page_url(search.page - 1));
+            page.previous = Some(search.page_url(search.page - 1, cohort.as_ref()));
         }
     }
     if !page.own {

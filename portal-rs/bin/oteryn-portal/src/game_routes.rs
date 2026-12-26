@@ -303,6 +303,21 @@ impl Configuration {
         Ok(Self { values, registry })
     }
 
+    pub fn namelock_ready(&self) -> bool {
+        let owner = services::configured();
+        let projection = receipt_settings(
+            &self.values,
+            self.identities_valid(),
+            qualified_configured_environment(&self.values),
+            owner.command_authority.clone(),
+        );
+        owner.namelock_ready(&projection)
+            && self
+                .registry
+                .as_ref()
+                .is_ok_and(|bindings| has_groups(bindings, &[services::PROJECTION_GROUP]))
+    }
+
     pub fn identities_valid(&self) -> bool {
         self.registry.is_ok()
     }

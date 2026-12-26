@@ -242,7 +242,7 @@ impl Runtime {
             return Ok(());
         }
         let row = sqlx::query(
-            "SELECT session_hash,cancel_requested,refusal_code FROM bazaar_authority_assets WHERE listing_id=$1",
+            "SELECT session_hash,cancel_requested,refusal_code,input_binding FROM bazaar_authority_assets WHERE listing_id=$1",
         )
         .bind(id)
         .fetch_one(&mut *tx)
@@ -417,10 +417,15 @@ impl Runtime {
         }
         match l.state {
             State::Draft => {
-                let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-                    .fetch_one(&mut *tx)
-                    .await?;
-                let cancelling = cancelling || l.ends_at <= now;
+                let binding: &str = row.try_get("input_binding")?;
+                let selection = binding.trim_start().starts_with('{');
+                // Preserve the original expiry rule for rows without a saved auction request.
+                let cancelling = cancelling
+                    || (!selection
+                        && sqlx::query_scalar::<_, bool>("SELECT $1<=clock_timestamp()")
+                            .bind(l.ends_at)
+                            .fetch_one(&mut *tx)
+                            .await?);
                 if cancelling
                     && self
                         .authority()
@@ -473,10 +478,19 @@ impl Runtime {
                 if !state.allows_listing() {
                     return Err(Error::Denied);
                 }
-                crate::lifecycle::write_listing(
+                // The immutable create request also covers drafts queued before this worker.
+                let change = if selection {
+                    let request: NewAuction =
+                        serde_json::from_str(binding).map_err(|_| Error::Invalid)?;
+                    crate::lifecycle::ListingChange::Publish(request.duration_days)
+                } else {
+                    crate::lifecycle::ListingChange::StateOnly
+                };
+                crate::lifecycle::write_listing_with(
                     &mut tx,
                     id,
                     crate::lifecycle::Event::Listing(State::Active),
+                    change,
                 )
                 .await
                 .map_err(core_error)?;
@@ -1082,6 +1096,19 @@ impl Runtime {
     ) -> Result<(), Error> {
         if l.leader.is_some() {
             return Err(Error::Denied);
+        }
+        if l.state == State::Active && l.form == Form::Auction {
+            sqlx::query(
+                "UPDATE bazaar_authority_assets SET close_reason='unsold'
+                 WHERE listing_id=$1 AND close_reason IS NULL AND NOT cancel_requested
+                   AND refusal_code IS NULL AND $2<=clock_timestamp()
+                   AND NOT EXISTS (SELECT FROM bazaar_funding_reversals WHERE listing_id=$1)
+                   AND NOT EXISTS (SELECT FROM bazaar_bids WHERE listing_id=$1)",
+            )
+            .bind(l.id)
+            .bind(l.ends_at)
+            .execute(&mut **tx)
+            .await?;
         }
         self.stage_return(tx, l).await?;
         if self

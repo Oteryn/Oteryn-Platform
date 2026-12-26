@@ -18,6 +18,7 @@ const copy = {
     available: 'Available coins',
     reserved: 'Reserved coins',
     due: 'Amount due',
+    lost: 'Reserve lost',
     coins: 'Coins',
     deadline: 'Payment deadline (UTC)',
     awaiting: 'Awaiting payment',
@@ -29,6 +30,7 @@ const copy = {
     available: 'Dostępne coiny',
     reserved: 'Zarezerwowane coiny',
     due: 'Kwota do zapłaty',
+    lost: 'Utracona rezerwa',
     coins: 'Coiny',
     deadline: 'Termin płatności (UTC)',
     awaiting: 'Oczekuje na płatność',
@@ -200,6 +202,7 @@ fundingTest('an unfunded winner sees the remainder and deadline and pays from th
   const card = await listingState(buyer, lot, 'awaiting_payment');
   await expect(card.getByRole('status')).toHaveText(copy[lang].awaiting);
   await expect(value(card, copy[lang].due)).toHaveText(`${startPrice - reserve} ${copy[lang].coins}`);
+  await expect(card.locator(`a[href="/${lang}/shop/coins"]`)).toHaveAttribute('target', '_blank');
   const time = value(card, copy[lang].deadline).locator('time');
   await expect(time).toBeVisible();
   const rendered = await time.getAttribute('datetime');
@@ -240,6 +243,9 @@ fundingTest('nonpayment annuls the auction, forfeits the reserve and refunds the
   await listingState(buyer, chargedLot, 'awaiting_payment');
   const card = await listingState(buyer, chargedLot, 'annulled');
   await expect(card.getByRole('status')).toHaveText(copy[lang].annulled);
+  await expect(value(card, copy[lang].lost)).toHaveText(`${reserve} ${copy[lang].coins}`);
+  expect((await seller.page.goto(chargedLot.url)).status()).toBe(200);
+  await expect(value(seller.page, copy[lang].lost)).toHaveCount(0);
   await expect(card.locator('button[value=pay]')).toHaveCount(0);
 
   const rows = await query(

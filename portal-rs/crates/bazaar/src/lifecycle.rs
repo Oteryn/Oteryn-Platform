@@ -417,6 +417,7 @@ pub(crate) async fn write_listing(
 }
 
 pub(crate) enum ListingChange {
+    Publish(u8),
     StateOnly,
     Match {
         buyer: Uuid,
@@ -447,6 +448,16 @@ pub(crate) async fn write_listing_with(
         | Err(_) => return Err(Error::IllegalTransition),
     };
     let updated = match change {
+        ListingChange::Publish(days) => {
+            if old != State::Draft || next != State::Active || !(1..=14).contains(&days) {
+                return Err(Error::InvalidInput);
+            }
+            sqlx::query(
+                "UPDATE bazaar_listings SET state=$2,updated_at=t.at,
+                    ends_at=t.at+$4*interval '24 hours'
+                 FROM (SELECT clock_timestamp() AS at) t WHERE id=$1 AND state=$3",
+            ).bind(id).bind(next).bind(old).bind(f64::from(days)).execute(&mut *db).await?
+        }
         ListingChange::StateOnly => sqlx::query(
             "UPDATE bazaar_listings SET state=$2,updated_at=clock_timestamp() WHERE id=$1 AND state=$3",
         ).bind(id).bind(next).bind(old).execute(&mut *db).await?,

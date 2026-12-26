@@ -13,6 +13,7 @@ struct Fixture {
     owner: Uuid,
     world: Uuid,
     character: Uuid,
+    namelock_ledger: bool,
     /// Whether the agent names the ledger entry of a placement.
     ledger: std::sync::atomic::AtomicBool,
 }
@@ -139,6 +140,7 @@ impl Fixture {
             owner,
             world,
             character,
+            namelock_ledger: false,
             ledger: true.into(),
         };
         fixture.refresh().await?;
@@ -234,11 +236,12 @@ impl Fixture {
         // Game worked inside the execution window, however late the receipt is.
         let completed =
             OffsetDateTime::now_utc().min(request.expires_at - Duration::milliseconds(1));
-        // Only a placement has to name the Game ledger.
-        let ledger = (request.operation == catalog::PLACEMENT && error.is_null())
-            .then(|| self.ledger.load(std::sync::atomic::Ordering::SeqCst))
-            .filter(|named| *named)
-            .map(|_| "ledger-1");
+        let ledger = ((request.operation == catalog::PLACEMENT
+            || (request.operation == "staff.namelock" && self.namelock_ledger))
+            && error.is_null())
+        .then(|| self.ledger.load(std::sync::atomic::Ordering::SeqCst))
+        .filter(|named| *named)
+        .map(|_| "ledger-1");
         let receipt = crate::control_http::tests::sign_envelope(json!({
             "request_id": id, "admin_operation_id": request.admin_operation_id,
             "status": status, "error": error, "result": result,
@@ -1054,5 +1057,69 @@ async fn staff_commands_stay_disabled_and_unlisted_by_default() -> TestResult {
         assert!(definitions().all(|listed| listed.name != op.name));
         assert!(all_definitions().any(|listed| listed.name == op.name));
     }
+    Ok(())
+}
+
+#[test]
+fn namelock_result_requires_applied_bound_success() {
+    let params = json!({"sanction_id":Uuid::now_v7(),"sanction_revision":2});
+    let mut result = params.clone();
+    result["enforcement"] = json!("applied");
+    let valid =
+        |value: &Value| result_schema::valid_operation_result("staff.namelock", 1, &params, value);
+    assert!(valid(&result));
+    result["enforcement"] = json!("pending");
+    assert!(!valid(&result));
+    result["enforcement"] = json!("applied");
+    result["sanction_revision"] = json!(1);
+    assert!(!valid(&result));
+}
+
+#[tokio::test]
+async fn postgres_namelock_live_and_replayed_results_converge() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let mut f = Fixture::open().await?;
+    f.namelock_ledger = true;
+    let requester = f.staff(61).await?;
+    let id = f
+        .preview(requester, "staff.namelock", &ban(Expiry::Permanent))
+        .await?;
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    f.claim(id).await?;
+    assert_ne!(f.receipt(id, "pending").await?, 200);
+    let count = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM character_namelocks WHERE character_id=$1",
+        )
+        .bind(f.character)
+    };
+    assert_eq!(count().fetch_one(&f.db.pool).await?, 0);
+    assert_eq!(f.receipt(id, "applied").await?, 200);
+    let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+    let result = f.store.results(id, 1).await?.pop().ok_or(Error::NotFound)?;
+    let mut tx = f.db.pool.begin().await?;
+    crate::control::store::project_namelock(
+        &mut tx,
+        &request,
+        Status::Succeeded,
+        &result.payload["result"],
+        result.game_ledger_id.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(count().fetch_one(&f.db.pool).await?, 1);
+
+    // A success recorded before the projection existed reaches it on replay.
+    sqlx::query("DELETE FROM character_namelocks WHERE character_id=$1")
+        .bind(f.character)
+        .execute(&f.db.pool)
+        .await?;
+    for _ in 0..2 {
+        let mut tx = f.db.pool.begin().await?;
+        crate::control::store::project_retained_namelock(&mut tx, &request).await?;
+        tx.commit().await?;
+        assert_eq!(count().fetch_one(&f.db.pool).await?, 1);
+    }
+    f.db.close().await;
     Ok(())
 }

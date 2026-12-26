@@ -610,6 +610,8 @@ mod flag_boundary {
 
     fn enable_route_profile(command: &mut Command, tls: &Path) -> TestResult {
         command.envs(FLAGS.iter().map(|flag| (*flag, "true")));
+        // This route profile uses an unsigned agent and cannot issue lock-funded renames.
+        command.env("OTERYN_CHARACTER_NAMELOCK_RENAME_ENABLED", "false");
         // Turnstile alters existing form submissions and has its own browser profile.
         command.env("OTERYN_TURNSTILE_ENABLED", "false");
         // Operation authorization also mounts the shop router. Capture its route
@@ -2052,6 +2054,7 @@ mod flag_boundary {
         "OTERYN_CHARACTER_COMMAND_CREATE_ENABLED",
         "OTERYN_CHARACTER_CREATE_VOCATIONLESS_ENABLED",
         "OTERYN_CHARACTER_CREATE_WEB_ENABLED",
+        "OTERYN_CHARACTER_NAMELOCK_RENAME_ENABLED",
         "OTERYN_CHARACTER_PROFILES_ENABLED",
         "OTERYN_CHARACTER_SERVICES_CANCEL_ENABLED",
         "OTERYN_CHARACTER_SERVICES_ENABLED",

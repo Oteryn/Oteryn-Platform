@@ -3151,7 +3151,16 @@ pub(super) mod cutover_tests {
             TestProvider::new(&[9; 32])?,
             Arc::new(Host(db.pool.clone())),
         ));
-        let app = crate::coin_http::router(db.pool.clone(), Some(service.clone()));
+        let app = crate::coin_http::router_with_account(
+            db.pool.clone(),
+            Some(service.clone()),
+            crate::account::panel_router(db.pool.clone(), None),
+        );
+        let payment_page = |cookie: &str| {
+            Request::get("/en/panel/payments")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+        };
         let path = format!("{}?lang=pl", crate::coin::checkout_path(order.order_id));
         let post = |action: &str, cookie: &str, csrf: &str| {
             Request::post(&path)
@@ -3178,6 +3187,18 @@ pub(super) mod cutover_tests {
         assert_eq!(response.status(), StatusCode::OK);
         let html = String::from_utf8(to_bytes(response.into_body(), 8192).await?.to_vec())?;
         assert!(html.contains("value=\"retry_credit\""));
+        assert!(html.contains("Dodanie monet zostało wstrzymane"));
+        let history = app.clone().oneshot(payment_page(&owner)?).await?;
+        assert_eq!(history.status(), StatusCode::OK);
+        let text = String::from_utf8(to_bytes(history.into_body(), 16384).await?.to_vec())?;
+        assert!(text.contains("Paid") && text.contains("Coins are on hold"));
+        assert!(text.contains(&format!(
+            "{}?lang=en",
+            crate::coin::checkout_path(order.order_id)
+        )));
+        let other_page = app.clone().oneshot(payment_page(&stranger)?).await?;
+        let text = String::from_utf8(to_bytes(other_page.into_body(), 16384).await?.to_vec())?;
+        assert!(!text.contains("Coins are on hold"));
         assert!(html.contains("Ponów dodawanie monet"));
 
         ledger
@@ -3226,6 +3247,9 @@ pub(super) mod cutover_tests {
             service.balance(payer).await?.total_coins,
             oteryn_wallet::MAX_BALANCE - 100
         );
+        let history = app.clone().oneshot(payment_page(&owner)?).await?;
+        let text = String::from_utf8(to_bytes(history.into_body(), 16384).await?.to_vec())?;
+        assert!(text.contains("Coins added") && !text.contains("Coins are on hold"));
         db.close().await
     }
 
@@ -4655,6 +4679,24 @@ pub(super) mod cutover_tests {
         assert_eq!(oteryn_wallet::outstanding_debt(&mut tx, db.payer).await?, 0);
         assert_eq!(ledger.balance_in(&mut tx, db.payer).await?.available, 0);
         tx.commit().await?;
+        let debit_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM coin_purchase_reversals WHERE order_id=$1")
+                .bind(order.order_id)
+                .fetch_one(&db.pool)
+                .await?;
+        let names =
+            oteryn_store::web::history_view::adjustments(&db.pool, db.payer, &[debit_id]).await?;
+        assert_eq!(
+            names.get(&debit_id).map(String::as_str),
+            Some("payment_reversal")
+        );
+        let page = ledger
+            .history(db.payer, oteryn_wallet::HistoryPage::default())
+            .await?;
+        assert!(
+            page.iter()
+                .any(|e| e.kind == "debt_settlement" && e.available_delta == -60)
+        );
         db.close().await
     }
     #[tokio::test]

@@ -59,6 +59,17 @@ impl Worker {
             .await?;
         let mut queued = 0;
         for (id, kind, account, recipient, language, listing, amount, deadline) in events {
+            let payment_listing = listing.filter(|_| {
+                matches!(
+                    kind.as_str(),
+                    "auction-payment-due" | "auction-payment-reminder"
+                )
+            });
+            if let Some(listing) = payment_listing
+                && !payment_open(&mut tx, listing, as_of).await?
+            {
+                continue;
+            }
             let locale = if language == "pl" {
                 Locale::Pl
             } else {
@@ -82,8 +93,8 @@ impl Worker {
             // The mail row is the durable event claim. Only the transaction that
             // inserts it can write the notice and queue SMTP for this recipient.
             let inserted = outbox::query(
-                "INSERT INTO email_outbox (id,account_id,category,recipient,subject,text_body,html_body)
-                 VALUES ($1,$2,'security',$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING",
+                "INSERT INTO email_outbox (id,account_id,category,recipient,subject,text_body,html_body,bazaar_payment_listing)
+                 VALUES ($1,$2,'security',$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING",
             )
             .bind(id)
             .bind(account)
@@ -91,6 +102,7 @@ impl Worker {
             .bind(&rendered.subject)
             .bind(&rendered.text)
             .bind(&rendered.html)
+            .bind(payment_listing)
             .execute(&mut *tx)
             .await?;
             if inserted.rows_affected() == 0 {
@@ -132,4 +144,39 @@ impl Cleanup for Worker {
                 .map_err(|_| "money event notification scan failed".into())
         })
     }
+}
+
+pub(crate) async fn payment_delivery(pool: &PgPool, mail: Uuid) -> Result<bool> {
+    // A payment may cross dispatch. Release the connection before contacting SMTP.
+    Ok(outbox::query_scalar(
+        "SELECT m.bazaar_payment_listing IS NULL OR EXISTS (
+            SELECT FROM bazaar_open_payment_windows p
+            WHERE p.listing_id=m.bazaar_payment_listing
+              AND p.ends_at<=statement_timestamp() AND statement_timestamp()<p.deadline
+         ) FROM email_outbox m WHERE m.id=$1",
+    )
+    .bind(mail)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn payment_open(
+    tx: &mut outbox::Transaction<'_, outbox::Postgres>,
+    listing: Uuid,
+    as_of: Option<OffsetDateTime>,
+) -> Result<bool> {
+    // Serialize the scanner’s notification inserts with payment.
+    outbox::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
+        .bind(listing)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(outbox::query_scalar(
+        "SELECT EXISTS(SELECT FROM bazaar_open_payment_windows
+        WHERE listing_id=$1 AND COALESCE($2,statement_timestamp()) >= ends_at
+          AND COALESCE($2,statement_timestamp()) < deadline)",
+    )
+    .bind(listing)
+    .bind(as_of)
+    .fetch_one(&mut **tx)
+    .await?)
 }

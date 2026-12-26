@@ -41,6 +41,7 @@
 {% for character in characters %}
 <li class="op-panel op-stack">
 <h3>{% if let Some(url) = character.profile %}<a href="{{ url }}">{{ character.name }}</a>{% else %}{{ character.name }}{% endif %}</h3>
+{% if let Some(message) = character.lock_message %}<p>{{ message }}</p>{% endif %}
 {% if character.main %}<span data-main-character>{{ main_label }}</span>{% endif %}
 {% for link in character.links %}
 <a href="{{ link.url }}">{{ link.label }}</a>
