@@ -271,6 +271,7 @@ fn router_with_signer(
         ));
     }
     let routes = routes
+        .route("/{lang}/closure-receipt", get(closure_receipt))
         .with_state(Services {
             limiter: RateLimiter::new(pool.clone()),
             pool,
@@ -840,6 +841,65 @@ async fn deletion_page(
         return Err(StatusCode::NOT_FOUND);
     }
     Ok((closure, intake_enabled))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptLookup {
+    code: String,
+}
+
+#[derive(Template)]
+#[template(
+    path = "account/lifecycle/receipt.html",
+    config = "../../templates/account/lifecycle/askama.toml"
+)]
+struct ReceiptPage {
+    lang: &'static str,
+    title: String,
+    message: String,
+}
+
+async fn closure_receipt(
+    State(st): State<Services>,
+    Extension(l): Extension<Language>,
+    supplied: Option<Extension<RateLimiter>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Query(query): Query<ReceiptLookup>,
+) -> Result<Response, StatusCode> {
+    let limiter = supplied.map(|v| v.0).unwrap_or_else(|| st.limiter.clone());
+    if let Err(r) = rate(
+        &limiter,
+        &headers,
+        peer,
+        None,
+        l,
+        NamedPolicy::IdentityEmailToken,
+        Some(&query.code),
+    )
+    .await
+    {
+        return Ok(*r);
+    }
+    let receipt = termination::receipts::read(&st.pool, &query.code)
+        .await
+        .map_err(failure)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut response = oteryn_web::render(&ReceiptPage {
+        lang: l.code(),
+        title: text(l, "receipt-title"),
+        message: receipt.message(l.code()).map_err(failure)?,
+    });
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    Ok(response)
 }
 
 async fn deletion(
@@ -2137,6 +2197,41 @@ mod deletion_tests {
         .fetch_one(pool)
         .await?;
         assert_eq!(work_count, 1);
+        let code = "a".repeat(64);
+        sqlx::query(
+            "UPDATE email_outbox m SET delivered_at=now(),closure_receipt_hash=$2
+                     FROM account_termination_events e WHERE m.id=e.id AND m.account_id=$1",
+        )
+        .bind(account)
+        .bind(Sha256::digest(code.as_bytes()).to_vec())
+        .execute(pool)
+        .await?;
+        let receipt_app = router(pool.clone(), test_game_terminations(pool)?, false, false)
+            .layer(Extension(Language::En))
+            .layer(Extension(ConnectInfo(peer)));
+        for (lookup, expected) in [
+            ("bad".to_owned(), StatusCode::UNPROCESSABLE_ENTITY),
+            ("b".repeat(64), StatusCode::NOT_FOUND),
+            (code.clone(), StatusCode::OK),
+            (code, StatusCode::OK),
+        ] {
+            let response = receipt_app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/en/closure-receipt?code={lookup}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+            if expected.is_success() {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+                let body =
+                    String::from_utf8(to_bytes(response.into_body(), 16384).await?.to_vec())?;
+                assert!(body.contains("We scheduled your account for closure."));
+                assert!(!body.contains("closure@example.test"));
+            }
+        }
         assert!(
             sqlx::query_scalar::<_, bool>(
                 "SELECT cancelled_at IS NOT NULL FROM account_email_changes WHERE account_id=$1",

@@ -1471,3 +1471,57 @@ async fn postgres_export_includes_only_owner_backup_history_and_recovery_retry_c
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }
+
+#[test]
+fn owner_export_projection_keys_are_unique() {
+    let mut keys = std::collections::HashSet::new();
+    for &(table, query) in records::RECORDS {
+        assert!(keys.insert(table), "{table}");
+        assert!(query.contains("$1"), "{table}");
+        assert!(!query.contains("closure_receipt_hash"), "{table}");
+    }
+}
+
+#[tokio::test]
+async fn postgres_export_private_receipts_and_auction_windows_are_owner_scoped() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (owner, token) = journal_owner(&pool, "owner", 'a').await?;
+    let (other, _) = journal_owner(&pool, "other", 'b').await?;
+    for id in [owner, other] {
+        sqlx::query("INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+                     VALUES($1,uuidv7(),'item','auction','coins',50,false,'active',now())")
+            .bind(id).execute(&pool).await?;
+        sqlx::query("INSERT INTO bazaar_auction_payment_windows(listing_id,buyer,reservation,price,original_reserve,deadline,forfeit_key)
+                     VALUES($1,$1,uuidv7(),50,10,now()+interval '1 day',uuidv7())")
+            .bind(id).execute(&pool).await?;
+        sqlx::query("INSERT INTO atlas_removed_marker_receipts VALUES($1,uuidv7(),$1,sha256($1::uuid::text::bytea))")
+            .bind(id).execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO tickets(account_id,request_key,category,subject,priority)
+            VALUES($1,uuidv7(),'account','Account','high')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    }
+    let data = ordinary_browser_export(&pool, &token).await?;
+    let markers = data["atlas_removed_marker_receipts"]
+        .as_array()
+        .ok_or("markers")?;
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["marker_id"], owner.to_string());
+    assert!(markers[0].get("request_digest").is_none());
+    assert_eq!(data["tickets"][0]["priority"], "high");
+    assert_eq!(data["tickets"].as_array().map(Vec::len), Some(1));
+    for section in [
+        "bazaar_auction_payment_windows",
+        "bazaar_open_payment_windows",
+    ] {
+        assert_eq!(data[section].as_array().map(Vec::len), Some(1));
+        assert_eq!(data[section][0]["listing_id"], owner.to_string());
+        assert!(data[section][0].get("forfeit_key").is_none());
+    }
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}

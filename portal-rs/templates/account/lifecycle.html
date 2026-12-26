@@ -2,7 +2,7 @@
 {% let game_message = closure.as_ref().and_then(oteryn_identity::termination::status::ClosureStatus::game_message) %}
 {# A committed restoration that intake already allows does not hide the request. #}{% let restoration_blocks_intake = game_message.unwrap_or_default() == "restoration-pending" && !request_enabled %}
 {% if delete %}
-  {% include "account/lifecycle/status.html" %}
+  {% include "account/lifecycle/status.html" %}<p>{{ self.text("receipt-notice") }}</p>
   {% if !restoration_blocks_intake %}
     {% if request_enabled %}<p>{{ self.text("explanation") }}</p>
     {% else if !pending %}<p role="status">{{ self.text("closure-request-unavailable") }}</p>{% endif %}
