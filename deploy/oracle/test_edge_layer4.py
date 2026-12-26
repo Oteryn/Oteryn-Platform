@@ -371,6 +371,7 @@ class Passthrough(unittest.TestCase):
     def test_the_native_name_is_relayed_raw_except_for_certificate_challenges(self):
         # The certificate is the upstream's own one, so the edge did not terminate TLS.
         context = ssl.create_default_context(cafile=str(self.cert))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.check_hostname = False
         for alpn in (['http/1.1'], ['h2', 'http/1.1'], []):
             with self.subTest(alpn=alpn), self.connect('site2.oteryn.test', alpn, context) as tls:
