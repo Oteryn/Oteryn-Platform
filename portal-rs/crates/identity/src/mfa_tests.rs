@@ -973,3 +973,73 @@ fn device_names_trim_and_reject_hidden_or_long_text() {
         assert!(device_label(invalid).is_none());
     }
 }
+
+#[tokio::test]
+async fn postgres_browser_password_upgrade_binds_challenge_and_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    for (email, enrolled) in [
+        ("challenge-upgrade@example.test", true),
+        ("session-upgrade@example.test", false),
+    ] {
+        let id = account(&db.pool, email).await?;
+        let codes = if enrolled {
+            ready(&mfa, id).await?
+        } else {
+            Vec::new()
+        };
+        let old = password::PasswordConfig {
+            memory_kib: 8192,
+            iterations: 1,
+            parallelism: 1,
+        }
+        .hash("test password")?;
+        sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+            .bind(id)
+            .bind(&old)
+            .execute(&db.pool)
+            .await?;
+        let stored = || {
+            sqlx::query_scalar::<_, String>("SELECT password_hash FROM accounts WHERE id=$1")
+                .bind(id)
+                .fetch_one(&db.pool)
+        };
+        assert!(
+            mfa.browser_login(credentials(email, "wrong"), None, None)
+                .await?
+                .is_none()
+        );
+        assert_eq!(stored().await?, old);
+        let login = mfa
+            .browser_login(credentials(email, "test password"), None, None)
+            .await?
+            .ok_or("login")?;
+        let hash = stored().await?;
+        assert!(!password::needs_rehash(&hash));
+        assert!(password::verify("test password", &hash));
+        match login {
+            Login::Challenge(challenge) => {
+                assert!(enrolled);
+                assert_eq!(mfa.pending_account(&challenge.token).await?, Some(id));
+                let (a, b) = tokio::join!(
+                    mfa.complete(&challenge.token, &codes[0], false),
+                    mfa.complete(&challenge.token, &codes[0], false)
+                );
+                assert_ne!(a?.is_some(), b?.is_some());
+            }
+            Login::Password(session) => {
+                assert!(!enrolled);
+                assert!(session.current(&mfa).await?);
+                assert!(
+                    mfa.browser_login(credentials(email, "test password"), None, Some(id))
+                        .await?
+                        .is_none()
+                );
+            }
+        }
+    }
+    db.close().await
+}

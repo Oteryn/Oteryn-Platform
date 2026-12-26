@@ -187,7 +187,7 @@ test('security notices use the account language and a used MFA recovery code rej
   await login(page, other, account);
   const device = await securityMail(page, account.email, lang, 'device');
   expect(device.headers.has('list-unsubscribe')).toBe(false);
-  expect(/https?:\/\/|\b[a-f0-9]{64}\b/.test(device.text), 'device notice has no link or token').toBe(false);
+  expect(device.text.match(/https?:\/\/\S+|\b[a-f0-9]{64}\b/g), 'only the localized sessions link, without a token').toEqual([new URL(`/${lang}/account/sessions`, process.env.OTERYN_PUBLIC_ORIGIN || page.url()).href]);
   await page.goto(`/${other}/account/sudo`);
   await submit(page, 'main form', { current_password: account.password });
   await page.goto(`/${other}/password/change`);

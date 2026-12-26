@@ -1664,3 +1664,53 @@ async fn staff_cancelled_legacy_reset_can_be_resent_in_both_locales() -> TestRes
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_reset_email_budget_spans_sources_and_locales() -> TestResult {
+    let Some(db) = db::Database::open().await? else {
+        return Ok(());
+    };
+    sqlx::query("CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql AS 'SELECT instant FROM audit_rate_clock'").execute(&db.pool).await?;
+    let password = "a long reset password";
+    let digest = oteryn_identity::breach::sha1_hex(password);
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&digest[..5]).execute(&db.pool).await?;
+    for n in 1..=12 {
+        let app = test_router(
+            db.pool.clone(),
+            Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?),
+            SessionLayer::new(db.pool.clone()),
+            Enabled(false),
+        )
+        .layer(Extension(ConnectInfo(SocketAddr::from((
+            [192, 0, 2, n],
+            1234,
+        )))));
+        let (path, email) = if n % 2 == 0 {
+            ("/pl/reset-password", "%20PERSON%40example.test%20")
+        } else {
+            ("/en/reset-password", "person%40example.test")
+        };
+        let (cookie, html) = reissue_browser(&app, path).await?;
+        let csrf = reissue_field(&html, "_csrf")?;
+        let email = if n == 12 {
+            "another%40example.test"
+        } else {
+            email
+        };
+        let token = "1".repeat(64);
+        let body = format!(
+            "_csrf={csrf}&email={email}&token={token}&password={password}&password_confirmation={password}"
+        );
+        let response = app.oneshot(post(path, &cookie, body)).await?;
+        assert_eq!(
+            response.status(),
+            if n == 11 {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::FOUND
+            }
+        );
+    }
+    db.close().await
+}

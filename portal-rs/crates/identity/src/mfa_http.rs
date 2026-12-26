@@ -19,7 +19,7 @@ use oteryn_admin::rbac::{SessionProof, durable_session_in};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
-    mfa::{Authenticated, ManagementAction, ManagementResult, Mfa},
+    mfa::{Authenticated, Login, ManagementAction, ManagementResult, Mfa},
     mutation_actor::MutationActor,
     navigation::SudoReturn,
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
@@ -228,6 +228,9 @@ fn compose_with_snapshot(
         .route_layer(axum::middleware::from_fn_with_state(
             (sessions, panel),
             mfa_session,
+        ))
+        .layer(axum::middleware::from_fn(
+            oteryn_identity::sessions::alert_browser,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
         .with_state(context);
@@ -1274,8 +1277,14 @@ async fn login(
             return Ok(error.response(language, false));
         }
     };
-    let challenge = match context.mfa.begin_login_for(&input, actor.as_ref()).await {
-        Ok(challenge) => challenge,
+    let (challenge, authorization) = match context
+        .mfa
+        .browser_login(input, actor.as_ref(), step_up)
+        .await
+    {
+        Ok(Some(Login::Challenge(challenge))) => (Some(challenge), None),
+        Ok(Some(Login::Password(session))) => (None, Some(session)),
+        Ok(None) => (None, None),
         Err(error) => {
             limiter.release_unanswered_login(charge, &error).await;
             record_password_submission(&pool, source, None).await?;
@@ -1371,14 +1380,6 @@ async fn login(
     if step_up.is_some() {
         return refusal(language, &session, &retry).await;
     }
-    let authorization = match context.mfa.password_session(input).await {
-        Ok(authorization) => authorization,
-        Err(error) => {
-            limiter.release_unanswered_login(charge, &error).await;
-            record_password_submission(&pool, source, None).await?;
-            return Err(unavailable(error));
-        }
-    };
     let refused = authorization.is_none();
     if refused {
         crate::login_http::record_failure(&pool).await;

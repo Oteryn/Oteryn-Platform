@@ -148,6 +148,123 @@ pub enum Outcome {
     SignedOut,
 }
 
+const ALERT_COOKIE: &str = "__Host-oteryn-login-alert";
+
+// Scoped to the request future, including a retry of its sign-in transaction.
+// This cookie is only a notification hint. It grants no session or MFA rights.
+tokio::task_local! {
+    static ALERT_BROWSER: std::cell::RefCell<AlertBrowser>;
+}
+
+#[derive(Default)]
+struct AlertBrowser {
+    identifier: Option<String>,
+    issue: bool,
+}
+impl AlertBrowser {
+    fn read(headers: &axum::http::HeaderMap) -> Self {
+        let mut cookies = headers
+            .get_all(axum::http::header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .filter_map(|v| v.trim().split_once('='))
+            .filter(|(name, _)| *name == ALERT_COOKIE);
+        let identifier = cookies
+            .next()
+            .map(|(_, v)| v)
+            .filter(|v| {
+                cookies.next().is_none()
+                    && v.len() == 64
+                    && v.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .map(str::to_owned);
+        Self {
+            identifier,
+            issue: false,
+        }
+    }
+
+    fn new_cookie(&self) -> Option<axum::http::HeaderValue> {
+        let id = self.identifier.as_ref().filter(|_| self.issue)?;
+        format!("{ALERT_COOKIE}={id}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000")
+            .parse()
+            .ok()
+    }
+
+    fn fingerprint(&mut self, account: AccountId) -> Result<Vec<u8>> {
+        if self.identifier.is_none() {
+            let mut random = [0u8; 32];
+            getrandom::fill(&mut random).map_err(|_| denied())?;
+            self.identifier = Some(hex::encode(random));
+            self.issue = true;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"login-alert");
+        hash.update(account.as_bytes());
+        hash.update(self.identifier.as_deref().ok_or_else(denied)?);
+        Ok(hash.finalize().to_vec())
+    }
+}
+
+pub async fn alert_browser(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let browser = AlertBrowser::read(request.headers());
+    ALERT_BROWSER
+        .scope(std::cell::RefCell::new(browser), async move {
+            let mut response = next.run(request).await;
+            if (response.status().is_success() || response.status().is_redirection())
+                && let Some(value) = ALERT_BROWSER.with(|browser| browser.borrow().new_cookie())
+            {
+                response
+                    .headers_mut()
+                    .append(axum::http::header::SET_COOKIE, value);
+            }
+            response
+        })
+        .await
+}
+
+fn alert_context(
+    device: &str,
+    locale: &str,
+    time: &str,
+    origin: Option<String>,
+    sessions: bool,
+) -> String {
+    let (unknown, action) = if locale == "pl" {
+        (
+            "Nieznana przeglądarka",
+            "Jeśli to nie Ty, zmień hasło i wyloguj się z innych urządzeń.",
+        )
+    } else {
+        (
+            "Unknown browser",
+            "If this wasn’t you, change your password and sign out of other devices.",
+        )
+    };
+    let device = if device.trim().is_empty() {
+        unknown
+    } else {
+        device
+    };
+    let link = origin
+        .map(|origin| {
+            if sessions {
+                format!(" {origin}/{locale}/account/sessions")
+            } else {
+                format!(" {origin}/{locale}/login")
+            }
+        })
+        .unwrap_or_default();
+    format!("{device} · {time} UTC\n\n{action}{link}")
+}
+
 impl Sessions {
     /// Serialize login observation and revocation on the account, then recheck the
     /// current session. A cached BrowserSession extension alone is insufficient.
@@ -279,21 +396,38 @@ impl Sessions {
         if inserted == 0 {
             return Ok(());
         }
-        // A user-agent is a notification heuristic, never an authentication factor.
-        // Missing device evidence is always treated as new and is not remembered.
-        let new_device = if device.trim().is_empty() {
-            true
+        let fingerprint = ALERT_BROWSER
+            .try_with(|browser| browser.borrow_mut().fingerprint(actor.account))
+            .ok()
+            .transpose()?;
+        let new_device = if let Some(fingerprint) = fingerprint {
+            sqlx::query(
+                "INSERT INTO web_known_devices(account_id,fingerprint) VALUES($1,$2)
+                ON CONFLICT(account_id,fingerprint) DO UPDATE SET updated_at=clock_timestamp()
+                WHERE web_known_devices.updated_at <= clock_timestamp()-interval '30 days'",
+            )
+            .bind(actor.account)
+            .bind(fingerprint)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+                == 1
         } else {
-            sqlx::query("INSERT INTO web_known_devices(account_id,fingerprint) VALUES($1,$2) ON CONFLICT(account_id,fingerprint) DO NOTHING")
-                .bind(actor.account).bind(Sha256::digest(device.as_bytes()).to_vec())
-                .execute(&mut **tx).await?.rows_affected() == 1
+            true
         };
         if new_device {
-            let (email, locale): (String, String) =
-                sqlx::query_as("SELECT email,locale FROM accounts WHERE id=$1")
+            let (email, locale, time): (String, String, String) =
+                sqlx::query_as("SELECT email,locale,to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') FROM accounts WHERE id=$1")
                     .bind(actor.account)
                     .fetch_one(&mut **tx)
                     .await?;
+            let device = alert_context(
+                &device,
+                &locale,
+                &time,
+                oteryn_notify::smtp::configured_public_origin(),
+                crate::navigation::device_sections().0,
+            );
             let mut notifications = security_notifications(self.pool.clone())?;
             notifications.accounts = Arc::new(LoginAccount {
                 id: actor.account,

@@ -97,17 +97,23 @@ async fn postgres_new_device_transaction_deduplication_and_delivery() -> TestRes
         pool: db.pool.clone(),
     };
     let owner = account(&db.pool).await;
+    let record = |actor, id: u8| {
+        ALERT_BROWSER.scope(
+            std::cell::RefCell::new(AlertBrowser {
+                identifier: Some(hex::encode([id; 32])),
+                issue: false,
+            }),
+            service.record_login(actor),
+        )
+    };
     let first = browser(&db.pool, owner, "Browser <A>").await;
-    service.record_login(&first).await?;
-    service.record_login(&first).await?;
+    record(&first, 1).await?;
+    record(&first, 1).await?;
     let repeat = browser(&db.pool, owner, "Browser <A>").await;
-    service.record_login(&repeat).await?;
-    let new = browser(&db.pool, owner, "Browser B").await;
-    let concurrent = browser(&db.pool, owner, "Browser B").await;
-    let (a, b) = tokio::join!(
-        service.record_login(&new),
-        service.record_login(&concurrent)
-    );
+    record(&repeat, 1).await?;
+    let new = browser(&db.pool, owner, "Browser <A>").await;
+    let concurrent = browser(&db.pool, owner, "Browser <A>").await;
+    let (a, b) = tokio::join!(record(&new, 2), record(&concurrent, 2));
     a?;
     b?;
     assert_eq!(service.list(&first).await?.1.len(), 4);
@@ -139,6 +145,23 @@ async fn postgres_new_device_transaction_deduplication_and_delivery() -> TestRes
     );
     let blank = browser(&db.pool, owner, "").await;
     service.record_login(&blank).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM email_outbox")
+            .fetch_one(&db.pool)
+            .await?,
+        3
+    );
+    sqlx::query("UPDATE web_known_devices SET updated_at=clock_timestamp()-interval '31 days'")
+        .execute(&db.pool)
+        .await?;
+    let expired = browser(&db.pool, owner, "Browser <A>").await;
+    record(&expired, 1).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM email_outbox")
+            .fetch_one(&db.pool)
+            .await?,
+        4
+    );
     let invalid = Actor {
         account: owner,
         hash: vec![0; 2],
@@ -150,12 +173,12 @@ async fn postgres_new_device_transaction_deduplication_and_delivery() -> TestRes
         .execute(&db.pool)
         .await?;
     let refused = browser(&db.pool, owner, "Rollback").await;
-    assert!(service.record_login(&refused).await.is_err());
+    assert!(record(&refused, 3).await.is_err());
     let events: i64 =
         sqlx::query_scalar("SELECT count(*) FROM security_events WHERE kind='login_succeeded'")
             .fetch_one(&db.pool)
             .await?;
-    assert_eq!(events, 5);
+    assert_eq!(events, 6);
     db.close().await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -294,5 +317,38 @@ async fn postgres_recent_game_revocations_are_owner_scoped_and_bounded() -> Test
     };
     assert!(service.game_revocations(&mismatched).await.is_err());
     db.close().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn sign_in_alert_cookie_and_localized_guidance() -> TestResult {
+    use axum::http::{HeaderMap, header};
+    let mut headers = HeaderMap::new();
+    let account = Uuid::now_v7();
+    let mut browser = AlertBrowser::read(&headers);
+    let first = browser.fingerprint(account)?;
+    assert!(browser.issue);
+    let cookie = format!("{ALERT_COOKIE}={}", browser.identifier.ok_or("identifier")?);
+    headers.insert(header::COOKIE, cookie.parse()?);
+    let mut repeat = AlertBrowser::read(&headers);
+    assert_eq!(repeat.fingerprint(account)?, first);
+    assert!(!repeat.issue);
+    assert_ne!(repeat.fingerprint(Uuid::now_v7())?, first);
+    headers.append(header::COOKIE, cookie.parse()?);
+    assert!(AlertBrowser::read(&headers).identifier.is_none());
+    headers.insert(header::COOKIE, format!("{ALERT_COOKIE}=bad").parse()?);
+    assert_ne!(AlertBrowser::read(&headers).fingerprint(account)?, first);
+    for (lang, action) in [("en", "change your password"), ("pl", "zmień hasło")] {
+        let body = alert_context(
+            "Browser",
+            lang,
+            "12:30",
+            Some("https://example.test".into()),
+            true,
+        );
+        assert!(body.contains("Browser · 12:30 UTC"));
+        assert!(body.contains(action));
+        assert!(body.contains(&format!("https://example.test/{lang}/account/sessions")));
+    }
     Ok(())
 }

@@ -94,6 +94,9 @@ fn router(service: Passkeys, sessions: SessionLayer) -> Router {
             limiter,
             oteryn_web::ratelimit::supply,
         ))
+        .layer(axum::middleware::from_fn(
+            oteryn_identity::sessions::alert_browser,
+        ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(32 * 1024))
         .with_state(service);
     oteryn_web::ratelimit::finish_routes(routes).layer(axum::middleware::from_fn(headers))
