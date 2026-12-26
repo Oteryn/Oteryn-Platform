@@ -34,14 +34,20 @@ with no user info, query or fragment. Process health stays independent.
 Run `oteryn-portal check-readiness gateway` inside the running gateway's network
 namespace. The release check uses the serving gateway's issuer client and
 protocol settings to probe the issuer's authenticated release endpoint when
-native login is enabled.
+native login is enabled. The loopback `/release/health` check has a two-second
+budget. Its `X-Native-Login` header reports `ready` (200), `disabled` (200,
+no issuer request) or `failed` (503). The command reports disabled login and
+exits successfully in that case. A missing or mismatched issuer endpoint
+fails the check when login is enabled.
 
 For a local TLS proxy in front of the loopback issuer, set
 `OTERYN_PLATFORM_BASE_URL=https://localhost:<proxy-port>` and point
 `OTERYN_PLATFORM_ISSUER_CA_FILE` at the proxy's signing CA in PEM format. The
 proxy certificate must have a SAN for the URL hostname (an IP SAN if the URL
 uses an IP). The proxy forwards the admission bearer and the issuer's
-`/health` and admission paths to the loopback issuer.
+`/health`, `/release/health`, `/release-protocol3/health` and admission paths to
+the loopback issuer. Both authenticated release paths return an empty body
+on success.
 
 The login fixed windows allow 30 requests per resolved source IP per minute and
 six per SHA-256 of `(attempt_ref, NUL, ticket)` over two minutes. Each table holds

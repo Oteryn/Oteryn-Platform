@@ -820,6 +820,7 @@ pub async fn execute_staff(
             reason,
         } => {
             reason_valid(reason)?;
+            valid_id(*id)?;
             valid_id(*world)?;
             if *minimum_value <= 0
                 || ![family, production_key, revision_ref]

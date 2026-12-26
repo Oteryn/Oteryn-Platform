@@ -323,7 +323,13 @@ async fn reviews(
                           AND r.recovery_generation>=latest.generation
                           AND (
                               (o.credit_from IS NULL AND o.credit_used_by IS NULL AND (
-                                  (o.financial_state='FREE' AND o.reservation_id IS NULL)
+                                  (o.financial_state='FREE' AND o.reservation_id IS NULL
+                                   AND NOT EXISTS (
+                                       SELECT FROM character_service_orders other
+                                       WHERE other.namelock_stream_id=o.namelock_stream_id
+                                         AND other.operation_id<>o.operation_id
+                                         AND other.namelock_claim IN ('pending','consumed')
+                                   ))
                                   OR ($4 AND c.command='RenameCharacter' AND o.financial_state='RESERVED'
                                       AND w.account_id=o.account_id AND w.amount=o.amount
                                       AND w.status='active' AND w.consumed=0)

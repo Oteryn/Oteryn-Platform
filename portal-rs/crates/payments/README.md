@@ -1,6 +1,7 @@
 # Payments core
 
-`Payments` is a Rust API with no HTTP routes or UI. Construct it with a database
+The crate serves account pages, native checkout and a signed provider webhook.
+Construct the underlying `Payments` API with a database
 pool, a `PaymentProvider`, an authoritative `AccountReader`, and `PaymentFlags`.
 The default flag disables the API. Account lookup errors, unknown, ambiguous,
 and restricted states deny access. Account IDs have no foreign key until the
@@ -9,9 +10,8 @@ internal API; account/auth crates must not depend on payments.
 
 `create_intent` accepts positive integer minor units and a three-letter uppercase
 currency. It returns a pending intent. The provider receives the UUIDv7 intent ID
-as its stable creation key. A real provider adapter will need durable request
-recovery/reconciliation before production use; only the deterministic local
-provider is implemented here (decision D3).
+as its stable creation key. The local test provider and the independently
+configured Stripe adapter have separate qualification requirements.
 
 For `TestProvider`, webhook signatures are raw 32-byte HMAC-SHA256 over the exact
 JSON bytes. Supply a secret of at least 32 bytes from outside the repository.
@@ -20,10 +20,9 @@ and target state. Payloads are limited to 64 KiB. Provider event IDs are unique
 within a provider and have no repeated effects. Reusing an ID for a different
 event is a provider contract violation. Signatures are verified before parsing.
 
-Transitions: created → pending/succeeded/failed; pending → succeeded/failed;
-succeeded → refunded is reserved for reconciled native coin orders. Generic top-up
-webhooks refuse refunds until a reversal consumer exists. Terminal states cannot be reopened.
-A successful event writes its receipt, minimal invoice, new state and
+Created intents can become pending, succeeded or failed. Pending intents can
+succeed or fail. Verified reversals follow the native and browser rules below.
+A successful event writes its receipt, invoice, new state and
 `wallet.top_up` job in one transaction. The intent row lock serializes concurrent
 events. The outbox key is the intent ID. `TopUpJob` documents the payload: intent
 ID, account ID, amount in minor units and currency.
@@ -39,26 +38,42 @@ payment intent ID as the wallet operation ID, with kind `top_up` and reason
 the intent only once. The credit and its `wallet.top_up.credited` audit entry
 commit together.
 
-The provider refund operation has a deterministic refund key. Generic signed refund
-events are rejected atomically; this module does not implement staff refund
-authorization, financial reconciliation, or a wallet reversal handler. These
-must be wired before enabling real payments, along with the selected provider.
-Invoices are minimal success records, not tax-document generation.
+## Player records and staff review
+
+`PANEL_PREMIUM_PAYMENTS` mounts `/{lang}/panel/payments`, its `/statement` and
+`/receipts/{id}` pages. A sandbox receipt snapshots the order, coin quantity
+and native currency exponent alongside the original amount and issue time.
+Older receipts use matching saved orders. Browser prices use Store currency
+formatting. The owner can save the original sale with `?download=1`.
+The page shows the current outcome separately. Tax documentation remains open.
+
+With `OTERYN_SUPPORT_TICKETS`, the payment link opens the existing ticket form.
+Only local references are prefilled. The message is editable and staff must
+verify any claim against payment records. The resulting ticket tracks replies
+and status. Opening a ticket does not request or approve a refund.
+
+`OTERYN_NOTIFY_MONEY_EVENTS` enables the worker scan for test payment receipts,
+failures, holds and refunds. The existing mail claim deduplicates both channels
+per payment and outcome. A disabled SMTP worker leaves its job queued.
+The scan includes eligible historical records.
+
+Staff with `payments.reconcile` use `/admin/payment-review?queue=true` under
+`OTERYN_PANEL_PAYMENTS_ENABLED` or the Commerce alias `/admin/commerce/reconcile`
+under `OTERYN_ADMIN_COMMERCE` and `OTERYN_PAYMENTS_ENABLED`. Review records
+the observed evidence. Staff approval authorizes dispatch. The worker uses
+a stable refund key. A signed webhook proves a provider event. Payout
+reconciliation separately compares provider records with local evidence.
 
 Tests use isolated PostgreSQL schemas and the embedded workspace migrations.
-Set `PORTAL_TEST_DATABASE_URL` to a disposable PostgreSQL 18.6 database whose user
-can create schemas. Nine database tests run when set; otherwise each prints a
-skip notice. Three independent tests cover transitions, provider behavior and an
-RFC 4231 HMAC vector. No SQL query macros are used; builds support SQLX_OFFLINE.
 
 ## Native coin purchases (sandbox, phase A)
 
 `coin`, `coin_store` and `coin_http` implement Game contract
 OTERYN_COIN_PURCHASE_V1 under `/api/v1/native-account/coin-purchases`
 (`catalogue`, `balance`, `orders`, `requests/{request_id}`) and the hosted
-checkout page `/native-account/coin-checkout/{order_id}`. Off by default: every
-route answers 503 unless `PORTAL_COIN_PURCHASES_ENABLED=true`, `OTERYN_ENV` is
-`testing` or `preprod` (never production) and `OTERYN_PUBLIC_ORIGIN` is valid.
+checkout page `/native-account/coin-checkout/{order_id}`. For the default-off sandbox, enable `PORTAL_COIN_PURCHASES_ENABLED=true` with
+`OTERYN_ENV` set to `testing` or `preprod` and a valid `OTERYN_PUBLIC_ORIGIN`.
+The same routes can serve independently configured Stripe checkout.
 `PORTAL_COIN_PACKAGES` is a JSON package list; unset means no packages and a
 malformed value keeps the feature off. Only `game:account-services` access
 tokens name the payer; `game:ticket` tokens are refused, and the reverse holds.
@@ -86,17 +101,12 @@ The generic `Payments::webhook` refuses coin intents.
 Under the same flag, a verified `refunded` or `chargeback` event (`CoinEvent`:
 the `PaymentEvent` shape whose state may also be `chargeback`) reverses a
 credited order once. In the event's transaction, with the intent, order and
-wallet rows locked, the whole credit is debited from the unreserved coin
-balance (one coin class: coins of any origin, top-up, reward, staff grant or
-referral, count) by a wallet adjustment keyed by the reversal ID (reason
-`coin-purchase-reversal:<id>`), whatever the payer's restrictions. One
-`coin_purchase_reversals` row per order (unique) and the unique provider event
-ID make redeliveries, restarts and concurrent deliveries debit at most once; a
-chargeback after a refund changes only the state. When the unreserved
-coin balance no longer covers the credit (spent or reserved), nothing is
-debited (never partially, never below zero): the order is flagged
-`review_required` with code `COIN_ORDER_REVERSAL_REVIEW_REQUIRED` and the payer
-gets a `coin_purchase_holds` row that blocks new native coin purchases.
+wallet rows locked, the reversal recovers available coins up to the loss
+through a keyed adjustment. Existing allocations and previous recovery count
+towards the loss. The unpaid balance becomes debt. A held reversal sets
+`review_required` and a purchase hold. The unique reversal and provider
+event identities keep redelivery from repeating the debit. A chargeback
+after a full refund changes only the state.
 A reversal before any credit holds the order in `processing` for review and
 fences a later payment, which is retained and credits nothing. A failed order
 cannot be reversed.
@@ -121,7 +131,16 @@ purchase hold. A verified payment for such a payer is held without coins
 409 and audited (`coin_purchase.request_replay_refused`); a refused provider
 event (changed payload for a known event ID, or a binding mismatch) is audited
 after rollback (`coin_purchase.event_replay_refused` / `coin_purchase.event_refused`).
-Partial refunds need a new contract. No HTTP route delivers provider events.
+The signed sandbox reversal endpoint accepts full reversals. The separate
+refund policy can book eligible unspent coins from an exact purchase lot.
+
+`POST /api/v1/payments/provider-webhook` requires sandbox checkout configuration
+and `PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED=true` for test deliveries.
+Use `PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET` and optionally
+`PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET_PREVIOUS` during rotation. Each must
+be 32–1024 bytes. Remove the previous value after the overlap. Invalid settings
+disable the sandbox receiver. Stripe settlement has independent configuration
+on the same path. See [qualification](PAYMENT_PROVIDER_QUALIFICATION.md).
 
 Quote issuance is serialized per payer across character contexts. The allowance
 is 100 retained unused/recent quotes per rolling hour; consumption never frees
@@ -136,10 +155,14 @@ requires a `game:account-services` bearer token and accepts no query parameters.
 If the catalogue returns 503 at the quote cap, use this read to recover the
 request ID for an existing order and look it up through `requests/{request_id}`.
 
-Browser `store_web_topups` refunds are refused after coin delivery while
-reversal/debt handling is unavailable. Before delivery, refunds retain their
-existing behavior: webhook processing and the worker lock the same intent, so
-an accepted refund prevents later credit. After delivery the payment remains
-succeeded and its immutable credit is retained. Native coin reversals keep
-their existing contract and idempotency rules.
-Refunds of generic top-ups without a browser checkout row are refused.
+## Browser test bank
+
+The Store test bank uses `POST /__test/payments/webhook`. Before coin delivery,
+a verified browser reversal locks the same intent as the delivery worker and
+prevents later credit. After delivery, the test provider in `testing` with
+`OTERYN_SHOP_TEST_PAYMENTS_ENABLED` and `OTERYN_WALLET_ENABLED` can reverse
+a verified credit. The original entry stays intact. A separate reversal
+recovers spendable coins and records any shortfall as debt. Without that
+configuration the delivered reversal is refused. A refund with no browser
+checkout is refused by the generic handler. The staff refund path has separate
+eligibility and approval checks.

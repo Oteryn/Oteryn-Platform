@@ -494,3 +494,49 @@ async fn postgres_payment_review_keeps_verified_refund_refusal_after_chargeback(
     assert!(!review.html.contains("Refund settlement verified"));
     h.close().await;
 }
+
+#[tokio::test]
+async fn postgres_exception_queue_filters_and_links_sandbox_events() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let path = "/admin/commerce/reconcile";
+    let app = review_app(&h, path, h.actor, None);
+    let url = format!("{path}?lang=en&queue=true");
+    sqlx::query("INSERT INTO payment_provider_webhook_events(event_id,body_sha256,event_type,order_reference,outcome)
+        SELECT 'evt-'||n,sha256('body'::bytea),'refund','private-order',
+        CASE WHEN n=27 THEN 'applied' ELSE 'unknown_order' END FROM generate_series(1,27)n")
+        .execute(&h.pool).await.unwrap();
+    let result = html(get(&app, &format!("{url}&provider=test&state=unknown_order")).await).await;
+    assert_eq!(result.matches("name=\"event\"").count(), 25);
+    assert!(
+        result.contains("/admin/commerce#payment-qualification")
+            && result.contains("name=\"before_event\"")
+    );
+    assert!(!result.contains("private-order") && !result.contains("evt-27"));
+    for filter in [
+        "provider=stripe",
+        "state=refunded",
+        "since=9999-01-01",
+        &format!("account={}", h.target),
+    ] {
+        assert!(
+            !html(get(&app, &format!("{url}&{filter}")).await)
+                .await
+                .contains("evt-")
+        );
+    }
+    assert_eq!(
+        get(&app, &format!("{url}&since=bad")).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        get(
+            &review_app(&h, "/admin/payment-review", h.target, None),
+            "/admin/payment-review?queue=true"
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    h.close().await;
+}

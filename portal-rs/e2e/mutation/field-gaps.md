@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 699 | 686 |
+| admin | 719 | 706 |
 | content | 153 | 153 |
 | identity | 140 | 140 |
 | web | 98 | 98 |
@@ -50,8 +50,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `crates/admin/src/commerce/panels/catalog.html:47` · `POST /admin/store-catalog` · `current`, `new_offer`, `offer`, `price`, `reason`
 - `crates/admin/src/commerce/panels/payments.html:2` · `POST /admin/commerce/reconcile` · `reason`, `request_id`, `version`, `{{ field }}`
 - `crates/admin/src/commerce/panels/payments.html:2` · `POST /admin/payment-review` · `reason`, `request_id`, `version`, `{{ field }}`
-- `crates/admin/src/commerce/panels/payments.html:21` · `GET /admin/commerce/reconcile` · `account`, `id`, `lang`, `order`, `queue`
-- `crates/admin/src/commerce/panels/payments.html:21` · `GET /admin/payment-review` · `account`, `id`, `lang`, `order`, `queue`
+- `crates/admin/src/commerce/panels/payments.html:21` · `GET /admin/commerce/reconcile` · `account`, `id`, `lang`, `order`, `provider`, `queue`, `since`, `state`
+- `crates/admin/src/commerce/panels/payments.html:21` · `GET /admin/payment-review` · `account`, `id`, `lang`, `order`, `provider`, `queue`, `since`, `state`
+- `crates/admin/src/commerce/panels/payments.html:101` · `GET /admin/commerce` · `event`, `lang`
+- `crates/admin/src/commerce/panels/payments.html:109` · `GET /admin/commerce/reconcile` · `before_event`, `lang`, `provider`, `queue`, `since`, `state`
+- `crates/admin/src/commerce/panels/payments.html:109` · `GET /admin/payment-review` · `before_event`, `lang`, `provider`, `queue`, `since`, `state`
 - `crates/admin/src/commerce/payment_reconciliation.html:25` · `POST /admin/commerce/reconciliation/{id}/retry-top-up` · `attempts`, `checkout`, `job`, `note`
 - `crates/admin/src/commerce/payment_reconciliation.html:74` · `POST /admin/commerce/reconciliation/{id}/resolve` · `note`
 - `crates/admin/src/console/enforcement/templates/index.html:15` · `GET /admin/console/enforcement` · `character`, `lang`
@@ -333,7 +336,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 ## bazaar
 
-- `templates/bazaar/auction_payment.html:36` · `POST /{lang}/account/bazaar/{listing}/control` · `action`, `request_id`
+- `templates/bazaar/auction_payment.html:41` · `POST /{lang}/account/bazaar/{listing}/control` · `action`, `request_id`
 - `templates/bazaar/characters.html:11` · `POST /{lang}/account/bazaar/sell` · `character_id`, `currency`, `duration_days`, `publish_snapshot`, `request_id`, `starting_bid`
 - `templates/bazaar/characters.html:37` · `GET /{lang}/bazaar/{listing}` · `item`
 - `templates/bazaar/characters.html:44` · `POST /{lang}/account/bazaar/{listing}/bids` · `amount`, `request_id`
@@ -346,11 +349,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/bazaar/history.html:44` · `POST /{lang}/account/bazaar/history` · `action`, `currency`, `form`, `from`, `max_price`, `min_price`, `name`, `to`
 - `templates/bazaar/history.html:62` · `GET /{lang}/account/bazaar/history` · `valuation_band`, `valuation_currency`, `valuation_vocation`, `valuation_world`
 - `templates/bazaar/history.html:62` · `GET /{lang}/bazaar/history` · `valuation_band`, `valuation_currency`, `valuation_vocation`, `valuation_world`
-- `templates/bazaar/history.html:143` · `GET /{lang}/account/bazaar/history` · `{{ side }}`
-- `templates/bazaar/history.html:143` · `GET /{lang}/bazaar/history` · `{{ side }}`
-- `templates/bazaar/history.html:175` · `POST /{lang}/account/bazaar/history` · `action`, `name`
-- `templates/bazaar/history.html:219` · `POST /{lang}/account/bazaar/history` · `action`, `sale`
-- `templates/bazaar/history.html:228` · `POST /{lang}/account/bazaar/history` · `action`
+- `templates/bazaar/history.html:146` · `GET /{lang}/account/bazaar/history` · `{{ side }}`
+- `templates/bazaar/history.html:146` · `GET /{lang}/bazaar/history` · `{{ side }}`
+- `templates/bazaar/history.html:178` · `POST /{lang}/account/bazaar/history` · `action`, `name`
+- `templates/bazaar/history.html:222` · `POST /{lang}/account/bazaar/history` · `action`, `sale`
+- `templates/bazaar/history.html:231` · `POST /{lang}/account/bazaar/history` · `action`
 - `templates/bazaar/item.html:5` · `POST /{lang}/bazaar/items/{id}/accept` · `offer_id`, `request_id`
 - `templates/bazaar/item.html:5` · `POST /{lang}/bazaar/items/{id}/reject` · `offer_id`, `request_id`
 - `templates/bazaar/item.html:6` · `POST /{lang}/bazaar/items/{id}/cancel` · `request_id`
@@ -514,7 +517,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 ## store
 
-- `templates/bazaar/auction_payment.html:36` · `POST /{lang}/shop/authorize-auction/{listing}` · `action`, `request_id`
+- `templates/bazaar/auction_payment.html:41` · `POST /{lang}/shop/authorize-auction/{listing}` · `action`, `request_id`
 - `templates/store/op_confirmation.html:15` · `POST /{lang}/shop` · `proof`, `{{ name }}`
 - `templates/store/op_confirmation.html:15` · `POST /{lang}/shop/authorize-auction/{listing}` · `proof`, `{{ name }}`
 - `templates/store/op_confirmation.html:15` · `POST /{lang}/shop/transfer` · `proof`, `{{ name }}`

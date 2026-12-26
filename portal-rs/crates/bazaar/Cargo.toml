@@ -22,6 +22,7 @@ time = "0.3.53"
 uuid = { version = "1.29.0", features = ["v7"] }
 
 [dev-dependencies]
+oteryn-store.workspace = true
 syn = { version = "3", features = ["full", "visit"] }
 oteryn-db = { workspace = true, features = ["test-support"] }
 oteryn-identity.workspace = true

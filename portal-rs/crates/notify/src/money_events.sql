@@ -6,6 +6,45 @@ WITH config AS (
     FROM bazaar_open_payment_windows p CROSS JOIN config cfg
     WHERE p.ends_at <= cfg.as_of AND cfg.as_of < p.deadline
 ), events (kind, event_key, account_id, occurred_at, listing_id, amount, deadline) AS (
+    -- Only committed outcomes qualify. An event may have been fenced.
+    SELECT 'payment-paid',p.id::text,p.account_id,i.created_at,p.id,NULL::bigint,NULL::timestamptz
+    FROM payment_intents p JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id
+        AND i.amount=p.amount AND i.currency=p.currency
+    WHERE p.provider='test' AND p.state IN ('succeeded','refunded','chargeback')
+    UNION ALL
+    SELECT 'payment-failed',p.id::text,p.account_id,p.updated_at,p.id,NULL,NULL
+    FROM payment_intents p
+    WHERE p.provider='test' AND p.state='failed'
+      AND NOT EXISTS (SELECT FROM coin_purchase_orders o WHERE o.payment_intent_id=p.id AND o.cancelled_at IS NOT NULL)
+    UNION ALL
+    SELECT 'payment-held',p.id::text,p.account_id,a.created_at,p.id,NULL,NULL
+    FROM audit_log a JOIN payment_intents p ON p.id=a.request_id AND a.target=p.account_id::text
+    WHERE a.action='coin_purchase.payment_held' AND p.provider='test'
+    UNION ALL
+    SELECT 'payment-held',p.id::text,p.account_id,o.updated_at,p.id,NULL,NULL
+    FROM payment_intents p JOIN coin_purchase_orders o ON o.payment_intent_id=p.id
+      AND o.payer_account_id=p.account_id AND o.minor_units=p.amount AND o.currency=p.currency
+    WHERE p.provider='test' AND p.state='succeeded' AND o.state='processing' AND o.review_required
+    UNION ALL
+    SELECT 'payment-held',p.id::text,p.account_id,j.updated_at,p.id,NULL,NULL
+    FROM outbox j JOIN payment_intents p ON p.id::text=j.payload->>'intent_id'
+    JOIN sandbox_payment_lines l ON l.intent_id=p.id AND l.order_id IS NOT NULL
+    WHERE j.kind='wallet.top_up' AND j.state='dead' AND p.state='succeeded'
+      AND j.payload=jsonb_build_object('intent_id',p.id,'account_id',p.account_id,'amount',p.amount,'currency',p.currency)
+      AND j.idempotency_key=coalesce((SELECT replacement.idempotency_key FROM commerce_refunds r
+          JOIN outbox replacement ON replacement.kind='wallet.top_up'
+           AND replacement.idempotency_key='refund-refused:' || r.operation_id::text
+          WHERE r.intent_id=p.id AND r.account_id=p.account_id),p.id::text)
+      AND NOT EXISTS (
+        SELECT FROM wallet_operations w WHERE w.id=p.id AND w.kind='top_up')
+    UNION ALL
+    SELECT 'payment-refunded',p.id::text,p.account_id,p.updated_at,p.id,NULL,NULL
+    FROM payment_intents p LEFT JOIN coin_purchase_orders o
+      ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
+    WHERE p.provider='test' AND (p.state='refunded' OR o.code='COIN_ORDER_PARTIALLY_REFUNDED'
+        OR EXISTS (SELECT FROM coin_purchase_reversals r WHERE r.order_id=o.id AND r.kind='refund' AND r.provider='test')
+        OR EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text AND a.action='coin_purchase.refund_dispatched'))
+    UNION ALL
     SELECT 'auction-payment-due', listing_id::text, buyer, ends_at, listing_id, due, deadline
     FROM awaiting_payment
     UNION ALL

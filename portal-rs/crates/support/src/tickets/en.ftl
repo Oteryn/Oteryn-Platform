@@ -39,3 +39,7 @@ reason = Staff reason (8–500 characters)
 steps = What did you do before the problem appeared?
 expected = What did you expect to happen?
 actual = What happened instead?
+
+payment-order = Order
+payment-receipt = Receipt
+payment-question = My question about this payment:

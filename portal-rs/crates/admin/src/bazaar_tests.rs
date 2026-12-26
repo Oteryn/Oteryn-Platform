@@ -1127,3 +1127,228 @@ async fn approved_history_follows_the_hold_revision_and_preserves_the_audit() {
     drop(conn);
     db.end().await;
 }
+
+#[test]
+fn item_policy_actions_are_explicit_and_reversible() {
+    let command = |mode: &str, minimum: &str| {
+        Input {
+            action: "policy".into(),
+            mode: mode.into(),
+            minimum_value: minimum.into(),
+            id: Uuid::now_v7().to_string(),
+            world: Uuid::now_v7().to_string(),
+            production_key: "sword".into(),
+            revision_ref: "v1".into(),
+            ..Default::default()
+        }
+        .command()
+    };
+    for (name, price, expected) in [
+        ("deny", "", (true, 1)),
+        ("minimum", "40", (false, 40)),
+        ("restore", "", (false, 1)),
+    ] {
+        let StaffCommand::RestrictItem {
+            denied,
+            minimum_value,
+            family,
+            ..
+        } = command(name, price).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((denied, minimum_value), expected);
+        assert_eq!(family, "item");
+    }
+    for (name, price) in [
+        ("", "10"),
+        ("allow", "1"),
+        ("minimum", "0"),
+        ("minimum", ""),
+        ("minimum", "bad"),
+    ] {
+        assert_eq!(
+            command(name, price).unwrap_err(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+}
+
+#[tokio::test]
+async fn mounted_item_policy_tracks_catalogue_and_audit() {
+    use oteryn_bazaar::game::{Outbox, Settings, runtime::Config};
+    let world = Uuid::from_u128(0x0192a000_0000_7000_8000_000000000012);
+    if std::env::var_os("BAZAAR_CATALOGUE_CHILD").is_none() {
+        let dir = std::env::temp_dir().join(Uuid::now_v7().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let keys = dir.join("keys.json");
+        let fence = dir.join("fence.json");
+        std::fs::write(&keys,r#"[{"kid":"fixture","public_key_hex":"5866666666666666666666666666666666666666666666666666666666666666"}]"#).unwrap();
+        std::fs::write(&fence,serde_json::json!({"projection_epoch":3,"recovery_generation":3,"incarnation":Uuid::now_v7()}).to_string()).unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::mounted_item_policy_tracks_catalogue_and_audit"),
+            ])
+            .env("BAZAAR_CATALOGUE_CHILD", "1")
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_BAZAAR_ENABLED", "true")
+            .env("OTERYN_BAZAAR_FENCE_FILE", fence)
+            .env("OTERYN_BAZAAR_SNAPSHOT_KEYS_FILE", keys)
+            .env(
+                "OTERYN_BAZAAR_RECEIPT_AUTHORITY",
+                "oteryn:character-authority:primary",
+            )
+            .env("OTERYN_BAZAAR_SOURCE_AUTHORITY", "oteryn:game:primary")
+            .env("OTERYN_BAZAAR_INTERNAL_BASE_URL", "https://internal.test")
+            .env("OTERYN_BAZAAR_WORLD_IDS", world.to_string())
+            .env("OTERYN_BAZAAR_CLIENT_SPKI_SHA256", "12".repeat(32))
+            .env("OTERYN_BAZAAR_RECEIPT_CLIENT_SPKI_SHA256", "34".repeat(32))
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("running 1 test"),
+            "{stdout}"
+        );
+        return;
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::new().await.unwrap();
+    let rt = Runtime {
+        pool: db.pool.clone(),
+        config: Arc::new(Config::from_env().unwrap().unwrap()),
+    };
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE bazaar_game_issuer SET projection_epoch=3,recovery_generation=3")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    let outbox = Outbox {
+        settings: Settings {
+            preparation_enabled: true,
+            game_enabled: false,
+        },
+    };
+    for raw in [
+        format!(
+            r#"{{"contract_version":2,"operation":"PublishBazaarTransferabilityV1","source_authority":"oteryn:game:primary","world_id":"{world}","projection_epoch":"3","projection_revision":"4","source_observed_at":"{now}","eligibility_revision":"4","definitions":[{{"definition":{{"family":"item","production_key":"sword","revision_ref":"v1"}},"tradeable":true,"max_quantity":1,"allowed_attribute_keys":[]}}]}}"#
+        ),
+        format!(
+            r#"{{"contract_version":2,"operation":"PublishBazaarWatermarkV1","source_authority":"oteryn:game:primary","projection_epoch":"3","complete_through":"{now}","observed_at":"{now}"}}"#
+        ),
+    ] {
+        outbox
+            .ingest(&mut tx, "oteryn:game:primary", raw.as_bytes(), now as u64)
+            .await
+            .unwrap();
+    }
+    rt.authority()
+        .finish_resync(&mut tx, &[world])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let app = web::guarded(
+        routes(db.pool.clone(), Identity(db.actor), true, Some(rt)),
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Identity(db.actor),
+        Identity(db.actor),
+        Permission::ManageMarketplace,
+    );
+    let path = "/admin/en/bazaar";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header("host", "staff.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 100000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let (_, policy) = html.split_once("name=\"action\" value=\"policy\"").unwrap();
+    assert!(policy.contains("name=\"production_key\" value=\"sword\""));
+    let csrf = html
+        .split_once("name=\"_csrf\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let post = async |form: String| {
+        app.clone()
+            .oneshot(
+                Request::post(path)
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    };
+    let mut previous = Uuid::nil();
+    for (mode, denied, minimum) in [
+        ("deny", true, 1),
+        ("minimum", false, 50),
+        ("restore", false, 1),
+    ] {
+        let id = Uuid::now_v7();
+        let body = format!(
+            "_csrf={csrf}&id={id}&action=policy&world={world}&revision=4&previous={previous}&production_key=sword&revision_ref=v1&mode={mode}&minimum_value=50&reason=Reviewed+trade+rules"
+        );
+        assert_eq!(
+            post(body.replace("revision=4", "revision=3")).await,
+            StatusCode::CONFLICT
+        );
+        let (first, second) = tokio::join!(
+            post(body.clone()),
+            post(body.replace(&id.to_string(), &Uuid::now_v7().to_string()))
+        );
+        assert!(matches!(
+            (first, second),
+            (StatusCode::SEE_OTHER, StatusCode::CONFLICT)
+                | (StatusCode::CONFLICT, StatusCode::SEE_OTHER)
+        ));
+        assert_eq!(post(body).await, StatusCode::CONFLICT);
+        let row:(Uuid,bool,i64)=sqlx::query_as("SELECT id,denied,minimum_value FROM bazaar_item_restrictions ORDER BY created_at DESC,id DESC LIMIT 1").fetch_one(&db.pool).await.unwrap();
+        assert_eq!((row.1, row.2), (denied, minimum));
+        previous = row.0;
+    }
+    let events:Vec<(Value,Value)>=sqlx::query_as("SELECT before->'restriction',after->'restriction' FROM audit_log WHERE action='bazaar.items.restrict' AND actor=$1 AND staff_reason='Reviewed trade rules' ORDER BY id")
+        .bind(db.actor).fetch_all(&db.pool).await.unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].1, events[1].0);
+    assert_eq!(events[1].1, events[2].0);
+    db.end().await;
+}

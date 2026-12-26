@@ -225,13 +225,13 @@ test('payment history links to an account-owned printable receipt and the premiu
     payments: 'Płatności', empty: 'Brak płatności.', paid: 'Opłacona', receipt: 'Rachunek',
     end: 'Koniec premium (UTC)', noEnd: 'Brak daty końcowej', noPremium: 'Brak premium',
     print: 'Użyj polecenia Drukuj lub Zapisz jako HTML w przeglądarce, aby zachować rachunek.',
-    amount: '250 PLN (najmniejsze jednostki)', paging: 'Strony historii płatności', previous: 'Poprzednia strona', next: 'Następna strona',
+    amount: '2,50 zł', paging: 'Strony historii płatności', previous: 'Poprzednia strona', next: 'Następna strona',
     states: ['Utworzona', 'Oczekująca', 'Nieudana', 'Zwrócona', 'Obciążenie zwrotne'],
   } : {
     payments: 'Payments', empty: 'No payments yet.', paid: 'Paid', receipt: 'Receipt',
     end: 'Premium ends (UTC)', noEnd: 'No end date', noPremium: 'No premium',
     print: 'Use your browser’s Print or Save as HTML command to keep this receipt.',
-    amount: '250 PLN (minor units)', paging: 'Payment history pages', previous: 'Previous page', next: 'Next page',
+    amount: 'PLN 2.50', paging: 'Payment history pages', previous: 'Previous page', next: 'Next page',
     states: ['Created', 'Pending', 'Failed', 'Refunded', 'Chargeback'],
   };
   for (const section of ['payments', 'premium', 'payments/receipts/malformed']) {

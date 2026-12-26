@@ -60,6 +60,52 @@ pub(in crate::commerce) struct Filter {
     queue: Option<bool>,
     before: Option<Uuid>,
     before_order: Option<Uuid>,
+    before_event: Option<String>,
+    #[serde(default)]
+    since: String,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    state: String,
+}
+
+const STATES: &[&str] = &[
+    "created",
+    "pending",
+    "succeeded",
+    "failed",
+    "refunded",
+    "chargeback",
+    "processing",
+    "awaiting_payment",
+    "unknown_order",
+    "rejected",
+    "illegal_transition",
+];
+
+impl Filter {
+    fn start(&self) -> Result<Option<OffsetDateTime>, Error> {
+        if !matches!(self.provider.as_str(), "" | "test" | "stripe")
+            || (!self.state.is_empty() && !STATES.contains(&self.state.as_str()))
+            || self.before_event.as_ref().is_some_and(|id| {
+                !(1..=128).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_graphic())
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        if self.since.is_empty() {
+            return Ok(None);
+        }
+        let day = time::Date::parse(
+            &self.since,
+            &time::format_description::well_known::Iso8601::DATE,
+        )
+        .map_err(|_| Error::Invalid)?;
+        if day.year() < 1 || day.to_string() != self.since {
+            return Err(Error::Invalid);
+        }
+        Ok(Some(day.midnight().assume_utc()))
+    }
 }
 
 fn optional_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
@@ -289,6 +335,13 @@ pub(in crate::commerce) const PAYMENTS: &str = "
           AND NOT EXISTS (SELECT 1 FROM stripe_checkout_requests checkout
             WHERE checkout.order_id=coin_purchase_orders.id AND checkout.status='review')
         UNION
+        SELECT b.intent_id FROM browser_topup_reversals b
+        WHERE $3 AND b.coins>b.debited
+        UNION
+        SELECT o.payment_intent_id FROM coin_purchase_reversals r
+        JOIN coin_purchase_orders o ON o.id=r.order_id
+        WHERE $3 AND r.provider='test' AND r.outcome='held'
+        UNION
         SELECT f.intent_id
         FROM outbox job
         JOIN commerce_refunds f
@@ -480,11 +533,14 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     CROSS JOIN LATERAL (
         SELECT (COALESCE(o.review_required,false) OR legacy.exhausted
             OR native.exhausted
+            OR (p.provider='test' AND debt.owed>0)
             OR (topup_job.state IS NOT DISTINCT FROM 'dead' AND p.state='succeeded' AND NOT evidence.credited))
             AND review.updated_at IS NULL AS pending
     ) needs_review
     WHERE ($1::uuid IS NULL OR p.id=$1) AND ($2::uuid IS NULL OR p.account_id=$2)
       AND (NOT $3 OR needs_review.pending)
+      AND ($6::timestamptz IS NULL OR p.created_at >= $6)
+      AND ($7='' OR p.provider=$7) AND ($8='' OR p.state=$8)
       AND ($4::uuid IS NULL OR (p.created_at,p.id)<(SELECT created_at,id FROM payment_intents WHERE id=$4))
       AND ($5::uuid IS NULL OR (p.created_at,p.id)<=(SELECT created_at,id FROM coin_purchase_orders WHERE id=$5))
     ORDER BY p.created_at DESC,p.id DESC LIMIT 26";
@@ -601,6 +657,7 @@ async fn load_rows(
     subject: Option<Subject>,
     queue: bool,
     refunds: (bool, Option<&Dispatch>),
+    since: Option<OffsetDateTime>,
 ) -> Result<(Vec<ReviewRow>, &'static str, Vec<CaseEntry>), Error> {
     // Keep a shared snapshot so a bind between reads cannot hide an order.
     // A payment detail derives its form version and displayed eligibility
@@ -623,6 +680,9 @@ async fn load_rows(
             .bind(queue)
             .bind(filter.before)
             .bind(filter.before_order)
+            .bind(since)
+            .bind(&filter.provider)
+            .bind(&filter.state)
             .fetch_all(&mut *tx)
             .await?;
         rows.extend(payments.into_iter().map(ReviewRow::Payment));
@@ -635,6 +695,7 @@ async fn load_rows(
             queue,
             filter.before,
             filter.before_order,
+            (since, &filter.provider, &filter.state),
         )
         .await?;
         rows.extend(checkouts.into_iter().map(ReviewRow::Checkout));
@@ -681,6 +742,11 @@ fn legacy_refunds_enabled() -> bool {
 struct Page {
     chrome: Chrome,
     rows: Vec<ReviewRow>,
+    filter: Filter,
+    states: Vec<(&'static str, String)>,
+    events: Vec<oteryn_payments::provider_webhook::Exception>,
+    older_event: Option<String>,
+    qualification: bool,
     history: Vec<CaseEntry>,
     locale: Locale,
     path: &'static str,
@@ -715,13 +781,50 @@ pub(in crate::commerce) async fn review(
         _ => return Error::Invalid.response(&chrome),
     };
     let detail = subject.is_some();
+    let since = match filter.start() {
+        Ok(value) => value,
+        Err(error) => return error.response(&chrome),
+    };
+    let event_queue = queue
+        && !detail
+        && filter.account.is_none()
+        && filter.provider != "stripe"
+        && filter.before.is_none()
+        && filter.before_order.is_none();
+    if filter.before_event.is_some() && !event_queue {
+        return Error::Invalid.response(&chrome);
+    }
+    let mut events = if event_queue {
+        match oteryn_payments::provider_webhook::exceptions(
+            &pool,
+            since,
+            &filter.state,
+            filter.before_event.as_deref(),
+        )
+        .await
+        {
+            Ok(events) => events,
+            Err(_) => return Error::Unavailable.response(&chrome),
+        }
+    } else {
+        Vec::new()
+    };
+    let older_event = if events.len() > 25 {
+        events.truncate(25);
+        events.last().map(|event| event.event_id.clone())
+    } else {
+        None
+    };
     let legacy = legacy_refunds_enabled();
     let native = native.as_ref().map(|policy| &policy.0);
-    let (mut rows, refund_key, history) =
-        match load_rows(&pool, &filter, subject, queue, (legacy, native)).await {
+    let (mut rows, refund_key, history) = if filter.before_event.is_some() {
+        (Vec::new(), "", Vec::new())
+    } else {
+        match load_rows(&pool, &filter, subject, queue, (legacy, native), since).await {
             Ok(review) => review,
             Err(error) => return error.response(&chrome),
-        };
+        }
+    };
     if detail && rows.is_empty() {
         return oteryn_ui::error(&chrome, StatusCode::NOT_FOUND);
     }
@@ -752,6 +855,15 @@ pub(in crate::commerce) async fn review(
         path: review_path(&uri),
         detail,
         account: filter.account.map(|id| id.to_string()).unwrap_or_default(),
+        states: STATES
+            .iter()
+            .map(|&key| (key, locale.text(&format!("qualification-state-{key}"))))
+            .collect(),
+        filter,
+        events,
+        older_event,
+        qualification: review_path(&uri) == LEGACY
+            || (enabled("OTERYN_ADMIN_COMMERCE") && enabled("OTERYN_PAYMENTS_ENABLED")),
         queue,
         next,
         csrf,
@@ -857,7 +969,7 @@ pub(in crate::commerce) async fn record_review(
             }
             lock_evidence(conn, id, payer).await?;
             let observed: Payment = sqlx::query_as(PAYMENTS)
-                .bind(id).bind(payer).bind(false).bind(None::<Uuid>).bind(None::<Uuid>)
+                .bind(id).bind(payer).bind(false).bind(None::<Uuid>).bind(None::<Uuid>).bind(None::<OffsetDateTime>).bind("").bind("")
                 .fetch_optional(&mut *conn).await?.ok_or(Error::Conflict)?;
             if let Some((_, intent_version)) = replay {
                 // A delivery retry can change the queue without changing the intent
@@ -912,6 +1024,26 @@ fn review_chrome(chrome: Option<Extension<Chrome>>, headers: &HeaderMap) -> Chro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exception_filters_validate_dates_and_choices() -> Result<(), serde_urlencoded::de::Error> {
+        for query in [
+            "since=2026-02-29",
+            "provider=bad",
+            "state=bad",
+            "before_event=%20",
+        ] {
+            assert!(
+                serde_urlencoded::from_str::<Filter>(query)?
+                    .start()
+                    .is_err()
+            );
+        }
+        let valid =
+            serde_urlencoded::from_str::<Filter>("since=2026-02-28&provider=test&state=failed")?;
+        assert!(matches!(valid.start(), Ok(Some(_))));
+        Ok(())
+    }
 
     #[test]
     fn review_subject_requires_one_identifier_for_a_detail() {
