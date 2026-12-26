@@ -467,7 +467,7 @@ class PrepareTestHost(unittest.TestCase):
         self.assertEqual({key: value for key, value in service['environment'].items() if key.endswith('_HOST')}, {
             'OTERYN_EDGE_PORTAL_HOST': 'test.oteryn.com', 'OTERYN_EDGE_API_HOST': 'test-api.oteryn.com',
             'OTERYN_EDGE_LOGIN_HOST': 'test-login.oteryn.com', 'OTERYN_EDGE_GATEWAY_HOST': 'test-gateway.oteryn.com',
-            'OTERYN_EDGE_GAME_HOST': 'test-game.oteryn.com'})
+            'OTERYN_EDGE_GAME_HOST': 'test-game.oteryn.com', 'OTERYN_EDGE_NATIVE_HOST': 'native.invalid'})
         overlay = (HERE / 'edge-test.compose.yml').read_text().split('      - |\n', 1)[1]
         script = ''.join(line[8:] or '\n' for line in overlay.splitlines(True))
         self.assertEqual(service['command'], [script])
@@ -572,6 +572,19 @@ bash() { echo migrate; }
         for missing in ({}, {'OTERYN_LCFA_ENABLED': 'false'}):
             with self.subTest(missing=missing), self.assertRaisesRegex(staging.Refusal, 'missing'):
                 self.configured(staging, missing)
+        # The edge can relay the native listener, so it needs a name of its own.
+        self.assertEqual(self.prepare('--native-name', 'test-login.oteryn.com', *arguments)[0], 0)
+        mounted = staging.CHARACTER_TLS_DIRECTORY
+        native = {'OTERYN_NATIVE_TLS_BIND': '0.0.0.0:9444',
+                  'OTERYN_NATIVE_TLS_CERT_FILE': f'{mounted}/native.crt',
+                  'OTERYN_NATIVE_TLS_KEY_FILE': f'{mounted}/native.key'}
+        with self.assertRaisesRegex(staging.Refusal, 'missing OTERYN_NATIVE_TLS_HOST'):
+            self.configured(staging, values | native)
+        name = {'OTERYN_NATIVE_TLS_HOST': 'test-login.oteryn.com'}
+        directory = self.configured(staging, values | native | name)
+        services = json.loads((directory / staging.CHARACTER_COMPOSE).read_text())['services']
+        self.assertEqual(services['portal']['environment']['OTERYN_NATIVE_TLS_HOST'], '')
+        self.assertIn('9444', services['character-services']['environment']['STAGING_CHARACTER_SERVICES_PORTS'])
         # The production portal answers to the same name on that network.
         with patch.object(staging, 'PRODUCTION_STATE', self.root), \
                 self.assertRaisesRegex(staging.Refusal, 'production host'):
