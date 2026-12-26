@@ -959,6 +959,7 @@ async fn record_result(
             "SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)",
         ).bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
         if outcome == "ordinary_result" && duplicate {
+            store::project_retained_namelock(&mut tx, &request).await?;
             tx.commit().await?;
             return Ok(Json(json!({"status":"recorded"})));
         }
@@ -1039,6 +1040,7 @@ async fn record_result(
         )
         .await?
     {
+        store::project_retained_namelock(&mut tx, &request).await?;
         tx.commit().await?;
         return Ok(Json(json!({"status":"recorded"})));
     }

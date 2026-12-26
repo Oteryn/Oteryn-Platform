@@ -604,6 +604,10 @@ pub(super) async fn post(
                 store::Error::InvalidInput => Error::Invalid,
                 error => recovery::Error::from(error).into(),
             })?;
+    } else if submission.frame.kind == Kind::HistoricalReplay {
+        store::project_retained_namelock(&mut tx, &request)
+            .await
+            .map_err(recovery::Error::from)?;
     }
     tx.commit().await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())

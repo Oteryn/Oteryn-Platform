@@ -67,6 +67,43 @@ pub(super) async fn project_namelock(
     })
 }
 
+/// Results recorded before the lock projection existed never reached it. An
+/// authenticated replay of the same evidence projects the retained success.
+pub(super) async fn project_retained_namelock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request: &Request,
+) -> Result<(), Error> {
+    if !matches!(
+        request.operation.as_str(),
+        "staff.namelock" | "sanction.revoke"
+    ) {
+        return Ok(());
+    }
+    let retained: Option<(Value, Option<String>)> = sqlx::query_as(
+        "SELECT payload,game_ledger_id FROM admin_control_results
+         WHERE request_id=$1 AND status='succeeded' ORDER BY received_at DESC LIMIT 1",
+    )
+    .bind(request.request_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((payload, ledger)) = retained else {
+        return Ok(());
+    };
+    match project_namelock(
+        tx,
+        request,
+        Status::Succeeded,
+        &payload["result"],
+        ledger.as_deref(),
+    )
+    .await
+    {
+        // A retained result that does not qualify is still valid history.
+        Err(Error::InvalidInput) => Ok(()),
+        result => result,
+    }
+}
+
 macro_rules! text_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]

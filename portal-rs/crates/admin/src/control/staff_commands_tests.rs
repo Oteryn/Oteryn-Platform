@@ -1108,6 +1108,18 @@ async fn postgres_namelock_live_and_replayed_results_converge() -> TestResult {
     .await?;
     tx.commit().await?;
     assert_eq!(count().fetch_one(&f.db.pool).await?, 1);
+
+    // A success recorded before the projection existed reaches it on replay.
+    sqlx::query("DELETE FROM character_namelocks WHERE character_id=$1")
+        .bind(f.character)
+        .execute(&f.db.pool)
+        .await?;
+    for _ in 0..2 {
+        let mut tx = f.db.pool.begin().await?;
+        crate::control::store::project_retained_namelock(&mut tx, &request).await?;
+        tx.commit().await?;
+        assert_eq!(count().fetch_one(&f.db.pool).await?, 1);
+    }
     f.db.close().await;
     Ok(())
 }
