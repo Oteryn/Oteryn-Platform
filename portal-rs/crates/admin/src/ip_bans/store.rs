@@ -504,6 +504,17 @@ pub struct Listed {
     pub end_refused: bool,
 }
 
+/// The address and the staff note stay out of debug output.
+impl std::fmt::Debug for Listed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listed")
+            .field("sanction_stream_id", &self.sanction_stream_id)
+            .field("state", &self.state)
+            .field("decision_revision", &self.decision_revision)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Newest lineages first, older than `before` when given.
 pub async fn list(pool: &PgPool, before: Option<Uuid>) -> Result<Vec<Listed>, Error> {
     Ok(sqlx::query_as(

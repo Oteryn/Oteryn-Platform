@@ -273,7 +273,7 @@ pub async fn lift(
 }
 
 /// The newest revision of one lock.
-#[derive(sqlx::FromRow)]
+#[derive(Debug, sqlx::FromRow)]
 pub struct Listed {
     pub stream_id: Uuid,
     pub character_id: Uuid,
