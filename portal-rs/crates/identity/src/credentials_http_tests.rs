@@ -143,6 +143,10 @@ async fn sudo_totp_flow() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(response.headers()[header::LOCATION], path, "incorrect TOTP");
     assert_eq!(stored_grants().await?, (0, 0), "incorrect TOTP");
 
+    let response = post_sudo("current_password=test+password&totp=invalid").await?;
+    assert_eq!(response.headers()[header::LOCATION], path);
+    assert_eq!(stored_grants().await?, (0, 0));
+
     let fresh_step = (now()?.as_secs() / period).max(enrollment_step + 1);
     let code = totp.generate(fresh_step * period);
     let response = post_sudo(&format!("current_password=test+password&totp={code}")).await?;
@@ -162,6 +166,32 @@ async fn sudo_totp_flow() -> Result<(), Box<dyn std::error::Error>> {
         service.require_sudo(&Sha256::digest(rotated_raw)).await?,
         Some(id)
     );
+    assert_eq!(service.require_sudo(&hash).await?, None);
+    let rotated_hash = Sha256::digest(rotated_raw);
+    let method: String = sqlx::query_scalar(
+        "SELECT data->'sudo_proof'->>'method' FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(rotated_hash.as_slice())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(method, "password_totp");
+    for mutation in [
+        "UPDATE web_sessions SET sudo_until=sudo_until-interval '1 second' WHERE id_hash=$1",
+        "UPDATE web_sessions SET data=jsonb_set(data,'{sudo_proof,method}',to_jsonb('password'::text)) WHERE id_hash=$1",
+        "UPDATE web_sessions SET data=data-'sudo_proof' WHERE id_hash=$1",
+    ] {
+        let mut tx = pool.begin().await?;
+        sqlx::query(mutation)
+            .bind(rotated_hash.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        assert_eq!(
+            credentials::player_sudo(&mut *tx, &rotated_hash).await?,
+            None
+        );
+        tx.rollback().await?;
+    }
+    assert_eq!(service.require_sudo(&rotated_hash).await?, Some(id));
     db.close().await
 }
 
@@ -513,6 +543,11 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         .fetch_one(&pool)
         .await?;
         assert!(deadline_from_db);
+        let password_grant: bool = sqlx::query_scalar(
+            "SELECT data->'sudo_proof'=jsonb_build_object('method','password',
+                'verified_at',extract(epoch FROM sudo_until)-900) FROM web_sessions WHERE id_hash=$1",
+        ).bind(&hash).fetch_one(&pool).await?;
+        assert!(password_grant);
         let new_csrf: String =
             sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
                 .bind(&hash)

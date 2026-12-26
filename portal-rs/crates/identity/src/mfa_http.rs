@@ -32,7 +32,7 @@ use oteryn_web::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, types::time::OffsetDateTime};
+use sqlx::PgPool;
 use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
 const STAFF_CHALLENGE_RETURN_KEY: &str = "identity.staff_challenge_return";
@@ -2020,9 +2020,11 @@ async fn revoke_native(
     if active.is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let until: Option<OffsetDateTime> = sqlx::query_scalar("SELECT sudo_until FROM web_sessions WHERE id_hash=$1 AND account_id=$2 AND sudo_until>clock_timestamp() AND sudo_until<=clock_timestamp()+interval '15 minutes' AND least(idle_expires_at,absolute_expires_at)>clock_timestamp()")
-        .bind(hash).bind(request.id).fetch_optional(&mut *tx).await.map_err(unavailable)?;
-    let until = until.ok_or(StatusCode::FORBIDDEN)?;
+    let (_, until) = oteryn_identity::credentials::player_sudo(&mut *tx, &hash)
+        .await
+        .map_err(unavailable)?
+        .filter(|(owner, _)| *owner == request.id)
+        .ok_or(StatusCode::FORBIDDEN)?;
     let revoked =
         oteryn_gameauth::devices::revoke_remembered_for_owner(&mut tx, request.id, input.family)
             .await
@@ -2043,6 +2045,13 @@ async fn revoke_native(
         .map_err(unavailable)?
     {
         tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if oteryn_identity::credentials::player_sudo(&mut *tx, &hash)
+        .await
+        .map_err(unavailable)?
+        != Some((request.id, until))
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     let rotation = session::rotate_in_transaction(&request.session, &mut tx, until)
