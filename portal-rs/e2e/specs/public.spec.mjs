@@ -1,3 +1,4 @@
+import { checkNarrowPage } from './accessibility-360.mjs';
 import { test, expect } from '../fixtures.mjs';
 import { seedPasswordRange } from '../helpers.mjs';
 import {isHome} from '../shell.mjs';
@@ -75,6 +76,11 @@ async function sweepPublicLinks(homePage, info, group) {
       }
     });
     } finally { await page.close(); }
+  }
+  if (group === 0) {
+    expect((await page.goto(`/${lang}/legal/terms`)).status()).toBe(200);
+    expect((await page.getByRole('main').innerText()).length).toBeGreaterThan(1000);
+    await checkNarrowPage(page, info, 'legal-terms', true);
   }
   await info.attach('public-findings', { body: JSON.stringify({ links, failures, errors, expectedRefusalDiagnostics:diagnostics }, null, 2), contentType: 'application/json' });
   expect(failures).toEqual([]);

@@ -1,3 +1,4 @@
+import { checkNarrowPage } from './accessibility-360.mjs';
 import { randomUUID } from 'node:crypto';
 import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { pool } from '../helpers.mjs';
@@ -9,7 +10,7 @@ function fixtureId() {
   return `${id.slice(0, 14)}7${id.slice(15)}`;
 }
 
-test('a visitor picks a world, skill and vocation and sees the published ties', async ({ page }, info) => {
+test('a visitor picks a world, skill and vocation and sees the published ties', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
   const lang = info.project.metadata.locale;
   const t = messages('crates/ui/i18n', lang);
   const world = await seedWorld();
@@ -101,6 +102,7 @@ test('a visitor picks a world, skill and vocation and sees the published ties', 
     await expect(page.locator('main time')).toHaveAttribute('datetime', new Date(now * 1000).toISOString().replace('.000Z', 'Z'));
     await assertShell(page);
 
+    await checkNarrowPage(page, info, 'filtered-ranking');
     const selected = `/${lang}/rankings/magic?world=${world.id}&vocation=1`;
     await probe(page, `${selected}&page=21`, 400, { lang, message: t['rankings-bad-query'] });
     await probe(page, `/${lang}/rankings/magic?world=${missingId}`, 404, { lang, message: t['rankings-not-found'] });
@@ -109,6 +111,7 @@ test('a visitor picks a world, skill and vocation and sees the published ties', 
     await visit(page, selected, 503, { lang, message: t['rankings-unavailable'] });
     await expect(page.getByRole('table')).toHaveCount(0);
     await expect(form.getByLabel(t['rankings-vocation'])).toHaveValue('1');
+    await checkNarrowPage(page, info, 'ranking-unavailable');
   } finally {
     try {
       await db.query("DELETE FROM public_snapshots WHERE NOT is_watermark AND subject=ANY($1)", [[subject, ...rows.map(row => row.character_id)]]);

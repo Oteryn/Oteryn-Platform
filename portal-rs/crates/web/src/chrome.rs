@@ -669,6 +669,42 @@ fn permits_status_notices(policy: &str) -> bool {
     })
 }
 
+#[derive(askama::Template)]
+#[template(
+    source = r#"<section class="op-panel" aria-label="{{ oteryn_ui::text(lang, "staff-help-title") }}">
+<details class="op-disclosure" data-staff-help>
+<summary>{{ oteryn_ui::text(lang, "staff-help-title") }}</summary>
+<p>{{ oteryn_ui::text(lang, topic) }}</p>
+{% if let Some(origin) = origin %}
+<p>{{ oteryn_ui::text(lang, "staff-help-privacy") }}</p>
+<a rel="noreferrer" href="{{ origin }}/{{ lang }}/support/tickets/create?entry=bug">{{ oteryn_ui::text(lang, "staff-help-report") }}</a>
+{% endif %}</details></section>"#,
+    ext = "html"
+)]
+struct StaffHelp<'a> {
+    lang: &'a str,
+    topic: &'static str,
+    origin: Option<String>,
+}
+
+fn staff_topic(location: &str) -> Option<&'static str> {
+    let path = location.split('?').next()?;
+    let mut parts = path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|part| !matches!(*part, "pl" | "en"));
+    if !matches!(parts.next(), Some("admin" | "console")) || path.contains("/preview/") {
+        return None;
+    }
+    Some(match parts.next() {
+        Some("announcements" | "news" | "pages" | "events") => "staff-help-editor",
+        Some("forum") => "staff-help-forum",
+        Some("roles" | "access" | "invitations") => "staff-help-access",
+        Some("support" | "tickets") => "staff-help-case",
+        _ => "staff-help-default",
+    })
+}
+
 /// Give a module page that renders its own HTML document the shared header, footer and theme.
 /// Pages already built on the shared layout, non-HTML, encoded and oversized bodies pass through.
 async fn wrap_document(
@@ -720,8 +756,30 @@ async fn wrap_document(
             }
             chrome.groups.retain(|group| !group.links.is_empty());
         }
-        let composed = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))
+        let mut composed = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))
             .and_then(|(top, bottom)| inject(page, &top, &bottom));
+        let help = chrome
+            .staff_dashboard
+            .as_ref()
+            .filter(|_| parts.status.is_success())
+            .and_then(|_| staff_topic(path))
+            .and_then(|topic| {
+                let origin = (std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"))
+                    .then(oteryn_notify::smtp::configured_public_origin)
+                    .flatten();
+                askama::Template::render(&StaffHelp {
+                    lang: lang.unwrap_or(&chrome.lang),
+                    topic,
+                    origin,
+                })
+                .ok()
+            });
+        if let Some(help) = help {
+            let document = composed.get_or_insert_with(|| page.to_owned());
+            if let Some(end) = document.rfind("</main>") {
+                document.insert_str(end + "</main>".len(), &help);
+            }
+        }
         match composed {
             Some(page) if !status_notices => Some((page.replace(STATUS_NOTICE_SCRIPT, ""), lang)),
             Some(page) => Some((page, lang)),
@@ -1054,6 +1112,66 @@ mod tests {
             assert!(body.contains(&format!("LANG = '{document}'")));
             assert!(body.contains(&oteryn_ui::text(document, "skip")));
             assert!(!body.contains(&oteryn_ui::text(request, "skip")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staff_help_matches_panel_and_ticket_availability() -> Result<(), askama::Error> {
+        use super::{StaffHelp, staff_topic};
+        use askama::Template;
+        assert_eq!(staff_topic("/en/forum"), None);
+        assert_eq!(staff_topic("/admin/news/1/preview/en/2"), None);
+        assert_eq!(
+            staff_topic("/console/access?lang=en"),
+            Some("staff-help-access")
+        );
+        assert_eq!(
+            staff_topic("/pl/admin/support/tickets"),
+            Some("staff-help-case")
+        );
+        for (lang, title, report) in [
+            ("en", "Help with this page", "Report a panel bug"),
+            ("pl", "Pomoc na tej stronie", "Zgłoś błąd panelu"),
+        ] {
+            let mut help = StaffHelp {
+                lang,
+                topic: "staff-help-forum",
+                origin: None,
+            };
+            let off = help.render()?;
+            assert!(off.contains(title));
+            assert!(!off.contains("<a "));
+            help.origin = Some("https://portal.test".into());
+            let on = help.render()?;
+            assert!(on.contains(report));
+            assert!(on.contains(&format!(
+                "https://portal.test/{lang}/support/tickets/create?entry=bug"
+            )));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn staff_help_follows_the_document_on_staff_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::response::IntoResponse;
+        let registry = oteryn_ui::Registry::default();
+        for (path, staff, shown) in [
+            ("/admin/announcements", true, true),
+            ("/admin/forum", false, false),
+            ("/pl/forum", true, false),
+        ] {
+            let mut chrome = registry.chrome("en", path, oteryn_ui::Account::Anonymous);
+            chrome.staff_dashboard = staff.then(|| "/admin".into());
+            let response = axum::response::Html(
+                r#"<!doctype html><html lang="pl"><head><title>Forum</title></head><body><main>Forum</main></body></html>"#
+            ).into_response();
+            let html = wrap_document(response, &registry, path, &chrome, |_| {}).await;
+            let bytes = axum::body::to_bytes(html.into_body(), WRAP_LIMIT).await?;
+            let body = std::str::from_utf8(&bytes)?;
+            assert_eq!(body.contains("data-staff-help"), shown);
+            assert_eq!(body.contains("Przed publikacją sprawdź"), shown);
         }
         Ok(())
     }
