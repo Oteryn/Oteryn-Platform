@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ActivityResult",
+  "type": "object",
+  "properties": {
+    "completeness": {
+      "$ref": "#/$defs/Completeness"
+    },
+    "context": {
+      "$ref": "#/$defs/ActivityContext"
+    },
+    "filters": {
+      "$ref": "#/$defs/ActivityQuery"
+    },
+    "metric_revision": {
+      "type": "string"
+    },
+    "query_id": {
+      "$ref": "#/$defs/ActivityMetric"
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ActivityPoint"
+      }
+    },
+    "watermark": {
+      "$ref": "#/$defs/Watermark"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "context",
+    "filters",
+    "query_id",
+    "rows",
+    "metric_revision",
+    "watermark",
+    "completeness"
+  ],
+  "$defs": {
+    "ActivityContext": {
+      "type": "object",
+      "properties": {
+        "world_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "world_id"
+      ]
+    },
+    "ActivityFilters": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ActivityMetric": {
+      "type": "string",
+      "enum": [
+        "ccu_peak",
+        "dau",
+        "players_online",
+        "queue_drops",
+        "session_length"
+      ]
+    },
+    "ActivityPoint": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "length_bins": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Decimal"
+          },
+          "maxItems": 5,
+          "minItems": 5
+        },
+        "samples": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Decimal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Decimal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bucket"
+      ]
+    },
+    "ActivityQuery": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "grain": {
+          "$ref": "#/$defs/Grain"
+        },
+        "params": {
+          "$ref": "#/$defs/ActivityFilters"
+        },
+        "query_id": {
+          "$ref": "#/$defs/ActivityMetric"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "query_id",
+        "params",
+        "from",
+        "to",
+        "grain"
+      ]
+    },
+    "Completeness": {
+      "type": "string",
+      "enum": [
+        "PROVEN_COMPLETE_FOR_DECLARED_DURABLE_SCOPE",
+        "NO_KNOWN_GAP_BEST_EFFORT",
+        "PARTIAL",
+        "UNKNOWN"
+      ]
+    },
+    "Decimal": {
+      "description": "Exact nonnegative amount or count, including values outside JSON's safe integer range.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$"
+    },
+    "Grain": {
+      "type": "string",
+      "enum": [
+        "minute",
+        "hour",
+        "day"
+      ]
+    },
+    "Watermark": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

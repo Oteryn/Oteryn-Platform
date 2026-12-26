@@ -467,6 +467,7 @@ The full-shell harness enables every literal `*_ENABLED` switch discovered in cr
 | `GAME_AUTH_DEVICE_SESSIONS_ENABLED` | `true` |
 | `GAME_AUTH_NATIVE_EVIDENCE_ENABLED` | `true` |
 | `GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED` | `true` |
+| `GAME_AUTH_NATIVE_EVENT_INSTANCES_ENABLED` | `true` |
 | `GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED` | `true` |
 | `GATEWAY_NATIVE_LOGIN_ENABLED` | `true` |
 | `OTERYN_ACCOUNT_BADGES_ENABLED` | `true` |
@@ -497,6 +498,8 @@ The full-shell harness enables every literal `*_ENABLED` switch discovered in cr
 | `OTERYN_DAILY_PUZZLES_ENABLED` | `true` |
 | `OTERYN_DOWNLOADS_ENABLED` | `true` |
 | `OTERYN_ENV` | `testing` |
+| `OTERYN_IP_BANS_ENABLED` | `true` |
+| `OTERYN_NAME_LOCK_STREAM_ENABLED` | `true` |
 | `OTERYN_JOURNAL_REPORTS_ENABLED` | `true` |
 | `OTERYN_LCFA_ENABLED` | `true` |
 | `OTERYN_LEAGUE_ENABLED` | `true` |
@@ -504,6 +507,7 @@ The full-shell harness enables every literal `*_ENABLED` switch discovered in cr
 | `OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED` | `true` |
 | `OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED` | `true` |
 | `OTERYN_PREMIUM_ENABLED` | `true` |
+| `OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED` | `true` |
 | `OTERYN_REFUNDS_ENABLED` | `true` |
 | `OTERYN_REPORTS_ENABLED` | `true` |
 | `OTERYN_SEASON_PASS_ENABLED` | `true` |

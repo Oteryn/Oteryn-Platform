@@ -4076,3 +4076,28 @@ async fn postgres_phase3_hello_registers_only_allowlisted_operations() {
     assert_eq!(epoch, 3);
     db.close().await;
 }
+
+#[test]
+fn activity_analytics_registers_only_behind_its_switch() -> Result<(), Box<dyn std::error::Error>> {
+    let offered = || {
+        Vec::from([1, 2].map(|version| HelloOperation {
+            operation: "analytics.query".into(),
+            version,
+        }))
+    };
+    let versions = |phase2: &store::Phase2Allowlist| {
+        advertised(offered(), phase2, false)
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| entry.operation_version)
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|_| "hello refused")
+    };
+    let listed = store::Phase2Allowlist::new(vec!["analytics.query".into()])?;
+    assert_eq!(versions(&store::Phase2Allowlist::default())?, [0; 0]);
+    assert_eq!(versions(&listed)?, [1]);
+    assert_eq!(versions(&listed.with_activity(true))?, [1, 2]);
+    Ok(())
+}

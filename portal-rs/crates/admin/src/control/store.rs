@@ -23,6 +23,28 @@ pub(super) async fn project_namelock(
     {
         return Ok(());
     }
+    let failed = |error| match error {
+        oteryn_characters::commands::Error::Conflict => Error::Conflict,
+        _ => Error::Unavailable,
+    };
+    let id = |raw: Option<&str>| {
+        raw.and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or(Error::InvalidInput)
+    };
+    if request.operation == catalog::RENAME {
+        // A result that does not qualify is refused elsewhere; it renames nothing here.
+        if !result_schema::valid_operation_result(
+            &request.operation,
+            request.operation_version,
+            &request.params,
+            result,
+        ) {
+            return Ok(());
+        }
+        let name = result["name"].as_str().ok_or(Error::InvalidInput)?;
+        let character = id(request.target.character_id.as_deref())?;
+        return namelock::renamed(tx, character, name).await.map_err(failed);
+    }
     let (stream, revision, state, expiry) = match request.operation.as_str() {
         "staff.namelock" => (
             "sanction_id",
@@ -45,10 +67,6 @@ pub(super) async fn project_namelock(
     ) {
         return Err(Error::InvalidInput);
     }
-    let id = |raw: Option<&str>| {
-        raw.and_then(|value| Uuid::parse_str(value).ok())
-            .ok_or(Error::InvalidInput)
-    };
     namelock::apply(
         tx,
         namelock::Decision {
@@ -61,10 +79,7 @@ pub(super) async fn project_namelock(
         },
     )
     .await
-    .map_err(|error| match error {
-        oteryn_characters::commands::Error::Conflict => Error::Conflict,
-        _ => Error::Unavailable,
-    })
+    .map_err(failed)
 }
 
 /// Results recorded before the lock projection existed never reached it. An
@@ -183,8 +198,12 @@ impl Config {
 /// Explicit opt-in for pinned phase-2 and phase-3 operation names. A phase-3
 /// entry lets hello register the agent's advertisement; `operation` returns
 /// phase-2 operations alone, and `dispatched` adds the typed corrections.
+/// `activity` also admits version 2 of an allowlisted `analytics.query`.
 #[derive(Debug, Clone, Default)]
-pub struct Phase2Allowlist(Vec<String>);
+pub struct Phase2Allowlist {
+    operations: Vec<String>,
+    activity: bool,
+}
 
 impl Phase2Allowlist {
     pub fn new(operations: Vec<String>) -> Result<Self, Error> {
@@ -195,15 +214,38 @@ impl Phase2Allowlist {
         }) {
             return Err(Error::InvalidInput);
         }
-        Ok(Self(operations))
+        Ok(Self {
+            operations,
+            activity: false,
+        })
+    }
+
+    #[must_use]
+    pub fn with_activity(mut self, enabled: bool) -> Self {
+        self.activity = enabled;
+        self
+    }
+
+    pub(crate) fn activity(&self) -> bool {
+        self.activity
+    }
+
+    /// The wire versions that a signed phase-2 request may carry.
+    fn versions(&self) -> Vec<i32> {
+        let mut versions = vec![super::catalog::PHASE2_VERSION];
+        if self.activity {
+            versions.push(super::catalog::ACTIVITY_VERSION);
+        }
+        versions
     }
 
     pub fn from_env() -> Result<Self, Error> {
-        match std::env::var("PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS") {
-            Ok(raw) => Self::new(serde_json::from_str(&raw).map_err(|_| Error::InvalidInput)?),
-            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
-            Err(std::env::VarError::NotUnicode(_)) => Err(Error::InvalidInput),
-        }
+        let allowlist = match std::env::var("PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS") {
+            Ok(raw) => Self::new(serde_json::from_str(&raw).map_err(|_| Error::InvalidInput)?)?,
+            Err(std::env::VarError::NotPresent) => Self::default(),
+            Err(std::env::VarError::NotUnicode(_)) => return Err(Error::InvalidInput),
+        };
+        Ok(allowlist.with_activity(super::catalog::analytics_overview_enabled()))
     }
 
     pub(crate) fn operation(
@@ -211,7 +253,11 @@ impl Phase2Allowlist {
         name: &str,
         version: i32,
     ) -> Option<&'static super::catalog::GameOperation> {
-        if version == super::catalog::PHASE2_VERSION && self.0.iter().any(|op| op == name) {
+        let served = version == super::catalog::PHASE2_VERSION
+            || (self.activity
+                && name == "analytics.query"
+                && version == super::catalog::ACTIVITY_VERSION);
+        if served && self.operations.iter().any(|op| op == name) {
             super::catalog::phase2_operation(name)
         } else {
             None
@@ -235,7 +281,8 @@ impl Phase2Allowlist {
         name: &str,
         version: i32,
     ) -> Option<&'static super::catalog::GameOperation> {
-        if version == super::catalog::PHASE3_VERSION && self.0.iter().any(|op| op == name) {
+        if version == super::catalog::PHASE3_VERSION && self.operations.iter().any(|op| op == name)
+        {
             super::catalog::phase3_operation(name)
         } else {
             None
@@ -619,7 +666,7 @@ impl Store {
 
     pub(crate) fn valid_phase2_query(&self, name: &str, version: i32, params: &Value) -> bool {
         self.phase2_query(name, version).is_some()
-            && result_schema::valid_phase2_params(name, params)
+            && result_schema::valid_versioned_params(name, version, params)
     }
 
     pub(crate) async fn valid_phase2_query_receipt(
@@ -653,15 +700,13 @@ impl Store {
             .dispatched(&envelope.operation, version)
             .ok_or(Error::Disabled)?;
         let form = result_schema::query_form(operation.name, &envelope.params.0);
-        let minimum = catalog::ECONOMY_QUERIES
-            .iter()
-            .find(|query| Some(query.id) == form)
-            .filter(|_| operation.name == "analytics.query")
+        let minimum = form
+            .and_then(catalog::analytics_query)
             .map_or(operation.minimum, |query| query.minimum);
         if envelope.kind != operation.kind
             || envelope.risk_class < minimum
             || envelope.actor.permission != operation.permission
-            || !result_schema::valid_phase2_params(operation.name, &envelope.params.0)
+            || !result_schema::valid_versioned_params(operation.name, version, &envelope.params.0)
             || (envelope.kind == signer::Kind::Query && envelope.dry_run)
             || (envelope.kind == signer::Kind::Command && envelope.reason.is_none())
             || envelope.approvals.len() != approvals.len()
@@ -1083,7 +1128,7 @@ impl Store {
             (vec![], vec![])
         };
         if scope.is_some()
-            && self.phase2.0.iter().any(|name| {
+            && self.phase2.operations.iter().any(|name| {
                 catalog::dispatched_operation(name)
                     .is_some_and(|op| op.kind == signer::Kind::Command)
             })
@@ -1135,7 +1180,8 @@ impl Store {
                 AND CASE WHEN EXISTS (
                     SELECT 1 FROM audit_log signed WHERE signed.request_id=r.request_id
                     AND signed.action='admin.control.phase2.signed'
-                ) THEN $6 IS NOT NULL AND r.operation_version=$12 AND r.operation=ANY($11)
+                ) THEN $6 IS NOT NULL AND r.operation_version=ANY($12) AND r.operation=ANY($11)
+                    AND (r.operation_version=1 OR r.operation='analytics.query')
                   ELSE ($6::text[] IS NULL OR (r.kind='query' AND r.operation_version=1
                         AND NOT r.dry_run AND r.operation=ANY($6)))
                   END
@@ -1257,8 +1303,8 @@ impl Store {
                 .bind(scope.as_ref().map(|scope| scope.nodes))
                 .bind(scope.as_ref().map(|scope| scope.validity.not_before))
                 .bind(scope.as_ref().map(|scope| scope.validity.not_after))
-                .bind(&self.phase2.0)
-                .bind(super::catalog::PHASE2_VERSION)
+                .bind(&self.phase2.operations)
+                .bind(self.phase2.versions())
                 .bind(&eligible_schedules)
                 .bind(dispatch_state.as_ref().map(|state| &state.environment))
         };

@@ -2116,6 +2116,41 @@
     ]
   },
   {
+    "template": "templates/admin/analytics_overview.html",
+    "line": 26,
+    "action": "/console/analytics/overview",
+    "method": "GET",
+    "route_pattern": "/console/analytics/overview",
+    "crate": "admin",
+    "fields": [
+      "from",
+      "item",
+      "lang",
+      "to",
+      "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/analytics_overview.html",
+    "line": 58,
+    "action": "/console/analytics/overview",
+    "method": "POST",
+    "route_pattern": "/console/analytics/overview",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "item_type_id",
+      "lang",
+      "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/audit_evidence.html",
     "line": 15,
     "action": "/admin/audit-evidence",
@@ -2900,6 +2935,24 @@
     ]
   },
   {
+    "template": "templates/admin/host_lifecycle.html",
+    "line": 86,
+    "action": "/{lang}/admin/console/host",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/host",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "confirmation",
+      "preview_digest",
+      "preview_id",
+      "verb"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/incidents.html",
     "line": 33,
     "action": "/admin/incidents/{id}",
@@ -3271,6 +3324,67 @@
     ]
   },
   {
+    "template": "templates/admin/ip_bans.html",
+    "line": 19,
+    "action": "/{lang}/admin/console/ip-bans",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/ip-bans",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "address",
+      "days",
+      "note",
+      "reason_code"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/ip_bans.html",
+    "line": 41,
+    "action": "/{lang}/admin/console/ip-bans/step-up",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/ip-bans/step-up",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "code"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/ip_bans.html",
+    "line": 70,
+    "action": "/{lang}/admin/console/ip-bans",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/ip-bans",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "ban",
+      "days",
+      "note",
+      "reason_code",
+      "revision"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "replace"
+      },
+      {
+        "name": "action",
+        "value": "revoke"
+      }
+    ]
+  },
+  {
     "template": "templates/admin/live_worlds.html",
     "line": 22,
     "action": "/{lang}/admin/console/worlds",
@@ -3401,6 +3515,59 @@
       "attempts",
       "filters",
       "id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/name_locks.html",
+    "line": 19,
+    "action": "/{lang}/admin/console/name-locks",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/name-locks",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "character",
+      "days",
+      "note",
+      "reason"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/name_locks.html",
+    "line": 41,
+    "action": "/{lang}/admin/console/name-locks/step-up",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/name-locks/step-up",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "code"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/name_locks.html",
+    "line": 70,
+    "action": "/{lang}/admin/console/name-locks",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/name-locks",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "lock",
+      "note",
+      "reason",
+      "revision"
     ],
     "buttons": [
       null

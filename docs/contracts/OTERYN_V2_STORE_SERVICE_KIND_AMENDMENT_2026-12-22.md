@@ -29,8 +29,11 @@ Fixtures: [`fixtures/store-service-v1/`](fixtures/store-service-v1/). The `store
 | `store:permanent-prey-slot` | 1 | `permanent-prey-slot` |
 | `store:charm-expansion` | 1 | `charm-expansion` |
 | `store:character-name-change`, `store:character-sex-change` | 2 | equal to `offer_key` |
+| (r3) `store:blessings:all-regular-1`, `store:blessings:all-regular-5`, `store:blessings:twist-of-fate-5`, `store:death-redemption`, `store:temple-teleport`, `store:permanent-weekly-task-expansion`, `store:instant-reward-access-30`, `store:main-character-change` | 8 | equal to `offer_key` |
 
 Source: Game `425bbdb2882628f84c53a7109f04181a4996cc50`, `rulesets/economy/store/platform-catalogue.json`, where these 34 units are `COSMETIC`.
+
+(r3) Platform accepts the eight keys marked "(r3)" as Game defines them in `STORE_SERVICES_AMENDMENT_V1` (Game `3ec02fe520ba9b0b846d1797970cf810aeb0d5ac`, `docs/contracts/protocol-oteryn/v1/store-services-amendment-v1.md`). They use the refusal codes and the refund of this amendment unchanged. An offer with one of these keys is sold only from a revision that Game published with it as `SERVICE`, so none is sold before the Game release that grants it.
 
 Rules for every `SERVICE` unit:
 

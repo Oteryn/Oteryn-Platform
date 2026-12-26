@@ -27,6 +27,9 @@ achievement_feed_read_history [read-only]: source_authority character_id ownersh
 admin_approvals [read-only]: approval_id request_id approver approved_at decision created_at updated_at
 admin_control_admission [read-only]: environment admission_generation draining activation_confirmed
 admin_control_agents [read-only]: agent_id build advertised_operations served_worlds served_nodes owner_epoch last_seen_at created_at updated_at
+admin_control_analytics_buckets [read-only]: world_id query_id grain item_type bucket request_id completeness metric_revision watermark observed_at
+admin_control_analytics_refresh_items [read-only]: refresh_id query_id position state changed_at request_id code completeness metric_revision watermark observed_at
+admin_control_analytics_refreshes [read-only]: id actor world_id created_at expires_at closed_at
 admin_control_approvals [read-only]: id preview_id admin_id step_up_at approved_at created_at updated_at
 admin_control_bare_receipts [read-only]: environment dispatch_ref receipt_sha256 node_result recorded_at
 admin_control_command_intents [read-only]: id requester operation target params created_at reason requester_evidence approved_by dispatched
@@ -144,6 +147,7 @@ character_bootstrap_intents [read-only]: operation_id issuer_decision_id source_
 character_commands [read-only]: id source_revision issuer_decision_id command account_id target_account_id binding_json intent_json receipt_json state created_at updated_at
 character_create_web_limits: account_id surface window_start requests
 character_creation_policies [read-only]: world_id vocation_at_creation policy_revision observed_at created_at updated_at
+character_name_lock_revisions [read-only]: position publication_id stream_id character_id decision_revision state reason_code expires_at_ms locked_name decided_by decided_at
 character_placement_orders [read-only]: operation_id character_id reservation_id capture_id release_id compensate_id amount state character_revision refusal_code fenced
 character_placement_requests [read-only]: operation_id account_id request_id character_id source_world_id destination_world_id requested_sex expected_character_revision policy_revision expires_at created_at
 character_profile_events [read-only]: id account_id event_type created_at
@@ -215,6 +219,10 @@ identity_security_revocation_counter [read-only]: singleton position
 identity_security_revocation_suspensions [read-only]: sanction_id created_at
 identity_security_revocations [read-only]: position revocation_id account_id native_security_generation cause effective_at_ms created_at
 invoices [read-only]: id intent_id account_id amount currency created_at updated_at
+ip_ban_commands [read-only]: position operation_id sanction_stream_id decision_revision intent command_digest created_at
+ip_ban_counter [read-only]: singleton stream_epoch position
+ip_ban_results [read-only]: operation_id recovery_generation receipt_revision state result_code accepted_decision_revision stream_state effective_until_ms terminal result_digest received_at
+ip_bans [read-only]: sanction_stream_id state decision_revision policy_revision effective_at_ms expires_at_ms reason_code decided_by decided_at_ms audit_ref
 journal_export_requests [read-only]: account_id request_id limited_from
 league_audit [read-only]: envelope_id authority family world_id subject_id epoch revision recovery_generation received_at occurred_at_unix_ms
 league_event_questions [read-only]: authority world_id subject_id last_nonterminal
@@ -235,6 +243,7 @@ media: id alt_text mime_type width height created_at updated_at original_name
 media_references: media_id consumer created_at updated_at
 mutation_commit_deadlines [read-only]: transaction_id expires_at
 native_assignment_epoch_locks [read-only]: id
+native_event_instance_observations [read-only]: world_id channel_id assignment_epoch scope_ownership_generation readiness_source_revision node_identity observed_at_ms observation_json created_at updated_at
 native_game_signing_trust_key_versions [read-only]: profile_id trusted trusted_at revoked_at created_at updated_at
 native_game_signing_trust_profiles [read-only]: id issuer profile profile_version issuer_revision revoked_at created_at updated_at
 native_play_generations [read-only]: account_id generation updated_at
@@ -324,6 +333,7 @@ portal_worker_heartbeat [read-only]: singleton seen_at
 premium_audit [read-only]: request_id actor_id account_id event_name created_at
 premium_authority [read-only]: account_id authority_revision last_issued_at created_at updated_at
 premium_ledger [read-only]: request_id account_id actor_id event_type duration_days entitlement_id lifecycle_revision delta_seconds effective_from effective_until created_at
+premium_scroll_grants [read-only]: receipt_id account_id character_id world_id item_instance_id days result reason ledger_request_id decided_at
 privileged_role_grants [read-only]: id target role requester permissions version approved_by expires_at revocation declined_by assignment_created_at operator_approved_at
 profile_b_authority [read-only]: account_id authority_revision last_issued_at created_at updated_at
 profile_b_change_head [read-only]: singleton position

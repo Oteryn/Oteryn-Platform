@@ -2,7 +2,7 @@
 use super::Error;
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Analytics {
     GoldSupply,
     GoldSourcesSinks,

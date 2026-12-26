@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 719 | 706 |
+| admin | 754 | 741 |
 | content | 153 | 153 |
 | identity | 140 | 140 |
 | web | 98 | 98 |
@@ -101,6 +101,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/analytics.html:5` · `GET /admin/analytics/levels` · `family`, `from`, `to`, `world`
 - `templates/admin/analytics_economy.html:5` · `GET /admin/analytics/economy` · `from`, `to`, `world`
 - `templates/admin/analytics_health.html:5` · `GET /admin/analytics/health` · `world`
+- `templates/admin/analytics_overview.html:26` · `GET /console/analytics/overview` · `from`, `item`, `lang`, `to`, `world`
+- `templates/admin/analytics_overview.html:58` · `POST /console/analytics/overview` · `item_type_id`, `lang`, `world`
 - `templates/admin/audit_evidence.html:15` · `POST /admin/audit-evidence` · `day`, `scope`
 - `templates/admin/character_actions.html:30` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `destination_kind`, `{{ input.name }}`
 - `templates/admin/character_cases.html:26` · `GET /admin/character-cases` · `operation`, `ticket`
@@ -139,6 +141,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/host_lifecycle.html:34` · `POST /{lang}/admin/console/host` · `reason`, `verb`
 - `templates/admin/host_lifecycle.html:46` · `POST /{lang}/admin/console/host` · `confirmation`, `reason`, `verb`
 - `templates/admin/host_lifecycle.html:58` · `POST /{lang}/admin/console/host/step-up` · `code`
+- `templates/admin/host_lifecycle.html:86` · `POST /{lang}/admin/console/host` · `confirmation`, `preview_digest`, `preview_id`, `verb`
 - `templates/admin/incidents.html:33` · `GET /admin/incidents/{id}` · `from`, `through`
 - `templates/admin/incidents.html:86` · `GET /admin/incidents` · `case_id`
 - `templates/admin/incidents.html:102` · `POST /admin/incidents` · `account_ref`, `alarm_id`, `character_id`, `investigator`, `node_id`, `request_key`, `world_id`
@@ -159,6 +162,9 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/integrity_watchlist.html:5` · `POST /console/integrity/watchlist` · `days`, `reason`, `subject`, `submission`
 - `templates/admin/integrity_watchlist.html:21` · `POST /console/integrity/watchlist/{id}` · `action`, `days`, `reason`, `submission`
 - `templates/admin/integrity_watchlist.html:30` · `POST /console/integrity/watchlist/{id}` · `action`, `reason`, `submission`
+- `templates/admin/ip_bans.html:19` · `POST /{lang}/admin/console/ip-bans` · `action`, `address`, `days`, `note`, `reason_code`
+- `templates/admin/ip_bans.html:41` · `POST /{lang}/admin/console/ip-bans/step-up` · `code`
+- `templates/admin/ip_bans.html:70` · `POST /{lang}/admin/console/ip-bans` · `action`, `ban`, `days`, `note`, `reason_code`, `revision`
 - `templates/admin/live_worlds.html:22` · `GET /{lang}/admin/console/worlds` · `agent`, `world`
 - `templates/admin/live_worlds.html:46` · `POST /{lang}/admin/console/worlds` · `next`, `operation`
 - `templates/admin/live_worlds.html:66` · `POST /{lang}/admin/console/worlds/drain` · `{{ field.name }}`
@@ -167,6 +173,9 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/mail_outbox.html:94` · `POST /admin/mail-outbox/retry-kind` · `filters`, `kind`, `request_id`
 - `templates/admin/mail_outbox.html:130` · `POST /admin/mail-outbox/cancel` · `attempts`, `filters`, `id`
 - `templates/admin/mail_outbox.html:130` · `POST /admin/mail-outbox/retry` · `attempts`, `filters`, `id`
+- `templates/admin/name_locks.html:19` · `POST /{lang}/admin/console/name-locks` · `action`, `character`, `days`, `note`, `reason`
+- `templates/admin/name_locks.html:41` · `POST /{lang}/admin/console/name-locks/step-up` · `code`
+- `templates/admin/name_locks.html:70` · `POST /{lang}/admin/console/name-locks` · `action`, `lock`, `note`, `reason`, `revision`
 - `templates/admin/newsletter/index.html:17` · `POST /admin/newsletter` · `audience`, `body_en`, `body_pl`, `request_key`, `subject_en`, `subject_pl`
 - `templates/admin/newsletter/preview.html:38` · `POST /admin/newsletter/{id}/test` · `locale`
 - `templates/admin/newsletter/preview.html:52` · `POST /admin/newsletter/{id}/send` · `current_password`

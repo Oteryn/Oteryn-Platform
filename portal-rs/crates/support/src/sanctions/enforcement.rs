@@ -482,13 +482,13 @@ async fn record_after(
     }))
 }
 
-fn text(value: impl ToString) -> Value {
+pub(super) fn text(value: impl ToString) -> Value {
     Value::String(value.to_string())
 }
-fn object(fields: Vec<(&str, Value)>) -> Value {
+pub(super) fn object(fields: Vec<(&str, Value)>) -> Value {
     Value::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
-fn uuid7(value: Option<&Value>) -> Result<Uuid, Error> {
+pub(super) fn uuid7(value: Option<&Value>) -> Result<Uuid, Error> {
     let Some(Value::String(raw)) = value else {
         return Err(Error::Invalid);
     };
@@ -499,7 +499,7 @@ fn uuid7(value: Option<&Value>) -> Result<Uuid, Error> {
     super::valid_id(id).map_err(|_| Error::Invalid)?;
     Ok(id)
 }
-fn integer(value: Option<&Value>, min: i64, max: i64) -> Result<i64, Error> {
+pub(super) fn integer(value: Option<&Value>, min: i64, max: i64) -> Result<i64, Error> {
     let n = match value {
         Some(Value::Signed(n)) => *n,
         Some(Value::Unsigned(n)) => i64::try_from(*n).map_err(|_| Error::Invalid)?,
@@ -511,13 +511,13 @@ fn integer(value: Option<&Value>, min: i64, max: i64) -> Result<i64, Error> {
         Err(Error::Invalid)
     }
 }
-fn string(value: Option<&Value>) -> Result<&str, Error> {
+pub(super) fn string(value: Option<&Value>) -> Result<&str, Error> {
     match value {
         Some(Value::String(s)) => Ok(s),
         _ => Err(Error::Invalid),
     }
 }
-fn exact(value: &Value, members: &[&str]) -> Result<(), Error> {
+pub(super) fn exact(value: &Value, members: &[&str]) -> Result<(), Error> {
     match value {
         Value::Object(fields)
             if fields.len() == members.len()
@@ -924,9 +924,9 @@ pub(super) async fn ingest_test_receipt(pool: &PgPool, body: &[u8]) -> Result<()
     ingest(pool, &receipt, body).await
 }
 
-struct Budget(Mutex<(Instant, u32)>);
+pub(super) struct Budget(Mutex<(Instant, u32)>);
 impl Budget {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Mutex::new((Instant::now(), 0)))
     }
     fn take(&self, limit: u32) -> Option<bool> {
@@ -951,7 +951,7 @@ struct Shared {
     results_probe: Router,
 }
 
-fn policy(enabled: bool, group: &str, max: usize, json: JsonRule) -> RoutePolicy {
+pub(super) fn policy(enabled: bool, group: &str, max: usize, json: JsonRule) -> RoutePolicy {
     RoutePolicy {
         enabled,
         group: group.into(),
@@ -964,22 +964,13 @@ fn policy(enabled: bool, group: &str, max: usize, json: JsonRule) -> RoutePolicy
 /// `identities` is the complete process map: it must hold the dedicated
 /// reader and results bindings and every other internal binding (§1.2).
 pub fn router(pool: PgPool, settings: Settings, identities: Arc<IdentityMap>) -> Router {
-    // A body-independent probe through the shared guard gives the §1.3 order:
-    // flag and identity, then the peer budget, then transport and body.
-    let probe = |enabled, group| {
-        guard::protect(
-            Router::new().route("/", post(|| async { StatusCode::NO_CONTENT })),
-            identities.clone(),
-            policy(enabled, group, 2, JsonRule::Object),
-        )
-    };
     let shared = Arc::new(Shared {
         pool,
         limit: settings.requests_per_minute,
         reader: Budget::new(),
         results: Budget::new(),
-        reader_probe: probe(settings.reader_enabled, READER_GROUP),
-        results_probe: probe(settings.results_enabled, RESULTS_GROUP),
+        reader_probe: probe(&identities, settings.reader_enabled, READER_GROUP),
+        results_probe: probe(&identities, settings.results_enabled, RESULTS_GROUP),
     });
     let reader = guard::protect(
         Router::new()
@@ -1007,7 +998,45 @@ pub fn router(pool: PgPool, settings: Settings, identities: Arc<IdentityMap>) ->
 }
 
 async fn peer(State(shared): State<Arc<Shared>>, request: Request, next: Next) -> Response {
-    let results = request.uri().path() == RESULTS_PATH;
+    if request.uri().path() == RESULTS_PATH {
+        admitted(
+            &shared.results_probe,
+            &shared.results,
+            shared.limit,
+            request,
+            next,
+        )
+        .await
+    } else {
+        admitted(
+            &shared.reader_probe,
+            &shared.reader,
+            shared.limit,
+            request,
+            next,
+        )
+        .await
+    }
+}
+
+/// A body-independent route behind the shared guard, for [`admitted`].
+pub(super) fn probe(identities: &Arc<IdentityMap>, enabled: bool, group: &str) -> Router {
+    guard::protect(
+        Router::new().route("/", post(|| async { StatusCode::NO_CONTENT })),
+        identities.clone(),
+        policy(enabled, group, 2, JsonRule::Object),
+    )
+}
+
+/// The §1.3 order: flag and identity through `probe`, then the peer budget, then
+/// transport and body in the guarded route itself.
+pub(super) async fn admitted(
+    target: &Router,
+    budget: &Budget,
+    limit: u32,
+    request: Request,
+    next: Next,
+) -> Response {
     let mut probe = Request::new(Body::from("{}"));
     *probe.method_mut() = Method::POST;
     probe.headers_mut().insert(
@@ -1017,11 +1046,6 @@ async fn peer(State(shared): State<Arc<Shared>>, request: Request, next: Next) -
     if let Some(client) = request.extensions().get::<VerifiedClient>() {
         probe.extensions_mut().insert(client.clone());
     }
-    let target = if results {
-        &shared.results_probe
-    } else {
-        &shared.reader_probe
-    };
     let auth = match target.clone().oneshot(probe).await {
         Ok(response) => response,
         Err(never) => match never {},
@@ -1029,12 +1053,7 @@ async fn peer(State(shared): State<Arc<Shared>>, request: Request, next: Next) -
     if auth.status() != StatusCode::NO_CONTENT {
         return guard::failure(auth.status());
     }
-    let budget = if results {
-        &shared.results
-    } else {
-        &shared.reader
-    };
-    match budget.take(shared.limit) {
+    match budget.take(limit) {
         Some(true) => {}
         Some(false) => {
             let mut response = guard::failure(StatusCode::TOO_MANY_REQUESTS);
@@ -1056,7 +1075,7 @@ async fn peer(State(shared): State<Arc<Shared>>, request: Request, next: Next) -
     response
 }
 
-async fn response_headers(request: Request, next: Next) -> Response {
+pub(super) async fn response_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     if response.status() != StatusCode::OK {
         *response.body_mut() = Body::empty();
@@ -1076,7 +1095,9 @@ fn json(bytes: Vec<u8>) -> Response {
     );
     response
 }
-fn answer(outcome: Result<Result<Vec<u8>, Error>, tokio::time::error::Elapsed>) -> Response {
+pub(super) fn answer(
+    outcome: Result<Result<Vec<u8>, Error>, tokio::time::error::Elapsed>,
+) -> Response {
     match outcome {
         Ok(Ok(bytes)) => json(bytes),
         Ok(Err(Error::Invalid)) => guard::failure(StatusCode::BAD_REQUEST),
@@ -1085,7 +1106,7 @@ fn answer(outcome: Result<Result<Vec<u8>, Error>, tokio::time::error::Elapsed>) 
         _ => guard::failure(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
-const TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn stream(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     let Some(Ok(page)) = request

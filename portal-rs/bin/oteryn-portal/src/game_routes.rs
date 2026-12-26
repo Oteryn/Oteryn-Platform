@@ -10,6 +10,7 @@
 //! | v2 `character-services/{state,watermark}` | `PORTAL_CHARACTER_SERVICES_PROJECTION_ENABLED` | `PORTAL_CHARACTER_SERVICES_IDENTITY` |
 //! | `character-bootstrap-intents/read` | `GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_ENABLED` | `GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_MTLS_CLIENT_IDENTITY` |
 //! | `premium-snapshots/read` | `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED` | `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY` |
+//! | `premium-scroll-grants` | `OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED` with `OTERYN_PREMIUM_ENABLED` | `OTERYN_PREMIUM_SCROLL_GRANTS_IDENTITY` |
 //! | `loyalty-snapshots/read` | `PRODUCTS_ENTITLEMENTS_LOYALTY_SNAPSHOT_ENABLED` | `PRODUCTS_ENTITLEMENTS_LOYALTY_SNAPSHOT_MTLS_CLIENT_IDENTITY` |
 //! | `profile-b/authority/read` | `PRODUCTS_ENTITLEMENTS_PROFILE_B_AUTHORITY_ENABLED` | `PRODUCTS_ENTITLEMENTS_PROFILE_B_AUTHORITY_MTLS_CLIENT_IDENTITY` |
 //! | `profile-b/changes/read` | `PRODUCTS_ENTITLEMENTS_PROFILE_B_CHANGES_ENABLED` | `PRODUCTS_ENTITLEMENTS_PROFILE_B_CHANGES_MTLS_CLIENT_IDENTITY` |
@@ -21,6 +22,9 @@
 //! | `playerdata/progress/{record,watermark}` (G-11) | `PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_PROGRESS_SAN` |
 //! | `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_READER_IDENTITY` |
 //! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
+//! | v2 `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` (IP bans) | `OTERYN_IP_BANS_ENABLED` | `OTERYN_IP_BANS_READER_IDENTITY` |
+//! | v2 `support/enforcement-commands/results` (IP bans) | `OTERYN_IP_BANS_ENABLED` | `OTERYN_IP_BANS_RESULTS_IDENTITY` |
+//! | `support/character-name-locks/stream/read` | `OTERYN_NAME_LOCK_STREAM_ENABLED` | `OTERYN_NAME_LOCK_STREAM_IDENTITY` |
 //!
 //! With restore enabled, enforcement results also require the reconciliation
 //! participant, a qualified environment, a mounted restore route and dedicated
@@ -58,7 +62,7 @@ use oteryn_internal_api::{
 };
 use oteryn_playerdata::{journal, sessions};
 use oteryn_store::{delivery, loyalty, premium, premium::profile_b, purchase};
-use oteryn_support::sanctions::enforcement;
+use oteryn_support::sanctions::{enforcement, ip_bans, name_locks};
 use sqlx::PgPool;
 use std::{collections::BTreeMap, sync::Arc};
 use tower::ServiceExt;
@@ -638,6 +642,11 @@ impl Routes {
             premium_settings,
             identities.clone(),
         );
+        let scroll_grants = premium::scroll_grants::router(
+            pool.clone(),
+            valid && premium::scroll_grants::enabled(get),
+            identities.clone(),
+        );
         let mut profile_b_settings = profile_b::http::Settings::from_lookup(get);
         profile_b_settings.authority_enabled &= valid;
         profile_b_settings.changes_enabled &= valid;
@@ -721,6 +730,16 @@ impl Routes {
         let enforcement_exchange_available =
             guarded_route_configured(&enforcement, enforcement::COMMAND_PATH).await
                 && guarded_route_configured(&enforcement, enforcement::RESULTS_PATH).await;
+        let ip_bans = ip_bans::router(
+            pool.clone(),
+            valid && ip_bans::enabled(get),
+            identities.clone(),
+        );
+        let name_locks = name_locks::router(
+            pool.clone(),
+            valid && name_locks::enabled(get),
+            identities.clone(),
+        );
         // G-4 character families: ingest only on this listener; the T24
         // prerequisite and APP_ENV are checked in `ingest_config`.
         let mut g4 = families::ingest_config(get);
@@ -773,6 +792,9 @@ impl Routes {
                 .merge(replay_commands)
                 .merge(purchase)
                 .merge(enforcement)
+                .merge(ip_bans)
+                .merge(name_locks)
+                .merge(scroll_grants)
                 .merge(online)
                 .merge(character_families),
             diverted: Diverted {
@@ -856,6 +878,7 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
                 SERVICES_IDENTITY => services::PROJECTION_GROUP,
                 BOOTSTRAP_IDENTITY => bootstrap::GROUP,
                 PREMIUM_IDENTITY => premium::http::GROUP,
+                premium::scroll_grants::IDENTITY => premium::scroll_grants::GROUP,
                 LOYALTY_IDENTITY => loyalty::http::GROUP,
                 profile_b::http::AUTHORITY_IDENTITY => profile_b::http::AUTHORITY_GROUP,
                 profile_b::http::CHANGES_IDENTITY => profile_b::http::CHANGES_GROUP,
@@ -866,9 +889,16 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
                 journal::PROGRESS_IDENTITY => journal::PROGRESS_GROUP,
                 enforcement::READER_IDENTITY => enforcement::READER_GROUP,
                 enforcement::RESULTS_IDENTITY => enforcement::RESULTS_GROUP,
+                ip_bans::READER_IDENTITY => ip_bans::READER_GROUP,
+                ip_bans::RESULTS_IDENTITY => ip_bans::RESULTS_GROUP,
+                name_locks::IDENTITY => name_locks::GROUP,
                 other => other,
             };
-            if group.starts_with("support-enforcement-") && !dns_name(raw) {
+            let dns_only = group.starts_with("support-enforcement-")
+                || group.starts_with("support-ip-ban-")
+                || group == name_locks::GROUP
+                || group == premium::scroll_grants::GROUP;
+            if dns_only && !dns_name(raw) {
                 return Err(ConfigError);
             }
             // Keep valid analytics SANs reserved for overlap checks even with ingest off.

@@ -94,5 +94,5 @@ version = "6.0.0"
 default-features = false
 features = ["std"]
 
-[dev-dependencies.oteryn-gameauth]
+[dependencies.oteryn-gameauth]
 workspace = true
