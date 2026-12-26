@@ -113,7 +113,16 @@ async function huntingPlacesLayer(browser, page, origin) {
     async function focused(locator) {
       assert.equal(await locator.evaluate(node => node === document.activeElement), true);
     }
-    for (const width of [390, 1440]) {
+    async function openDrawer(id) {
+      const drawer = page.locator(id);
+      await drawer.waitFor();
+      if (page.viewportSize().width <= 640) {
+        assert.equal(await drawer.evaluate(node => node.open), false);
+        await drawer.locator(':scope > summary').click();
+      }
+      assert.equal(await drawer.evaluate(node => node.open), true);
+    }
+    for (const width of [360, 390, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       for (const lang of ['en', 'pl']) {
         const response = await page.goto(`${origin}/${lang}/atlas?x=100&y=200&z=7&zoom=0`);
@@ -121,6 +130,7 @@ async function huntingPlacesLayer(browser, page, origin) {
         assert.match(response.headers()['content-security-policy'], /connect-src 'self'/);
         const labels = await (await page.request.get(`${origin}/atlas/spawns-text/${lang}`)).json();
         await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
+        await openDrawer('#atlas-spawns');
         const groups = page.locator('.spawn-panel>ul').first().locator(':scope >li');
         assert.equal(await groups.count(), 1);
         const spawnDetails = groups.first().locator('details');
@@ -137,6 +147,7 @@ async function huntingPlacesLayer(browser, page, origin) {
         const place = page.getByRole('link', { name: labels.place });
         assert.match(await place.getAttribute('href'), /x=100.*y=200.*z=7.*zoom=0/);
 
+        await openDrawer('#atlas-controls');
         await page.locator('#out').focus();
         await page.keyboard.press('Tab');
         const zoom = page.locator('#in');
@@ -170,6 +181,8 @@ async function huntingPlacesLayer(browser, page, origin) {
         await focused(fullscreen);
         const spawnLayer = page.getByRole('checkbox', { name: labels.spawns });
         await page.keyboard.press('Tab');
+        await focused(page.locator('#atlas-spawns > summary'));
+        await page.keyboard.press('Tab');
         await focused(spawnLayer);
         await page.keyboard.press('Space');
         assert.equal(await spawnLayer.isChecked(), false);
@@ -192,6 +205,8 @@ async function huntingPlacesLayer(browser, page, origin) {
     });
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
+    await openDrawer('#atlas-spawns');
+    await openDrawer('#atlas-controls');
     const linkedSpawn = page.locator('.spawn-panel details').first();
     await linkedSpawn.locator('summary').click();
     const publication = new URL(page.url()).searchParams.get('version');
@@ -212,6 +227,7 @@ async function huntingPlacesLayer(browser, page, origin) {
     assert.match(await page.locator('.spawn-panel nav a').getAttribute('href'), /zoom=1/);
     assert.deepEqual(errors, []);
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
+    await openDrawer('#atlas-spawns');
     const markerInput = page.getByRole('textbox', {name:'Marker label (1–80 characters)'});
     await markerInput.focus();
     await page.keyboard.type('Browser marker');
@@ -268,6 +284,7 @@ async function huntingPlacesLayer(browser, page, origin) {
     let release; const held=new Promise(resolve=>{release=resolve;});
     await page.route('**/atlas/spawns?*',async route=>{await held; await route.continue();});
     await page.reload();
+    await openDrawer('#atlas-spawns');
     await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
     const item = page.getByRole('listitem').filter({has:page.getByRole('link',{name:'Browser marker',exact:true})});
     const remove = item.getByRole('button',{name:'Delete marker'});
@@ -297,12 +314,13 @@ async function huntingPlacesLayer(browser, page, origin) {
     });
     for (const [lang, label] of [['en', 'No ordinary respawn'], ['pl', 'Brak zwykłego odrodzenia']]) {
       await page.goto(`${origin}/${lang}/atlas?x=100&y=200&z=7&zoom=0`);
+      await openDrawer('#atlas-spawns');
       const details = page.locator('.spawn-panel>ul details').first();
       await details.locator('summary').click();
       assert.ok((await details.locator('p').first().textContent()).includes(label),
         `fixed-at-reset spawn must show "${label}"`);
     }
     assert.deepEqual(errors,[]);
-    console.log('Browser: 390/1440 px, PL/EN, grouping, viewport counts, place link, keyboard, private marker persistence/deletion, CSRF and report refusal passed');
+    console.log('Browser: 360/390/1440 px, PL/EN, grouping, viewport counts, place link, keyboard, private marker persistence/deletion, CSRF and report refusal passed');
   } finally { await browser.close(); }
 })().catch(error=>{console.error(error);process.exitCode=1;});

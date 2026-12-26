@@ -881,7 +881,6 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     rows!("payment_reconciliation_discrepancies", "kind, resolved_at", "resolved_by=$1"),
     rows!("puzzle_browser_publication_receipts", "puzzle_id", "actor=$1"),
     rows!("staff_create_receipts", "operation", "actor=$1"),
-    rows!("staff_invite_requests", "request_key", "invited_by=$1"),
     rows!("staff_kick_requests", "generation", "actor_id=$1"),
     rows!("status_publications", "result_id, published_at", "actor_id=$1"),
     rows!("store_active_catalog", "catalog_revision, updated_at", "activated_by=$1"),

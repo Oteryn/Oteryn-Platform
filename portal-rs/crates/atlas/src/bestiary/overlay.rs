@@ -8,6 +8,7 @@ use tokio::io::AsyncReadExt;
 /// the bestiary layer gets its markers from the accessible list in the template.
 #[derive(Serialize)]
 pub(super) struct View {
+    fullscreen: crate::web::Fullscreen,
     manifests: Vec<Manifest>,
     markers: [(); 0],
     x: u32,
@@ -22,6 +23,7 @@ impl View {
         snapshot: &Snapshot,
         map: &Map,
         query: &PageQuery,
+        lang: &str,
     ) -> Result<Option<Self>> {
         let id = snapshot.world_version_id;
         let commit = &snapshot.world_version;
@@ -88,6 +90,7 @@ impl View {
             return Err(Error::BadInput);
         }
         Ok(Some(Self {
+            fullscreen: crate::web::Fullscreen::new(lang),
             manifests,
             markers: [],
             x,

@@ -1,6 +1,7 @@
 //! Staff announcement editing through the shared panel guard and announcement service.
 use super::*;
 use crate::preview;
+use axum::http::Uri;
 use axum::{
     Extension, Form, Router,
     extract::{Path, Query, State},
@@ -63,9 +64,27 @@ fn routes<A: AccountStateReader + Clone + 'static>(pool: PgPool, accounts: A) ->
         .layer(Extension(accounts))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
 }
+fn suffix(uri: &Uri) -> &'static str {
+    for pair in uri.query().unwrap_or_default().split('&') {
+        match pair {
+            "lang=en" => return "?lang=en",
+            "lang=pl" => return "?lang=pl",
+            _ => {}
+        }
+    }
+    ""
+}
+
+fn language(uri: &Uri, headers: &HeaderMap) -> &'static str {
+    suffix(uri)
+        .strip_prefix("?lang=")
+        .unwrap_or_else(|| oteryn_ui::preferred_language(headers))
+}
+
 #[derive(askama::Template)]
 #[template(path = "content/announcements.html", config = "src/pages/askama.toml")]
 struct Page {
+    suffix: &'static str,
     lang: &'static str,
     messages: fluent_bundle::FluentBundle<fluent_bundle::FluentResource>,
     next: u64,
@@ -73,11 +92,11 @@ struct Page {
     csrf: String,
     request_key: Option<Uuid>,
     action: String,
-    links: Vec<(String, String, String)>,
+    links: Vec<(String, String)>,
     discovery_id: Option<Uuid>,
     version: i64,
     fields: Vec<(&'static str, String)>,
-    rows: Vec<(Uuid, String, String)>,
+    rows: Vec<(Uuid, String, String, String)>,
     history: String,
     history_label: String,
 }
@@ -120,11 +139,22 @@ fn messages(
 async fn index(
     State(pool): State<PgPool>,
     axum::extract::Query(q): axum::extract::Query<crate::Pagination>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let lang = oteryn_ui::preferred_language(&headers);
-    let rows = sqlx::query_as("SELECT id,title,publication_state FROM announcements ORDER BY updated_at DESC,id DESC LIMIT 500 OFFSET $1").bind(q.offset(500)).fetch_all(&pool).await.map_err(unavailable)?;
+    let lang = language(&uri, &headers);
+    let rows = sqlx::query_as(
+        "SELECT id, CASE WHEN $2='pl' THEN coalesce(title_pl,title) ELSE title END,
+         publication_state, CASE WHEN $2='pl' AND title_pl IS NOT NULL THEN 'pl' ELSE 'en' END
+         FROM announcements ORDER BY updated_at DESC,id DESC LIMIT 500 OFFSET $1",
+    )
+    .bind(q.offset(500))
+    .bind(lang)
+    .fetch_all(&pool)
+    .await
+    .map_err(unavailable)?;
     Ok(Page {
+        suffix: suffix(&uri),
         lang,
         messages: messages(lang)?,
         next: q.next(),
@@ -161,9 +191,10 @@ fn unavailable(_: impl std::fmt::Display) -> StatusCode {
 }
 async fn new(
     Extension(session): Extension<BrowserSession>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let lang = oteryn_ui::preferred_language(&headers);
+    let lang = language(&uri, &headers);
     let fields = FIELDS
         .iter()
         .map(|name| {
@@ -182,12 +213,13 @@ async fn new(
         .collect();
     let csrf = session.csrf_token().await.map_err(unavailable)?;
     Ok(Page {
+        suffix: suffix(&uri),
         lang,
         messages: messages(lang)?,
         next: 0,
         more: false,
         csrf,
-        action: "/admin/announcements".into(),
+        action: format!("/admin/announcements{}", suffix(&uri)),
         request_key: Some(Uuid::now_v7()),
         discovery_id: None,
         version: 0,
@@ -203,9 +235,10 @@ async fn edit(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
     Extension(session): Extension<BrowserSession>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let lang = oteryn_ui::preferred_language(&headers);
+    let lang = language(&uri, &headers);
     let row =
         sqlx::query("SELECT to_jsonb(a) AS data,lock_version FROM announcements a WHERE id=$1")
             .bind(id)
@@ -233,16 +266,20 @@ async fn edit(
             data[label].as_str(),
         )
     })
-    .map(|(locale, _, _, _)| preview::link(&base, locale, version))
+    .map(|(locale, _, _, _)| {
+        let (url, target, _) = preview::link(&base, locale, version);
+        (url, target)
+    })
     .collect();
     let csrf = session.csrf_token().await.map_err(unavailable)?;
     Ok(Page {
+        suffix: suffix(&uri),
         lang,
         messages: messages(lang)?,
         next: 0,
         more: false,
         csrf,
-        action: format!("/admin/announcements/{id}/edit"),
+        action: format!("/admin/announcements/{id}/edit{}", suffix(&uri)),
         version,
         links,
         discovery_id: Some(id),
@@ -260,12 +297,13 @@ async fn history(
     Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
     Query(query): Query<revisions::Query>,
-    chrome: Option<Extension<oteryn_ui::Chrome>>,
+    uri: Uri,
+    headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     revisions::history(
         &pool,
         Target::Announcement(id),
-        revisions::language(chrome.as_deref()),
+        language(&uri, &headers),
         query,
         &session,
     )
@@ -277,6 +315,7 @@ async fn restore<A: AccountStateReader + Clone + 'static>(
     Extension(accounts): Extension<A>,
     Extension(context): Extension<CheckContext>,
     Path((id, source)): Path<(Uuid, i64)>,
+    uri: Uri,
     Form(form): Form<revisions::Restore<i64>>,
 ) -> Result<Redirect, StatusCode> {
     let auth = Authorizer::new(pool.clone(), accounts);
@@ -290,7 +329,7 @@ async fn restore<A: AccountStateReader + Clone + 'static>(
         )
         .await
         .map_err(status)?;
-    Ok(editor_redirect(id))
+    Ok(editor_redirect(id, suffix(&uri)))
 }
 
 async fn preview(
@@ -372,18 +411,20 @@ async fn create<A: AccountStateReader + Clone + 'static>(
     State(pool): State<PgPool>,
     Extension(accounts): Extension<A>,
     Extension(context): Extension<CheckContext>,
+    uri: Uri,
     Form(form): Form<Submission>,
 ) -> Result<Response, StatusCode> {
-    persist(pool, accounts, context, None, form).await
+    persist(pool, accounts, context, None, form, suffix(&uri)).await
 }
 async fn update<A: AccountStateReader + Clone + 'static>(
     State(pool): State<PgPool>,
     Extension(accounts): Extension<A>,
     Extension(context): Extension<CheckContext>,
     Path(id): Path<Uuid>,
+    uri: Uri,
     Form(form): Form<Submission>,
 ) -> Result<Response, StatusCode> {
-    persist(pool, accounts, context, Some(id), form).await
+    persist(pool, accounts, context, Some(id), form, suffix(&uri)).await
 }
 async fn persist<A: AccountStateReader>(
     pool: PgPool,
@@ -391,6 +432,7 @@ async fn persist<A: AccountStateReader>(
     context: CheckContext,
     id: Option<Uuid>,
     form: Submission,
+    suffix: &str,
 ) -> Result<Response, StatusCode> {
     let input = form.input()?;
     let auth = Authorizer::new(pool.clone(), accounts);
@@ -404,11 +446,11 @@ async fn persist<A: AccountStateReader>(
         )
         .await
         .map_err(status)?;
-    Ok(editor_redirect(id).into_response())
+    Ok(editor_redirect(id, suffix).into_response())
 }
 
-fn editor_redirect(id: Uuid) -> Redirect {
-    Redirect::to(&format!("/admin/announcements/{id}/edit"))
+fn editor_redirect(id: Uuid, suffix: &str) -> Redirect {
+    Redirect::to(&format!("/admin/announcements/{id}/edit{suffix}"))
 }
 
 fn status(error: Error) -> StatusCode {
@@ -418,5 +460,31 @@ fn status(error: Error) -> StatusCode {
         Error::Revision(error) => error.status(),
         Error::Authorization(oteryn_admin::rbac::Error::Denied) => StatusCode::FORBIDDEN,
         _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announcement_language_keeps_only_supported_overrides()
+    -> Result<(), axum::http::uri::InvalidUri> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ACCEPT_LANGUAGE,
+            header::HeaderValue::from_static("en"),
+        );
+        for (query, lang, expected) in [
+            ("", "en", ""),
+            ("?lang=fr", "en", ""),
+            ("?page=2&lang=pl", "pl", "?lang=pl"),
+            ("?lang=en&lang=pl", "en", "?lang=en"),
+        ] {
+            let uri = format!("/admin/announcements{query}").parse()?;
+            assert_eq!(language(&uri, &headers), lang);
+            assert_eq!(suffix(&uri), expected);
+        }
+        Ok(())
     }
 }

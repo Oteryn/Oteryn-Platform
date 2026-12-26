@@ -5382,7 +5382,7 @@
   },
   {
     "template": "templates/content/announcements.html",
-    "line": 23,
+    "line": 25,
     "action": "/admin/announcements",
     "method": "POST",
     "route_pattern": "/admin/announcements",
@@ -5401,7 +5401,7 @@
   },
   {
     "template": "templates/content/announcements.html",
-    "line": 23,
+    "line": 25,
     "action": "/admin/announcements/{id}/edit",
     "method": "POST",
     "route_pattern": "/admin/announcements/{id}/edit",
@@ -7061,7 +7061,7 @@
   },
   {
     "template": "templates/search/index.html",
-    "line": 18,
+    "line": 21,
     "action": "/search",
     "method": "GET",
     "route_pattern": "/search",
@@ -7077,7 +7077,7 @@
   },
   {
     "template": "templates/search/index.html",
-    "line": 18,
+    "line": 21,
     "action": "/{lang}/search",
     "method": "GET",
     "route_pattern": "/{lang}/search",

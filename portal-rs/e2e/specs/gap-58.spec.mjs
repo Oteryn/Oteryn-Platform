@@ -28,25 +28,32 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
   const spriteRoot = path.join(process.env.OTERYN_STATIC_DIR, 'world-sprites', commit);
   const sha = digest(pixel);
   const file = `item-7-0-0-0-${sha}.webp`;
+  const creatureFile = `creature-8-0-0-0-${sha}.webp`;
+  const names = { pl: 'Wilk', en: 'Wolf' };
+  const npcNames = { pl: 'Strażnik', en: 'Guard' };
   const spriteManifest = JSON.stringify({
     format: 1, game_commit: commit, sources: {},
     thumbnails: [{ request: { kind: 'item', appearance_id: 7, pattern: null },
-      pattern: [0, 0, 0], file, sha256: sha, width: 1, height: 1 }],
+      pattern: [0, 0, 0], file, sha256: sha, width: 1, height: 1 },
+      { request: { kind: 'creature', appearance_id: 8, pattern: null },
+        pattern: [0, 0, 0], file: creatureFile, sha256: sha, width: 1, height: 1 }],
   });
   const manifestHash = digest(spriteManifest);
   const offer = { direction: 'npc_sell_offer', npc, item, currency, unit_price: 27, item_subtype: -1 };
   const records = [
     ['Item', item, {}, true], ['Item', currency, {}, true],
     ['Quest', key('quest'), { stages: [{ key: 'collect', kind: 'collect', item, count: 2 }] }, true],
-    ['Creature', creature, { loot, level: 2 }, true],
+    ['Creature', creature, { loot, level: 2, names }, true],
     ['Creature', hidden, { loot, level: 2 }, false],
     ['Loot', loot, { algorithm: 'IndependentBernoulliPpm',
       entries: [{ item, probability_ppm: 250000, min_count: 1, max_count: 1 }] }, true],
-    ['Spawn.Source', key('spawn'), { points: [{ creature, cell: { x: 10, y: 20, floor: 7 },
-      respawn_ms: 1000 }] }, true],
-    ['NPC', npc, {}, true], ['NPC', hidden, {}, false],
+    ['Spawn.Source', key('spawn'), { declaration: { points: [{ creature, cell: { x: 10, y: 20, floor: 7 },
+      respawn_ms: 1000 }] } }, true],
+    ['npc-placements', key('placement'), { declaration: { npc, cell: { x: 30, y: 20, floor: 7 } } }, true],
+    ['NPC', npc, { names: npcNames }, true], ['NPC', hidden, {}, false],
     ['NPC.ShopOffer', key('offer'), offer, true],
     ['NPC.ShopOffer', `${key('offer')}.hidden`, { ...offer, npc: hidden, unit_price: 918273 }, true],
+    ['Creature.Sprite', creature, { appearance_id: 8, manifest_sha256: manifestHash }, true],
     ['Item.Sprite', item, { appearance_id: 7, manifest_sha256: manifestHash }, true],
   ];
   // crates/atlas/src/delivery/http.rs:435 resolves creature links through the
@@ -69,6 +76,7 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
     }));
     await mkdir(path.join(spriteRoot, manifestHash), { recursive: true });
     await writeFile(path.join(spriteRoot, manifestHash, file), pixel);
+    await writeFile(path.join(spriteRoot, manifestHash, creatureFile), pixel);
     await writeFile(path.join(spriteRoot, manifestHash, 'manifest.json'), spriteManifest);
 
     await client.query('BEGIN');
@@ -113,10 +121,61 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
     await expect(page.getByRole('img', { name: t.sprite })).toHaveJSProperty('naturalWidth', 1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(info.project.use.viewport.width);
     const map = page.getByRole('link', { name: `${t.map} (10, 20, 7)`, exact: true });
+    const sprite = page.waitForResponse(reply => new URL(reply.url()).pathname.endsWith('/' + creatureFile));
     await map.click();
     await expect(page.locator('canvas')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(info.project.use.viewport.width);
     await expect(page).toHaveURL(url => url.searchParams.get('version') === version && url.searchParams.get('x') === '10');
+    expect((await sprite).status()).toBe(200);
+    await expect(page.locator('#entities li')).toHaveText(`${npcNames[lang]} (30, 20, 7)`);
+    await page.setViewportSize({ width: 360, height: 720 });
+    const controls = page.locator('#atlas-controls > summary');
+    const spawns = page.locator('#atlas-spawns > summary');
+    await expect(page.locator('#east')).toBeHidden();
+    await controls.click();
+    await page.locator('#east').focus();
+    await page.keyboard.press('Escape');
+    await expect(controls).toBeFocused();
+    await expect(page.locator('#east')).toBeHidden();
+    await expect(page.locator('.spawn-panel')).toBeHidden();
+    await spawns.click();
+    const group = page.locator('.spawn-panel li details');
+    await group.locator('summary').click();
+    const labels = messages('crates/atlas/src', `spawns_${lang}`);
+    await expect(group.locator('p')).toHaveText(`${names[lang]}; ${labels.respawn}: 1; 10, 20, 7`);
+    await expect(group.locator('a[href*="/atlas/"]')).toHaveAttribute('href', `/${lang}/atlas/7/10/20?version=${version}&zoom=0`);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+    await page.keyboard.press('Escape');
+    await expect(spawns).toBeFocused();
+    await expect(page.locator('.spawn-panel')).toBeHidden();
+
+    await spawns.click();
+    const canvas = page.locator('#atlas');
+    await canvas.evaluate(node => node.scrollIntoView({ block: 'center' }));
+    const start = await page.evaluate(() => scrollY);
+    const box = await canvas.boundingBox();
+    const cdp = await page.context().newCDPSession(page);
+    for (const offset of [0, 30, 60, 90, 120]) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: offset ? 'touchMove' : 'touchStart',
+        touchPoints: [{ x: box.x + 100, y: box.y + 170 - offset }],
+      });
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await cdp.detach();
+    await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(start);
+
+    await page.route('**/atlas/spawns-text/*', route => route.fulfill({ status: 404 }));
+    await page.reload();
+    await expect(page.locator('#atlas-fullscreen')).toBeVisible();
+    await expect(page.locator('#atlas-spawns')).toHaveCount(0);
+    await page.route('**/static/atlas/viewer.js*', route => route.fulfill({ status: 404 }));
+    await page.reload();
+    await expect(page.locator('#atlas-floors a')).toHaveAttribute('href', `/${lang}/atlas?z=7&version=${version}`);
+    const waypoint = page.locator('#entities a');
+    await expect(waypoint).toHaveText(`${npcNames[lang]} (30, 20, 7)`);
+    await waypoint.click();
+    await expect(page).toHaveURL(url => url.pathname === `/${lang}/atlas/7/30/20` && url.searchParams.get('version') === version);
     expect((await page.request.get(`/atlas/tiles/${commit}/7/0/0/0.webp`)).status()).toBe(200);
     expect((await page.request.get(`${delivery}?item=oteryn%3Aitem%2Fbad`)).status()).toBe(400);
     expect((await page.request.get(`${delivery}?version=${randomUUID()}`)).status()).toBe(404);

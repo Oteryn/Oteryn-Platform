@@ -195,10 +195,10 @@ async fn page(
     let stylesheet = if service.options.enabled {
         r#"<link rel="stylesheet" href="/atlas/delivery.css">"#
     } else {
-        ""
+        r#"<link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">"#
     };
     let mut body = format!(
-        "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title>{stylesheet}<main><h1>{title}</h1>"
+        "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title>{stylesheet}<main class=\"op-card op-stack\"><h1>{title}</h1>"
     );
     let finish = |status: StatusCode, body: String| {
         (
@@ -221,11 +221,18 @@ async fn page(
     };
     let permit = match service.computation.clone().try_acquire_owned() {
         Ok(p) => p,
-        Err(_) => return finish(StatusCode::SERVICE_UNAVAILABLE, body),
-    };
-    let snapshot = match load(&service.store).await {
-        Ok(s) => s,
         Err(_) => {
+            body += &format!("<p>{}</p>", t.text("busy"));
+            return finish(StatusCode::SERVICE_UNAVAILABLE, body);
+        }
+    };
+    let snapshot = match published_snapshot(&service.store).await {
+        Ok(Some(s)) => s,
+        Ok(None) if filters.version.is_some() => {
+            body += &format!("<p>{}</p>", t.text("version-missing"));
+            return finish(StatusCode::NOT_FOUND, body);
+        }
+        Ok(None) | Err(_) => {
             body += &format!("<p>{}</p>", t.text("unavailable"));
             return finish(StatusCode::SERVICE_UNAVAILABLE, body);
         }
@@ -396,8 +403,8 @@ async fn page(
     }
     if let Some(item) = filters.item.as_deref() {
         if snapshot.get("Item", item).is_none() {
-            body += &t.text("invalid");
-            return finish(StatusCode::BAD_REQUEST, body);
+            body += &format!("<p>{}</p>", t.text("item-missing"));
+            return finish(StatusCode::NOT_FOUND, body);
         }
         let sprite = if let Some(mapping) = snapshot
             .get(sprite::KIND, item)
@@ -418,9 +425,18 @@ async fn page(
         .await;
         let (_permit, data) = match calculation {
             Ok((permit, Ok(data))) => (permit, data),
-            Ok((_, Err(_))) | Err(_) => {
-                body += &t.text("unavailable");
-                return finish(StatusCode::NOT_FOUND, body);
+            Ok((_, Err(error))) => {
+                let (status, message) = match error {
+                    Error::InvalidInput => (StatusCode::BAD_REQUEST, "invalid"),
+                    Error::Disabled => (StatusCode::NOT_FOUND, "unavailable"),
+                    Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+                };
+                body += &format!("<p>{}</p>", t.text(message));
+                return finish(status, body);
+            }
+            Err(_) => {
+                body += &format!("<p>{}</p>", t.text("busy"));
+                return finish(StatusCode::SERVICE_UNAVAILABLE, body);
             }
         };
         body += &format!("<h2>{}</h2>", escape(&data.item));
@@ -593,6 +609,10 @@ mod computation_tests {
             )
             .await?;
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[header::CACHE_CONTROL], "no-store");
+        let html = String::from_utf8(axum::body::to_bytes(busy.into_body(), 8192).await?.to_vec())?;
+        assert!(html.contains("/atlas/delivery.css"));
+        assert!(html.contains("Try again later."));
         drop(first);
         drop(second);
         let mut snapshot = super::super::tests::snapshot();

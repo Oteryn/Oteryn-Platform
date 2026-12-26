@@ -47,6 +47,37 @@ fn validates_forum_form_values() {
     ));
 }
 
+#[tokio::test]
+async fn forum_staff_form_requires_valid_resource_identifiers() -> Result {
+    use axum::{Form, extract::FromRequest, http::StatusCode, response::IntoResponse};
+    let parse = async |fields: String| {
+        let request = Request::post("/admin/forum/actions/post-restore")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(fields))?;
+        Ok::<_, axum::http::Error>(Form::<player::Input>::from_request(request, &()).await)
+    };
+    let thread = Uuid::now_v7();
+    let post = Uuid::now_v7();
+    let Form(input) = parse(format!("id={thread}&post_id={post}&version=2")).await??;
+    assert_eq!(input.id()?, thread);
+    assert_eq!(input.post()?, post);
+    assert_eq!(input.version()?, 2);
+    let Form(missing) = parse(String::new()).await??;
+    assert!(matches!(missing.id(), Err(Error::Invalid)));
+    assert!(matches!(missing.post(), Err(Error::Invalid)));
+    for fields in ["id=bad", "post_id=bad", "version=bad"] {
+        let rejection = parse(fields.into())
+            .await?
+            .err()
+            .ok_or("expected a form refusal")?;
+        assert_eq!(
+            rejection.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn localized_keys_are_complete() {
     let keys = |catalogue: &'static str| -> std::collections::BTreeSet<_> {
@@ -765,6 +796,10 @@ async fn staff_discussion(pool: &PgPool) -> Result {
     let board = sqlx::query_scalar("INSERT INTO forum_boards(name_pl,name_en,position,visibility) VALUES('Dyskusje','Discussions',100,'public') RETURNING id").fetch_one(&mut *tx).await?;
     let thread = model::create_thread(&mut tx, board, author, "Community events").await?;
     let (post, _) = model::add_post(&mut tx, thread, author, "Meet at noon.", None).await?;
+    let destination: Uuid = sqlx::query_scalar("INSERT INTO forum_boards(name_pl,name_en,position,visibility) VALUES('Wyprawy','Adventures',102,'public') RETURNING id").fetch_one(&mut *tx).await?;
+    let other_thread = model::create_thread(&mut tx, destination, author, "Expeditions").await?;
+    let (other_post, _) =
+        model::add_post(&mut tx, other_thread, author, "Leave at dawn.", None).await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
         .bind(moderator).execute(&mut *tx).await?;
     let grant = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
@@ -786,16 +821,21 @@ async fn staff_discussion(pool: &PgPool) -> Result {
     .await?;
     let router = player::configured_router(pool.clone(), &mut oteryn_ui::Registry::default())?
         .layer(Extension(oteryn_ui::Chrome::default()));
-    let moderate = async |action: &str, fields: String| -> Result<_> {
+    let submit = async |action: &str, fields: String| -> Result<_> {
         let req = Request::post(format!("/admin/forum/actions/{action}?lang=en"))
             .header("host", "staff.example.test")
             .header("origin", "https://staff.example.test")
             .header("cookie", format!("{COOKIE_NAME}={cookie}"))
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!(
-                "id={thread}&post_id={post}&reason=Community+guidelines&{fields}"
-            )))?;
+            .body(Body::from(fields))?;
         Ok(send(router.clone(), req).await?.status())
+    };
+    let moderate = async |action: &str, fields: String| -> Result<_> {
+        submit(
+            action,
+            format!("id={thread}&post_id={post}&reason=Community+guidelines&{fields}"),
+        )
+        .await
     };
     assert_eq!(
         moderate("lock", "version=1".into()).await?,
@@ -824,6 +864,100 @@ async fn staff_discussion(pool: &PgPool) -> Result {
         moderate("post-delete", format!("version=2&_csrf={csrf}")).await?,
         StatusCode::SEE_OTHER
     );
+    let edit = format!(
+        "id={board}&version=1&position=101&visibility=public&name_pl=Spotkania&name_en=Meetings&_csrf={csrf}"
+    );
+    assert_eq!(
+        submit("edit-board", edit.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(moderator).execute(pool).await?;
+    for (fields, expected) in [
+        (
+            edit.replace("position=101", "position=-1"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            edit.replace(&board.to_string(), "bad"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            edit.replace(&board.to_string(), &thread.to_string()),
+            StatusCode::NOT_FOUND,
+        ),
+        (edit.clone(), StatusCode::SEE_OTHER),
+        (edit, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(submit("edit-board", fields).await?, expected);
+    }
+    let saved: (String, String, i32, i64) =
+        sqlx::query_as("SELECT name_pl,name_en,position,version FROM forum_boards WHERE id=$1")
+            .bind(board)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(saved, ("Spotkania".into(), "Meetings".into(), 101, 2));
+
+    let move_fields = format!("version=2&destination={destination}&_csrf={csrf}");
+    assert_eq!(
+        moderate("move", format!("version=2&_csrf={csrf}")).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        moderate("move", format!("version=2&destination={post}&_csrf={csrf}")).await?,
+        StatusCode::NOT_FOUND
+    );
+    let (first, second) = tokio::join!(
+        moderate("move", move_fields.clone()),
+        moderate("move", move_fields.clone())
+    );
+    let mut moved = [first?, second?];
+    moved.sort();
+    assert_eq!(moved, [StatusCode::SEE_OTHER, StatusCode::CONFLICT]);
+
+    for (action, version, expected) in [
+        ("thread-restore", 3, StatusCode::CONFLICT),
+        ("thread-delete", 3, StatusCode::SEE_OTHER),
+        ("thread-restore", 4, StatusCode::SEE_OTHER),
+        ("thread-restore", 4, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            moderate(action, format!("version={version}&_csrf={csrf}")).await?,
+            expected
+        );
+    }
+    let restore =
+        format!("id={other_thread}&post_id={other_post}&reason=Reviewed&version=2&_csrf={csrf}");
+    assert_eq!(
+        submit("post-delete", restore.replace("version=2", "version=1")).await?,
+        StatusCode::SEE_OTHER
+    );
+    for (action, fields, expected) in [
+        (
+            "thread-restore",
+            format!("id={thread}&version=5&_csrf={csrf}"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "thread-restore",
+            format!("id={post}&reason=Reviewed&version=1&_csrf={csrf}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "post-restore",
+            restore.replace("reason=Reviewed", "reason="),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "post-restore",
+            restore.replace(&other_thread.to_string(), &thread.to_string()),
+            StatusCode::NOT_FOUND,
+        ),
+        ("post-restore", restore.clone(), StatusCode::SEE_OTHER),
+        ("post-restore", restore.clone(), StatusCode::CONFLICT),
+    ] {
+        assert_eq!(submit(action, fields).await?, expected);
+    }
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(moderator)
         .execute(pool)
@@ -832,6 +966,24 @@ async fn staff_discussion(pool: &PgPool) -> Result {
         moderate("post-restore", format!("version=3&_csrf={csrf}")).await?,
         StatusCode::FORBIDDEN
     );
+    for (action, fields) in [
+        ("move", move_fields),
+        ("thread-restore", format!("version=5&_csrf={csrf}")),
+    ] {
+        assert_eq!(moderate(action, fields).await?, StatusCode::FORBIDDEN);
+    }
+    let topic: (Uuid, bool, i64) =
+        sqlx::query_as("SELECT board_id,deleted_at IS NULL,version FROM forum_threads WHERE id=$1")
+            .bind(thread)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(topic, (destination, true, 5));
+    let restored: (bool, i64) =
+        sqlx::query_as("SELECT deleted_at IS NULL,version FROM forum_posts WHERE id=$1")
+            .bind(other_post)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(restored, (true, 3));
     let stored: (String, bool, i64) =
         sqlx::query_as("SELECT body,deleted_at IS NOT NULL,version FROM forum_posts WHERE id=$1")
             .bind(post)
@@ -839,6 +991,12 @@ async fn staff_discussion(pool: &PgPool) -> Result {
             .await?;
     assert_eq!(stored, ("Updated".into(), true, 3));
     for (target, action) in [
+        (board, "forum.board.edit"),
+        (thread, "forum.thread.move"),
+        (thread, "forum.thread.delete"),
+        (thread, "forum.thread.restore"),
+        (other_post, "forum.post.delete"),
+        (other_post, "forum.post.restore"),
         (thread, "forum.thread.lock"),
         (post, "forum.post.edit"),
         (post, "forum.post.delete"),

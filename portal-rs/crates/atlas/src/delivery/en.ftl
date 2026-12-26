@@ -31,3 +31,5 @@ sprite = Item sprite
 reward = Reward
 source-map = Item source map
 source-map-unavailable = The item source map is unavailable.
+busy = We can’t show the map right now. Try again later.
+item-missing = This item is unavailable.

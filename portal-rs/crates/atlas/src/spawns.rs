@@ -122,6 +122,10 @@ pub struct SpawnPoint {
     pub spawn: String,
     #[serde(flatten)]
     pub point: Point,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
     pub wiki_link: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wiki_url: Option<String>,
@@ -171,6 +175,7 @@ async fn spawn_layer(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut after = None;
+    let lang = view.lang.as_deref().unwrap_or("en");
     let mut creatures = HashMap::new();
     let mut output = Vec::new();
     loop {
@@ -201,11 +206,16 @@ async fn spawn_layer(
                     if entity.as_ref().is_some_and(|e| e.version_id != version) {
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
                     }
-                    creatures.insert(point.creature.clone(), entity.is_some());
+                    creatures.insert(
+                        point.creature.clone(),
+                        entity.map(|e| crate::web::entity_name(&e, lang).to_owned()),
+                    );
                 }
-                if creatures[&point.creature] {
+                if let Some(name) = &creatures[&point.creature] {
                     output.push(SpawnPoint {
                         spawn: entity.key.clone(),
+                        name: (name != &point.creature).then(|| name.clone()),
+                        thumbnail: None,
                         point,
                         wiki_link: false,
                         wiki_url: None,
@@ -220,19 +230,16 @@ async fn spawn_layer(
             break;
         }
     }
+    let keys: Vec<_> = creatures
+        .iter()
+        .filter_map(|(key, name)| name.as_ref().map(|_| key.as_str()))
+        .collect();
+    let thumbnails = crate::web::thumbnails(&world, &commit, version, "Creature", &keys).await;
+    for point in &mut output {
+        point.thumbnail = thumbnails.get(&point.point.creature).cloned();
+    }
     if let Some(Extension(wiki)) = wiki {
-        let keys: Vec<_> = creatures
-            .iter()
-            .filter_map(|(key, visible)| visible.then_some(key.as_str()))
-            .collect();
-        let linked = wiki
-            .visible_keys(
-                view.lang.as_deref().unwrap_or("en"),
-                version,
-                "creatures",
-                &keys,
-            )
-            .await;
+        let linked = wiki.visible_keys(lang, version, "creatures", &keys).await;
         for point in &mut output {
             point.wiki_link = linked.contains(&point.point.creature);
             if let Some(lang) = &view.lang

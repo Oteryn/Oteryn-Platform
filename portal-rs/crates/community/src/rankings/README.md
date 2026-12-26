@@ -46,7 +46,7 @@ The home block uses the same source checks and has its own diagnostic event.
 Game must publish ordered world, category and vocation snapshots, including
 explicit empty results, through the existing highscores operation. Confirm
 that its category and base-vocation identifiers match the Platform options
-and that snapshots refresh within five minutes. Confirm that the same-epoch
+and that snapshots refresh every 30 minutes (a cut older than 65 minutes is refused). Confirm that the same-epoch
 highscores watermark stays current within 30 seconds and that profiles and
 ownership evidence remain current independently. Confirm tied positions and
 order across consecutive publications. Exercise producer restart and the
