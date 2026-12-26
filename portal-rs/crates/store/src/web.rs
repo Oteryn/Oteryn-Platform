@@ -21,7 +21,7 @@ use uuid::Uuid;
 pub(crate) mod backend;
 pub use backend::{Access, Backend, Buy, Domain, TopUps, configured as configured_backend};
 #[path = "web_history.rs"]
-mod history_view;
+pub mod history_view;
 
 pub type FutureResult<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 

@@ -63,6 +63,7 @@ pub(crate) fn panel_router(
             "/{lang}/panel/payments",
             get(history).layer(Extension(refunds.map(Arc::new))),
         )
+        .route("/{lang}/panel/payments/statement", get(statement::show))
         .route("/{lang}/panel/payments/receipts/{id}", get(receipt))
         .route_layer(middleware::from_fn_with_state(
             SessionLayer::new(pool.clone()),
@@ -133,6 +134,9 @@ struct Page {
     title: String,
     premium_label: String,
     payments_label: String,
+    statement_label: String,
+    order_label: String,
+    coins_label: String,
     sandbox_label: Option<String>,
     status_label: String,
     amount_label: String,
@@ -158,6 +162,9 @@ impl Page {
             title: locale.text(title),
             premium_label: locale.text("premium"),
             payments_label: locale.text("payments"),
+            statement_label: locale.text("statement"),
+            order_label: locale.text("sandbox-order"),
+            coins_label: locale.text("sandbox-coins"),
             sandbox_label: None,
             status_label: locale.text("status"),
             amount_label: locale.text("amount"),
@@ -360,6 +367,55 @@ fn paging(query: Option<&str>) -> Result<u32, StatusCode> {
     }
     Ok(page)
 }
+// A capture and a wallet posting are separate facts. Use the same evidence
+// on the history page, printable receipt and statement.
+macro_rules! credit_state {
+    () => {
+        "CASE WHEN p.state='succeeded' THEN CASE
+          WHEN o.state='processing' AND o.review_required THEN 'coins-held'
+          WHEN EXISTS (
+            SELECT FROM wallet_operations w JOIN wallet_entries e
+              ON e.operation_id=w.id AND e.account_id=w.account_id
+            WHERE w.id=p.id AND w.kind='top_up' AND w.account_id=p.account_id
+              AND w.amount=e.available_delta AND e.reserved_delta=0 AND w.amount>0
+          ) THEN 'coins-added'
+          WHEN EXISTS (
+            SELECT FROM store_web_topups t
+            WHERE (t.payment_intent_id=p.id OR (t.payment_intent_id IS NULL AND t.intended_payment_intent_id=p.id))
+              AND (t.intended_payment_intent_id IS NULL OR t.intended_payment_intent_id=p.id)
+              AND t.account_id=p.account_id AND t.minor_units=p.amount AND t.currency=p.currency
+          ) THEN CASE WHEN EXISTS (
+            SELECT FROM outbox j WHERE j.kind='wallet.top_up' AND j.state='dead'
+              AND j.idempotency_key=COALESCE((
+                SELECT replacement.idempotency_key FROM commerce_refunds r
+                JOIN outbox replacement ON replacement.kind='wallet.top_up'
+                  AND replacement.idempotency_key='refund-refused:' || r.operation_id::text
+                WHERE r.intent_id=p.id AND r.account_id=p.account_id
+              ),p.id::text)
+          ) THEN 'coins-held' ELSE 'coins-pending' END
+          WHEN o.id IS NOT NULL THEN 'coins-pending'
+        END END AS credit"
+    };
+}
+
+macro_rules! payment_state {
+    () => {
+        concat!(
+            "CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
+             WHEN ",
+            crate::refund_policy::refund_delivery_exhausted!("o"),
+            " THEN 'coin-refund-exhausted'
+             WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
+             WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
+             WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
+             WHEN o.code='COIN_ORDER_REFUND_UNPAID' THEN 'coin-refund-unpaid'
+             ELSE p.state END AS state"
+        )
+    };
+}
+
+mod statement;
+
 #[derive(Debug)]
 struct Entry {
     id: Uuid,
@@ -369,29 +425,27 @@ struct Entry {
     receipt: Option<Uuid>,
     payment: Option<Uuid>,
     refund_checkout: Option<String>,
+    credit: Option<String>,
+    held_checkout: Option<String>,
 }
 async fn entries(
     pool: &PgPool,
     account: Uuid,
     page: u32,
     locale: Locale,
+    checkout_environment: Option<&str>,
     refunds: Option<&crate::refund_policy::Dispatch>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let rows = sqlx::query(concat!("SELECT p.id,p.amount,p.currency,
-        CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
-             WHEN ", crate::refund_policy::refund_delivery_exhausted!("o"), " THEN 'coin-refund-exhausted'
-             WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
-             WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
-             WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
-             WHEN o.code='COIN_ORDER_REFUND_UNPAID' THEN 'coin-refund-unpaid'
-             ELSE p.state END AS state,p.created_at,i.id AS receipt,
+    let rows = sqlx::query(concat!("SELECT p.id,p.amount,p.currency,",credit_state!(),",",payment_state!(),",p.created_at,i.id AS receipt,
+        CASE WHEN p.state='succeeded' AND o.review_required AND o.state='processing' AND o.environment=$4
+             THEN o.id END AS held_order,
         CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
                   AND o.code=$3 AND EXISTS (SELECT FROM refundable_coin_purchase_lots l WHERE l.order_id=o.id)
              THEN o.id END AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
         LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2"))
-        .bind(account).bind(i64::from(page - 1) * 20).bind(crate::coin::OrderState::Paid.code()).fetch_all(pool).await?;
+        .bind(account).bind(i64::from(page - 1) * 20).bind(crate::coin::OrderState::Paid.code()).bind(checkout_environment).fetch_all(pool).await?;
     let refund_orders = if let Some(refunds) = refunds {
         let candidates = rows
             .iter()
@@ -419,9 +473,15 @@ async fn entries(
                     locale.text("minor")
                 ),
                 status: locale.text(&row.try_get::<String, _>("state")?),
+                credit: row
+                    .try_get::<Option<&str>, _>("credit")?
+                    .map(|key| locale.text(key)),
                 date: row.try_get::<OffsetDateTime, _>("created_at")?.to_string(),
                 receipt: row.try_get("receipt")?,
                 payment: None,
+                held_checkout: row
+                    .try_get::<Option<Uuid>, _>("held_order")?
+                    .map(|id| format!("{}?lang={}", crate::coin::checkout_path(id), locale.0)),
                 refund_checkout: row
                     .try_get::<Option<Uuid>, _>("refund_order")?
                     .filter(|order| refund_orders.contains(order))
@@ -450,9 +510,16 @@ async fn history(
         Some(checkout) => checkout.refund_dispatch_for_order(),
         None => refunds.as_deref(),
     };
-    page.rows = entries(&pool, account, number, locale, refund_dispatch)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    page.rows = entries(
+        &pool,
+        account,
+        number,
+        locale,
+        checkout.as_ref().map(|service| service.environment()),
+        refund_dispatch,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if page.rows.len() > 20 {
         page.rows.truncate(20);
         page.next = next_page(number);
@@ -466,11 +533,12 @@ async fn receipt_entry(
     id: Uuid,
     locale: Locale,
 ) -> Result<Option<Entry>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT i.id,i.intent_id,i.amount,i.currency,i.created_at,p.state FROM invoices i
+    let row = sqlx::query(concat!(
+        "SELECT i.id,i.intent_id,i.amount,i.currency,i.created_at,p.state,",credit_state!()," FROM invoices i
          JOIN payment_intents p ON p.id=i.intent_id AND p.account_id=i.account_id
            AND p.amount=i.amount AND p.currency=i.currency
-         WHERE i.id=$1 AND i.account_id=$2 AND p.state IN ('succeeded','refunded','chargeback')",
+         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
+         WHERE i.id=$1 AND i.account_id=$2 AND p.state IN ('succeeded','refunded','chargeback')"),
     )
     .bind(id)
     .bind(account)
@@ -486,10 +554,14 @@ async fn receipt_entry(
                 locale.text("minor")
             ),
             status: locale.text(&row.try_get::<String, _>("state")?),
+            credit: row
+                .try_get::<Option<&str>, _>("credit")?
+                .map(|key| locale.text(key)),
             date: row.try_get::<OffsetDateTime, _>("created_at")?.to_string(),
             receipt: None,
             payment: Some(row.try_get("intent_id")?),
             refund_checkout: None,
+            held_checkout: None,
         })
     })
     .transpose()

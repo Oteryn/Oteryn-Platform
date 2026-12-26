@@ -50,12 +50,104 @@ fn delivery_label(unit: &str, operation: Option<&str>, has_receipt: bool) -> (&'
     }
 }
 
+/// Both player histories use the same names, including transfers where the
+/// account owns the receiving entry rather than the operation.
+pub const KINDS: &[&str] = &[
+    "store_purchase",
+    "store_reversal",
+    "transfer",
+    "reserve",
+    "settlement",
+    "release",
+    "top_up",
+    "reward",
+    "staff_grant",
+    "capture",
+    "debt_settlement",
+    "pass_purchase",
+    "card_set_purchase",
+    "transfer_reversal",
+    "market_reversal",
+    "adjustment",
+];
+
+pub fn payment_amount(lang: &str, amount: i64, currency: &str) -> String {
+    Locale::parse(lang)
+        .map(|l| l.currency(amount, currency))
+        .unwrap_or_default()
+}
+
+pub fn label(lang: &str, kind: &str) -> String {
+    let Ok(locale) = Locale::parse(lang) else {
+        return String::new();
+    };
+    let key = format!("history-{}", kind.replace('_', "-"));
+    let name = locale.text(&key);
+    if name.is_empty() {
+        locale.text("history-adjustment")
+    } else {
+        name
+    }
+}
+
+/// Resolve only the adjustments on this page. A partial recovery has a
+/// debit too, even when the remainder became debt.
+pub async fn adjustments(
+    pool: &PgPool,
+    owner: Uuid,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, String>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_,(Uuid,String)>(
+        "SELECT w.id, CASE
+          WHEN w.amount < 0 AND EXISTS (
+            SELECT FROM coin_purchase_reversals WHERE id=w.id AND payer_account_id=w.account_id AND debited=-w.amount
+            UNION ALL SELECT FROM browser_topup_reversals WHERE id=w.id AND payer=w.account_id AND debited=-w.amount
+            UNION ALL SELECT FROM coin_capture_reversals WHERE id=w.id AND payer=w.account_id AND debited=-w.amount
+          ) THEN 'payment_reversal'
+          WHEN w.amount < 0 AND EXISTS (
+            SELECT FROM bazaar_chargeback_allocations WHERE debit_operation_id=w.id AND seller=w.account_id AND debited=-w.amount
+            UNION ALL SELECT FROM bazaar_capture_reversal_allocations WHERE debit_operation_id=w.id AND seller=w.account_id AND debited=-w.amount
+          ) THEN 'seller_reversal'
+          WHEN w.reason='coin-purchase-refund' AND EXISTS (
+            SELECT FROM wallet_lot_allocations a
+            JOIN coin_purchase_orders o ON o.id=a.purchase_id AND o.payer_account_id=w.account_id
+            JOIN audit_log l ON l.request_id=w.id AND l.target=o.id::text AND l.action='coin_purchase.refund_dispatched'
+            WHERE a.operation_id=w.id AND a.purchase_id=w.reference_id AND a.coins=-w.amount
+          ) THEN 'refund'
+          WHEN EXISTS (SELECT FROM wallet_adjustments WHERE id=w.id) THEN 'adjustment'
+          WHEN w.reason='allocation-refund' THEN 'purchase_return'
+          WHEN w.reason='coin-purchase-refund-return' THEN 'refund_return'
+          WHEN w.reason IN ('stripe-dispute-reinstatement','stripe-dispute-reinstatement-withheld') THEN 'restored'
+          WHEN w.reason='bazaar-promotion' THEN 'promotion'
+          WHEN w.reason='bazaar-listing-deposit' THEN 'deposit'
+          WHEN w.reason='bazaar-listing-deposit-refund' THEN 'deposit_return'
+          ELSE 'adjustment' END
+         FROM wallet_operations w WHERE w.id=ANY($1) AND w.account_id=$2 AND w.kind='adjustment'"
+    ).bind(ids).bind(owner).fetch_all(pool).await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub(super) fn statement_title(lang: &str) -> Option<String> {
+    let locale = Locale::parse(lang).ok()?;
+    (std::env::var("PANEL_PREMIUM_PAYMENTS").as_deref() == Ok("true"))
+        .then(|| locale.text("history-statement"))
+}
+
 pub(super) async fn entries(
     pool: &PgPool,
     locale: Locale,
     account: Uuid,
     wallet: Vec<HistoryEntry>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
+    let ids: Vec<_> = wallet
+        .iter()
+        .filter(|entry| entry.kind == "adjustment")
+        .map(|entry| entry.operation_id)
+        .collect();
+    let names = adjustments(pool, account, &ids).await?;
     let purchases: Vec<_> = wallet
         .iter()
         .filter(|entry| entry.kind == "store_purchase")
@@ -110,17 +202,9 @@ pub(super) async fn entries(
     Ok(wallet
         .into_iter()
         .map(|wallet| {
-            let key = match wallet.kind.as_str() {
-                "store_purchase" => "history-store-purchase",
-                "store_reversal" => "history-store-reversal",
-                "transfer" => "history-transfer",
-                "reserve" => "history-reserve",
-                "settlement" => "history-settlement",
-                "release" => "history-release",
-                _ => "operation",
-            };
+            let kind = names.get(&wallet.operation_id).unwrap_or(&wallet.kind);
             Entry {
-                label: locale.text(key),
+                label: label(locale.0, kind),
                 is_purchase: wallet.kind == "store_purchase",
                 is_settlement: wallet.kind == "settlement",
                 units: by_purchase.remove(&wallet.operation_id).unwrap_or_default(),
@@ -322,3 +406,27 @@ async fn redemption_page(
 #[cfg(test)]
 #[path = "web_redemptions_tests.rs"]
 mod redemption_tests;
+
+#[cfg(test)]
+#[test]
+fn wallet_history_names() {
+    for lang in ["pl", "en"] {
+        let locale = Locale(lang);
+        for kind in KINDS.iter().copied().chain([
+            "seller_reversal",
+            "payment_reversal",
+            "refund",
+            "refund_return",
+            "purchase_return",
+            "deposit",
+            "deposit_return",
+            "promotion",
+            "restored",
+        ]) {
+            let expected = locale.text(&format!("history-{}", kind.replace('_', "-")));
+            assert!(!expected.is_empty(), "{lang} {kind}");
+            assert_ne!(expected, locale.text("operation"));
+            assert_eq!(label(lang, kind), expected);
+        }
+    }
+}
