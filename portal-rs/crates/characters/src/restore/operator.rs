@@ -325,13 +325,15 @@ async fn reviews(
                               (o.credit_from IS NULL AND o.credit_used_by IS NULL AND (
                                   (o.financial_state='FREE' AND o.reservation_id IS NULL
                                    -- Only a committed rename takes the claim. A refusal releases its own.
+                                   -- Reads the claim as JSON: reviews also run before its migration.
                                    AND (CASE WHEN r.receipt_json IS JSON OBJECT
                                         THEN r.receipt_json::jsonb->>'outcome'='REJECTED' ELSE false END
                                    OR NOT EXISTS (
                                        SELECT FROM character_service_orders other
-                                       WHERE other.namelock_stream_id=o.namelock_stream_id
+                                       WHERE other.character_id=o.character_id
                                          AND other.operation_id<>o.operation_id
-                                         AND other.namelock_claim IN ('pending','consumed')
+                                         AND to_jsonb(other)->>'namelock_stream_id'=to_jsonb(o)->>'namelock_stream_id'
+                                         AND to_jsonb(other)->>'namelock_claim' IN ('pending','consumed')
                                    )))
                                   OR ($4 AND c.command='RenameCharacter' AND o.financial_state='RESERVED'
                                       AND w.account_id=o.account_id AND w.amount=o.amount
