@@ -33,7 +33,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "account_email_changes",
-        "id, kind, old_email, new_email, immediate, confirmed_at, apply_after, expires_at, revert_until, applied_at, cancelled_at, reverted_at, created_at, updated_at, next_attempt_at, previous_backup_email, previous_backup_verified_at, recovery_retries"
+        "id, kind, old_email, new_email, immediate, confirmed_at, apply_after, expires_at, revert_until, applied_at, cancelled_at, reverted_at, created_at, updated_at, next_attempt_at, previous_backup_email, previous_backup_verified_at, recovery_retries, initiated_by_staff, owner_approved_at"
     ),
     rows!(
         "account_email_tokens",
@@ -44,7 +44,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     rows!("account_passkeys", "id, created_at, updated_at, label"),
     rows!(
         "account_password_resets",
-        "expires_at, used_at, last_reset_at, recovery_email, backup_verified_at, created_at, updated_at"
+        "expires_at, used_at, last_reset_at, recovery_email, backup_verified_at, delivery_retried, key_reissue_email, key_reissue_backup_verified_at, created_at, updated_at"
     ),
     rows!("account_privacy_events", "revision, event_type, created_at"),
     rows!("account_recovery_codes", "created_at"),
@@ -115,7 +115,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     // Subjects and bodies can carry credentials, regardless of mail category.
     rows!(
         "email_outbox",
-        "id, category, recipient, delivered_at, template_kind, created_at"
+        "id, category, recipient, delivered_at, template_kind, bazaar_payment_listing, created_at"
     ),
     rows!("newsletter_campaign_recipients", "campaign_id"),
     rows!(
@@ -149,7 +149,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "tickets",
-        "id, category, subject, status, lock_version, unread_reply, last_message_at, closed_at, created_at, updated_at"
+        "id, category, subject, status, priority, staff_wait_since, lock_version, unread_reply, last_message_at, closed_at, created_at, updated_at"
     ),
     // Community and player settings
     rows!(
@@ -345,7 +345,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "character_namelock_status",
-        "character_id, decision_revision, state, expires_at",
+        "character_id, decision_revision, state, reason_code, expires_at, claimed",
         "character_id IN (SELECT character_id FROM account_characters WHERE account_id=$1)"
     ),
     rows!(
@@ -359,7 +359,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "character_service_orders",
-        "operation_id, character_id, product_id, product_version, amount, financial_state, created_at, updated_at"
+        "operation_id, character_id, product_id, product_version, amount, financial_state, namelock_revision, namelock_claim, created_at, updated_at"
     ),
     rows!(
         "code_redemptions",
@@ -473,7 +473,8 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "admin_sanction_review_targets",
-        "id, world_id, character_id"
+        "id, world_id, character_id",
+        "account_id=$1 AND id IN (SELECT target_id FROM admin_sanction_reviews WHERE apply_approved_at IS NOT NULL)"
     ),
     rows!("admin_sanction_review_grants", "target_id", "staff_id=$1"),
     rows!(
@@ -825,26 +826,197 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "id, amount, created_at, updated_at",
         "sender_id=$1 OR recipient_id=$1"
     ),
-    // Referral mail records identify the inviter. The recipient address does
-    // not identify the account that held it when the invitation was sent.
+    // Only explicit account attribution counts, never a match on the current address.
     rows!(
         "referral_email_invitations",
         "id, kind, created_at, updated_at",
-        "inviter_id=$1"
+        "inviter_id=$1 OR (recipient_account_id=$1 AND NOT referral_email_is_shared(id,kind,$1))"
     ),
     // The acceptance audit is written in the same transaction as the role grant
     // and records the accepting account and the exact invitation ID.
     rows!(
         "staff_invitations",
         "id, role_id, locale, created_at, expires_at, accepted_at, revoked_at",
-        "inviter=$1 OR (accepted_at IS NOT NULL AND id::text IN
+        "inviter=$1 OR (accepted_at IS NULL AND recipient_account_id=$1) OR (accepted_at IS NOT NULL AND id::text IN
             (SELECT target FROM audit_log WHERE actor=$1 AND action='rbac.invitation.accepted'))"
     ),
     rows!(
         "staff_invites",
         "id, role_ids, locale, created_at, expires_at, accepted_at, revoked_at",
-        "invited_by=$1 OR accepted_by=$1"
+        "invited_by=$1 OR accepted_by=$1 OR approved_by=$1 OR (accepted_by IS NULL AND recipient_at_issuance=$1)"
     ),
+    rows!("identity_security_revocation_suspensions", "sanction_id, created_at", "sanction_id IN (SELECT id FROM sanctions WHERE account_id=$1)"),
+    (
+        "player_reports_about_account",
+        "SELECT jsonb_build_object('public_outcome', public_outcome, 'processed_at', processed_at)
+         FROM player_reports WHERE verified_target_account_id=$1 AND public_outcome IS NOT NULL",
+    ),
+    // Private request history excludes fingerprints, bearer values and private case text.
+    rows!("account_recovery_key_candidates", "created_at, expires_at"),
+    rows!("atlas_removed_marker_receipts", "operation_id, marker_id"),
+    rows!("editorial_media_upload_receipts", "upload_key"),
+    rows!("pd_journal_goal_requests", "id"),
+    rows!("pd_journal_push_queue", "attempts, retry_at", "subscription_id IN (SELECT id FROM pd_journal_push_subscriptions WHERE account_id=$1)"),
+    rows!("support_sanction_counters", "revision"),
+    rows!("wallet_credential_holds", "changed_at, hold_until"),
+    rows!("wallet_native_intent_limits", "window_at, attempts"),
+    rows!("collection_pvp_battles", "id, status, revision, tournament_id, CASE WHEN left_account=$1 THEN left_deck ELSE right_deck END AS deck, winner=$1 AS won, created_at, updated_at", "left_account=$1 OR right_account=$1"),
+    rows!("collection_pvp_tournaments", "id, capacity, status, created_at, updated_at", "organizer=$1"),
+    // Work the account did as staff. A player export must not reveal that the player is
+    // flagged, under investigation or about to be removed from the Game.
+    rows!("admin_approvals", "approval_id, request_id, approved_at, decision", "approver=$1"),
+    rows!("admin_control_command_intents", "id, operation, created_at", "requester=$1 OR approved_by=$1"),
+    rows!("admin_control_recovery_authorizations", "request_id, created_at, expires_at, consumed_at", "admin_id=$1"),
+    rows!("admin_control_results", "request_id, status, received_at", "request_id IN (SELECT request_id FROM admin_control_requests WHERE actor=$1)"),
+    rows!("admin_control_stream_chunks", "request_id, chunk_index, created_at", "request_id IN (SELECT request_id FROM admin_control_requests WHERE actor=$1)"),
+    rows!("admin_host_lifecycle_commands", "verb, state, requested_at", "requester=$1"),
+    rows!("admin_host_lifecycle_receipts", "status, state, received_at", "command_id IN (SELECT command_id FROM admin_host_lifecycle_commands WHERE requester=$1)"),
+    rows!("admin_incident_cases", "created_at, assignment_revision", "investigator=$1"),
+    rows!("admin_integrity_account_flags", "flagged_at, cleared_at", "cleared_by=$1"),
+    rows!("admin_integrity_cases", "id, opened_at, closed_at", "assignee=$1"),
+    rows!("admin_integrity_case_entries", "kind, created_at", "actor=$1"),
+    rows!("admin_integrity_mutation_receipts", "submission", "actor=$1"),
+    rows!("admin_sanction_reviews", "kind, created_at, expires_at, apply_approved_at, lift_approved_at", "requested_by=$1 OR apply_approved_by=$1 OR lift_requested_by=$1 OR lift_approved_by=$1"),
+    rows!("admin_sanction_review_expired_lifts", "revision, requested_at", "requested_by=$1"),
+    rows!("client_releases", "id, version_display, created_at", "published_by=$1"),
+    rows!("payment_reconciliation_discrepancies", "kind, resolved_at", "resolved_by=$1"),
+    rows!("puzzle_browser_publication_receipts", "puzzle_id", "actor=$1"),
+    rows!("staff_create_receipts", "operation", "actor=$1"),
+    rows!("staff_invite_requests", "request_key", "invited_by=$1"),
+    rows!("staff_kick_requests", "generation", "actor_id=$1"),
+    rows!("status_publications", "result_id, published_at", "actor_id=$1"),
+    rows!("store_active_catalog", "catalog_revision, updated_at", "activated_by=$1"),
+    rows!("store_catalog_activation_requests", "id, catalog_revision, created_at", "requested_by=$1 OR approved_by=$1"),
+    rows!("store_catalog_activations", "activation_id, catalog_revision, created_at", "actor_id=$1"),
+    rows!("store_catalog_browser_activation_requests", "catalog_revision, generation", "requested_by=$1"),
+    rows!("store_price_list_imports", "catalog_revision, created_at", "imported_by=$1"),
+    rows!("support_enforcement_lineage", "intent, decision_revision", "operation_id IN (SELECT operation_id FROM support_enforcement_commands WHERE account_id=$1)"),
+    rows!("support_enforcement_results", "state, terminal, received_at", "operation_id IN (SELECT operation_id FROM support_enforcement_commands WHERE account_id=$1)"),
+    rows!("wiki_revisions", "id, guide_id, version, locale, title, created_at", "editor=$1"),
+    rows!("world_catalog_authority_recoveries", "recovery_id, recovered_at", "actor=$1"),
+    // Auction and payment history, scoped by the role that owns each amount.
+    rows!("bazaar_auction_payment_windows", "listing_id, price, original_reserve, deadline", "buyer=$1"),
+    rows!("bazaar_open_payment_windows", "listing_id, price, original_reserve, deadline, ends_at", "buyer=$1"),
+    rows!("bazaar_auction_annulments", "listing_id, disposition, forfeited, created_at", "listing_id IN (SELECT listing_id FROM bazaar_auction_payment_windows WHERE buyer=$1)"),
+    rows!("bazaar_auction_funding_failures", "listing_id, reason, deadline, created_at", "buyer=$1"),
+    rows!("bazaar_capture_reversal_allocations", "id, gross, net, commission, debited, created_at", "seller=$1"),
+    rows!("bazaar_chargeback_allocations", "id, gross, net, commission, debited, created_at", "seller=$1"),
+    rows!("bazaar_fee_revisions", "id, coin_bps, gold_bps, listing_fee, promotion_price, created_at", "actor=$1"),
+    rows!("bazaar_game_outbox", "listing_id, command, state, created_at, updated_at", "actor_id=$1"),
+    rows!("bazaar_invalidation_requests", "id, listing_id, state, created_at, updated_at", "requested_by=$1 OR approved_by=$1"),
+    rows!("bazaar_item_restrictions", "id, minimum_value, denied, created_at", "actor=$1"),
+    rows!("bazaar_moderation_holds", "listing_id, revision, created_at, updated_at", "actor=$1"),
+    rows!("bazaar_suspension_requests", "id, listing_id", "actor=$1"),
+    rows!("browser_topup_reversals", "id, intent_id, coins, debited, created_at", "payer=$1"),
+    rows!("coin_capture_reversals", "id, order_id, phase, minor_units, coins, allocated, debited, created_at", "payer=$1"),
+    rows!("coin_reversal_compensations", "reversal_id, gross, waived", "reversal_id IN (SELECT id FROM coin_purchase_reversals WHERE payer_account_id=$1)"),
+    rows!("stripe_dispute_revisions", "order_id, status, minor_units, currency, provider_time", "payer=$1"),
+    rows!("stripe_events", "outcome, pending_loss_amount", "pending_loss_order IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("bazaar_authority_assets", "listing_id, seller_character_id, quantity, publication_consent, cancel_requested, close_reason, created_at", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_character_sale_facts", "listing_id, world_id, vocation, level, recorded_at", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_character_publications", "listing_id, created_at", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_deposit_refunds", "listing_id, operation_id", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_item_outbox", "listing_id, step, dispatch_state, created_at, updated_at", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_moderation_outbox", "listing_id, kind, created_at", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_authority_compensations", "listing_id, created_at", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_all_transfers", "listing_id, purpose, source_revision", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_current_transfers", "listing_id, purpose, source_revision", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_reversal_waits", "order_id, created_at", "order_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("bazaar_closed_reversal_waits", "order_id, created_at", "order_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("bazaar_funding_reversals", "listing_id, order_id", "order_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("stripe_capture_evidence", "order_id, captured_at, method, minor_units, currency", "order_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("stripe_checkout_requests", "order_id, minor_units, currency, created_at, status", "order_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("stripe_dispute_credit_compensations", "order_id, coins", "order_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("stripe_dispute_reinstatements", "order_id", "order_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("stripe_pre_credit_refunds", "order_id, outcome", "order_id IN (SELECT id FROM coin_purchase_orders WHERE payer_account_id=$1)"),
+    rows!("wallet_bazaar_sale_allocations", "sale_id, gross, net, commission", "sale_id IN (SELECT id FROM bazaar_settlements WHERE buyer=$1 OR seller=$1)"),
+    rows!("wallet_coin_wire_operations", "operation_id, version, route", "operation_id IN (SELECT id FROM wallet_operations WHERE account_id=$1)"),
+    rows!("wallet_coin_wire_v1_operations", "operation_id, version, route", "operation_id IN (SELECT id FROM wallet_operations WHERE account_id=$1)"),
+    rows!("wallet_coin_legacy_unavailable", "operation_id", "operation_id IN (SELECT id FROM wallet_operations WHERE account_id=$1)"),
+    rows!("wallet_lot_allocations", "operation_id, position, coins, was_pending", "operation_id IN (SELECT id FROM wallet_operations WHERE account_id=$1)"),
+    rows!("wallet_market_fences", "generation"),
+    rows!("wallet_market_inventory", "operation_id, coins, seller=$1 AS selling", "seller=$1 OR buyer=$1"),
+    rows!("wallet_market_take_admissions", "offer_id, coins, price, seller=$1 AS selling", "seller=$1 OR buyer=$1"),
+    rows!("wallet_market_commits", "operation_id", "operation_id IN (SELECT operation_id FROM wallet_market_inventory WHERE buyer=$1 OR seller=$1)"),
+    rows!("wallet_market_dispositions", "operation_id, kind", "operation_id IN (SELECT operation_id FROM wallet_market_inventory WHERE buyer=$1 OR seller=$1)"),
+    rows!("wallet_market_gold_evidence", "operation_id, kind", "operation_id IN (SELECT operation_id FROM wallet_market_inventory WHERE buyer=$1 OR seller=$1)"),
+    rows!("wallet_market_historical_receipts", "operation_id", "operation_id IN (SELECT operation_id FROM wallet_market_inventory WHERE buyer=$1 OR seller=$1)"),
+    // Closure evidence metadata only. Signed records remain with their authority.
+    rows!("plat3_closure_lifecycle", "generation"),
+    rows!("plat3_closure_projection_evidence", "epoch, revision"),
+    rows!("plat3_closure_snapshots", "epoch, revision, invalid"),
+    rows!("plat3_closure_work", "termination_id, generation, resolution"),
+    rows!("plat3_closure_commands", "termination_id, command, created_at", "termination_id IN (SELECT id FROM account_terminations WHERE account_id=$1)"),
+    rows!("plat3_closure_terminal_projections", "termination_id, epoch", "termination_id IN (SELECT id FROM account_terminations WHERE account_id=$1)"),
+    rows!("plat3_closure_receipts", "received_at", "operation_id IN (SELECT operation_id FROM plat3_closure_commands JOIN plat3_closure_work USING(termination_id) WHERE account_id=$1)"),
+    rows!("plat3_closure_restore_receipts", "received_at", "operation_id IN (SELECT operation_id FROM plat3_closure_commands JOIN plat3_closure_work USING(termination_id) WHERE account_id=$1)"),
+    rows!("plat3_closure_audit_outbox", "event_type, expires_at", "operation_id IN (SELECT operation_id FROM plat3_closure_commands JOIN plat3_closure_work USING(termination_id) WHERE account_id=$1)"),
+    rows!("plat3_closure_restore_audit_outbox", "event_type, expires_at", "operation_id IN (SELECT operation_id FROM plat3_closure_commands JOIN plat3_closure_work USING(termination_id) WHERE account_id=$1)"),
+    // Only account-level metadata here. Journal content and character history
+    // still require qualified ownership and the separate opt-in snapshot.
+    rows!("account_character_snapshots", "created_at, updated_at"),
+    rows!("account_characters", "character_id, world_id, name, availability, created_at, updated_at"),
+    rows!("character_service_states", "created_at, updated_at"),
+    rows!("native_recovery_locators", "updated_at"),
+    rows!("pd_erasure_jobs", "created_at", "account_id=$1::uuid::text"),
+    rows!("pd_g9_commands", "replay_queued, reconciled_at"),
+    rows!("pd_g9_streams", "count(*) AS streams"),
+    rows!("pd_g9_records", "count(*) AS records"),
+    rows!("pd_drop_sessions", "count(*) AS sessions"),
+    rows!("pd_game_logins", "count(*) AS logins"),
+    rows!("pd_hunt_sessions", "count(*) AS sessions"),
+    rows!("pd_hunt_access", "count(*) AS records"),
+    rows!("pd_ownership_baselines", "count(*) AS records"),
+    rows!("pd_places_sessions", "count(*) AS sessions"),
+    rows!("pd_progress_records", "count(*) AS records"),
+    rows!("pd_progress_streams", "count(*) AS streams"),
+    rows!("pd_t76_streams", "count(*) AS streams"),
+    rows!("pd_t78_records", "count(*) AS records"),
+    rows!("pd_t78_streams", "count(*) AS streams"),
+    rows!("pd_streams", "count(*) AS streams", "account_id=$1::uuid::text"),
+    rows!("pd_records", "count(*) AS records", "stream_key IN (SELECT stream_key FROM pd_streams WHERE account_id=$1::uuid::text)"),
+    rows!("pd_item_heads", "count(*) AS records", "stream_key IN (SELECT stream_key FROM pd_streams WHERE account_id=$1::uuid::text)"),
+    rows!("pd_t76_events", "count(*) AS events", "stream_key IN (SELECT stream_key FROM pd_t76_streams WHERE account_id=$1)"),
+    rows!("pd_t76_records", "count(*) AS records", "stream_key IN (SELECT stream_key FROM pd_t76_streams WHERE account_id=$1)"),
+    rows!("wallet_market_checkpoints", "generation, restored_generation", "$1=ANY(accounts)"),
+    rows!("plat3_closure_receipt_conflicts", "count(*) AS conflicts", "operation_id IN (SELECT operation_id FROM plat3_closure_commands JOIN plat3_closure_work USING(termination_id) WHERE account_id=$1)"),
+    rows!("audit_evidence_records", "id, day", "id IN (SELECT id FROM audit_log WHERE actor=$1 OR target=$1::uuid::text)"),
+    rows!("audit_evidence_seals", "day, sealed_at", "day IN (SELECT day FROM audit_evidence_records JOIN audit_log USING(id) WHERE actor=$1 OR target=$1::uuid::text)"),
+    rows!("status_maintenance", "id, starts_at, ends_at, revision, cancelled, previous_starts, previous_ends", "id IN (SELECT result_id FROM status_publications WHERE actor_id=$1)"),
+    rows!("web_session_cookie_history", "expires_at", "successor_id IN (SELECT session_id FROM web_sessions WHERE account_id=$1)"),
+    ("bazaar_history_shares", "SELECT jsonb_build_object('listing', listing, 'shared_at',
+        CASE WHEN seller=$1 THEN seller_at ELSE buyer_at END)
+        FROM bazaar_history_shares JOIN bazaar_history_settled ON id=listing
+        WHERE (seller=$1 AND seller_at IS NOT NULL) OR (buyer=$1 AND buyer_at IS NOT NULL)"),
+    // Secondary records use the parent operation's owner, never an address or a name.
+    rows!("stats_watch_access", "expires_at", "session_id IN (SELECT session_id FROM web_sessions WHERE account_id=$1)"),
+    rows!("web_retired_session_tokens", "count(*) AS retired", "session_id IN (SELECT session_id FROM web_sessions WHERE account_id=$1)"),
+    rows!("code_game_commands", "redemption_id, amount, status, created_at, updated_at", "redemption_id IN (SELECT id FROM code_redemptions WHERE account_id=$1)"),
+    rows!("store_reconcile_state", "operation_id, created_at, updated_at", "operation_id IN (SELECT operation_id FROM store_operations WHERE entitlement_id IN (SELECT entitlement_id FROM store_fulfilment_units WHERE account_id=$1))"),
+    rows!("character_restore_receipts", "operation_id, created_at, superseded_at", "operation_id IN (SELECT id FROM character_commands WHERE account_id=$1 OR target_account_id=$1)"),
+    rows!("character_restore_reopens", "operation_id, created_at", "operation_id IN (SELECT id FROM character_commands WHERE account_id=$1 OR target_account_id=$1)"),
+    rows!("character_restore_dispositions", "queue_id, decision", "queue_id IN (SELECT id FROM character_restore_queue WHERE account_id=$1)"),
+    rows!("admin_control_scheduled_commands", "due_at, state", "intent_id IN (SELECT id FROM admin_control_command_intents WHERE requester=$1 OR approved_by=$1)"),
+    rows!("admin_control_deliveries", "logical_request_id, mode, outcome", "logical_request_id IN (SELECT request_id FROM admin_control_requests WHERE actor=$1)"),
+    rows!("admin_control_legacy_mappings", "original_request_id, recorded_at", "original_request_id IN (SELECT request_id FROM admin_control_requests WHERE actor=$1)"),
+    rows!("admin_control_replay_evidence", "original_request_id, recorded_at", "original_request_id IN (SELECT request_id FROM admin_control_requests WHERE actor=$1)"),
+    rows!("support_character_enforcement_decisions", "sanction_id, profile, intent, decided_at_ms, expires_at_ms", "sanction_id IN (SELECT id FROM sanctions WHERE account_id=$1)"),
+    rows!("support_sanction_export_expiry_candidates", "position, expires_at", "position IN (SELECT position FROM support_sanction_export_revisions WHERE account_id=$1)"),
+    rows!("support_enforcement_expiry_candidates", "position, profile, expires_at_ms", "position IN (SELECT position FROM support_enforcement_commands WHERE account_id=$1)"),
+    rows!("support_enforcement_result_candidates", "operation_id, published_at", "operation_id IN (SELECT operation_id FROM support_enforcement_commands WHERE account_id=$1)"),
+    rows!("support_enforcement_reopens", "operation_id, new_generation", "operation_id IN (SELECT operation_id FROM support_enforcement_commands WHERE account_id=$1)"),
+    rows!("support_enforcement_restore_reopens", "operation_id, resolved_receipt_revision", "operation_id IN (SELECT operation_id FROM support_enforcement_commands WHERE account_id=$1)"),
+    rows!("support_enforcement_replacement_results", "operation_id, state, terminal, received_at", "operation_id IN (SELECT operation_id FROM support_enforcement_commands WHERE account_id=$1)"),
+    rows!("bazaar_cleanup_attempts", "listing_id, command", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_notice_subscriptions", "listing_id, kind, occurred_at", "listing_id IN (SELECT id FROM bazaar_listings WHERE owner=$1)"),
+    rows!("bazaar_coin_dispositions", "settlement_id, completed", "settlement_id IN (SELECT id FROM bazaar_settlements WHERE buyer=$1 OR seller=$1)"),
+    rows!("bazaar_authority_dispatch", "operation_id, created_at", "operation_id IN (SELECT operation_id FROM bazaar_game_outbox WHERE actor_id=$1)"),
+    rows!("bazaar_authority_receipts", "operation_id, outcome, created_at", "operation_id IN (SELECT operation_id FROM bazaar_game_outbox WHERE actor_id=$1)"),
+    rows!("bazaar_command_receipt_heads", "operation_id, receipt_generation", "operation_id IN (SELECT operation_id FROM bazaar_game_outbox WHERE actor_id=$1)"),
+    rows!("bazaar_disposition_fences", "listing_id, command, terminal_committed", "operation_id IN (SELECT operation_id FROM bazaar_game_outbox WHERE actor_id=$1)"),
+    rows!("pd_bank_continuations", "count(*) AS records", "stream_key IN (SELECT stream_key FROM pd_streams WHERE account_id=$1::uuid::text)"),
+    rows!("stats_g4_daily", "day, level, experience", "character_id IN (SELECT character_id FROM stats_g4_opt_ins WHERE account_id=$1)"),
+    rows!("stats_g4_watch_events", "observed", "character_id IN (SELECT character_id FROM stats_g4_opt_ins WHERE account_id=$1)"),
 ];
 
 // ENT-2 grants these views to the Portal runtime. Keep the JSON fields explicit

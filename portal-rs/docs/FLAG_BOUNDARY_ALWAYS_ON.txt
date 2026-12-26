@@ -153,6 +153,7 @@ public G /{lang}/announcements/ticker
 public G /{lang}/announcements/{id}
 public G /{lang}/bazaar/history
 public G /{lang}/changelog
+public G /{lang}/closure-receipt
 public G /{lang}/download
 public G /{lang}/download/{channel}/{build}/{platform}/{architecture}
 public G /{lang}/forum

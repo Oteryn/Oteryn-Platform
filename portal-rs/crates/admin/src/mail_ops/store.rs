@@ -261,3 +261,51 @@ pub(super) async fn apply(
     tx.commit().await?;
     Ok(changed)
 }
+
+#[derive(sqlx::FromRow)]
+pub(super) struct DeliveryCount {
+    pub kind: String,
+    pub state: String,
+    pub total: i64,
+    pub aged: i64,
+}
+
+pub(super) async fn delivery_counts(pool: &PgPool) -> Result<Vec<DeliveryCount>, Error> {
+    Ok(sqlx::query_as(
+        "WITH deliveries AS (
+           SELECT kind,state,created_at,created_at AS activity FROM admin_mail_outbox
+           WHERE kind <> 'notify.operational'
+             AND (created_at >= now()-interval '7 days' OR state IN ('pending','running','failed'))
+           UNION ALL
+           SELECT 'email.change',
+             CASE WHEN m.delivered_at IS NOT NULL THEN 'sent'
+                  WHEN c.cancelled_at IS NOT NULL OR c.reverted_at IS NOT NULL THEN 'cancelled'
+                  WHEN c.revert_until<=now() OR
+                    (m.recipient=c.new_email AND
+                     (c.expires_at<=now() OR m.recovery_attempt<>c.recovery_retries))
+                    OR (c.expires_at<=now() AND c.initiated_by_staff AND c.owner_approved_at IS NULL)
+                    THEN 'expired'
+                  WHEN m.next_attempt_at='infinity' THEN 'dead'
+                  WHEN m.delivery_attempts>0 THEN 'failed'
+                  ELSE 'pending' END, m.created_at, m.updated_at
+           FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+           WHERE m.updated_at>=now()-interval '7 days' OR m.delivered_at IS NULL
+         )
+         SELECT kind,state,count(*) AS total,
+           count(*) FILTER (WHERE state IN ('pending','running','failed')
+                           AND created_at<now()-interval '1 hour') AS aged
+         FROM deliveries WHERE activity>=now()-interval '7 days' OR state IN ('pending','running','failed')
+         GROUP BY kind,state ORDER BY kind,state",
+    ).fetch_all(pool).await?)
+}
+
+pub(super) async fn progress(pool: &PgPool) -> Result<(bool, bool), Error> {
+    Ok(sqlx::query_as(
+        "SELECT EXISTS(SELECT FROM portal_worker_heartbeat
+                        WHERE seen_at BETWEEN now()-interval '60 seconds' AND now()),
+                EXISTS(SELECT FROM outbox_schedule_success WHERE kind='identity.email-change'
+                        AND completed_at BETWEEN now()-interval '3 minutes' AND now())",
+    )
+    .fetch_one(pool)
+    .await?)
+}

@@ -82,7 +82,7 @@ impl Worker {
         if std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() != Ok("true") {
             return Ok(None);
         }
-        let sender = oteryn_notify::SmtpSender::configured_with_portal_sender()
+        let mail = oteryn_notify::smtp::AccountMail::configured_for_changes()
             .map_err(|_| "email delivery configuration invalid".to_owned())?;
         let mfa = crate::mfa::Mfa::configured(pool.clone())
             .map_err(|_| "email security configuration unavailable".to_owned())?;
@@ -91,25 +91,44 @@ impl Worker {
                 pool,
                 enabled: true,
                 security: Arc::new(TransactionalSecurity(mfa)),
-                origin: oteryn_notify::smtp::configured_public_origin()
-                    .ok_or("email delivery configuration invalid")?,
+                origin: mail.origin.clone(),
             },
-            sender: Arc::new(sender),
+            sender: Arc::new(oteryn_notify::SmtpSender::from(mail)),
         }))
     }
     pub async fn tick(&self) -> Result<(), String> {
         if !self.service.ready() {
             return Err("email changes disabled or misconfigured".into());
         }
+        // The outbox has 30 seconds for execution and acknowledgement.
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(25);
+        // Retire obsolete payloads even while the web process is offline.
+        // A recovery retry replaces only the confirmation, never the rollback link.
+        sqlx::query(
+            "WITH obsolete AS (
+                SELECT m.id FROM account_email_change_mail m
+                JOIN account_email_changes c ON c.id=m.change_id
+                WHERE m.delivered_at IS NULL AND m.body<>''
+                  AND (c.cancelled_at IS NOT NULL OR c.reverted_at IS NOT NULL
+                    OR c.revert_until<=statement_timestamp()
+                    OR (m.recipient=c.new_email AND
+                        (c.expires_at<=statement_timestamp() OR m.recovery_attempt<>c.recovery_retries))
+                    OR (c.expires_at<=statement_timestamp() AND
+                        to_jsonb(c) @> '{\"initiated_by_staff\":true,\"owner_approved_at\":null}'))
+                ORDER BY m.created_at,m.id LIMIT 100 FOR UPDATE OF m,c SKIP LOCKED
+             )
+             UPDATE account_email_change_mail m SET body='',next_attempt_at='infinity',
+                 updated_at=statement_timestamp() FROM obsolete WHERE m.id=obsolete.id",
+        )
+        .execute(&self.service.pool).await
+        .map_err(|_| "email change cleanup unavailable".to_owned())?;
         if !readiness::agreed(&self.service.pool, &self.service.origin)
             .await
             .map_err(|_| "email change readiness unavailable".to_owned())?
         {
             return Ok(());
         }
-        // The outbox has 30 seconds for execution and acknowledgement.
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(25);
         // An address or account lock must leave time for unrelated mail.
         let applied = timeout_at(now + Duration::from_secs(5), self.service.apply_due())
             .await

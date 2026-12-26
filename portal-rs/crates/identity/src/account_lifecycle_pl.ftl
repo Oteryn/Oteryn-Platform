@@ -46,3 +46,5 @@ closure-back-to-admin = Wróć do panelu administracyjnego
 operational = Wiadomości organizacyjne
 operational-opt-in = Chcę otrzymywać e-maile o planowanych przerwach i wydarzeniach.
 preferences-conflict = Te ustawienia zmieniły się od otwarcia formularza. Sprawdź bieżące wartości i spróbuj ponownie.
+receipt-title = Potwierdzenie dotyczące zamknięcia konta
+receipt-notice = Gdy ustalimy termin zamknięcia konta, anulujemy wniosek lub zamkniemy konto, wyślemy Ci potwierdzenie e-mailem. Otworzysz je z wiadomości bez logowania.

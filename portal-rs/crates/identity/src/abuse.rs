@@ -143,14 +143,42 @@ pub async fn consume(pool: &PgPool, csrf: &str, token: &str, nonce: &str) -> Res
     }
 }
 
+// The two signup services share this entry point. Only the downstream future
+// of an admitted form can consume its check, once, for that exact password.
+struct AcceptedPassword([u8; 32]);
+
+tokio::task_local! {
+    static ACCEPTED: std::cell::Cell<Option<AcceptedPassword>>;
+}
+
+impl AcceptedPassword {
+    fn consume(password: &str) -> bool {
+        ACCEPTED
+            .try_with(|slot| {
+                slot.take().is_some_and(|proof| {
+                    proof.0 == <[u8; 32]>::from(Sha256::digest(password.as_bytes()))
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    async fn screen(pool: &PgPool, password: &str) -> Result<Self, Error> {
+        check_password_with(
+            pool,
+            &crate::breach::Checker::from_env(pool.clone()),
+            password,
+        )
+        .await?;
+        Ok(Self(Sha256::digest(password.as_bytes()).into()))
+    }
+}
+
 /// Fail closed before Argon2 work, account lookup or registration side effects.
 pub async fn check_password(pool: &PgPool, password: &str) -> Result<(), Error> {
-    check_password_with(
-        pool,
-        &crate::breach::Checker::from_env(pool.clone()),
-        password,
-    )
-    .await
+    if AcceptedPassword::consume(password) {
+        return Ok(());
+    }
+    AcceptedPassword::screen(pool, password).await.map(|_| ())
 }
 
 /// [`check_password`] with an explicit range source (tests use a local mock).

@@ -1319,7 +1319,7 @@
       ]
     },
     {
-      "source": "templates/admin/mail_outbox.html:80",
+      "source": "templates/admin/mail_outbox.html:94",
       "ordinal": 1,
       "action": "/admin/mail-outbox/retry-kind",
       "actionVariants": [],
@@ -1342,7 +1342,7 @@
       ]
     },
     {
-      "source": "templates/admin/mail_outbox.html:116",
+      "source": "templates/admin/mail_outbox.html:130",
       "ordinal": 1,
       "action": "/admin/mail-outbox/{% if job.state == \"failed\" %}retry{% else %}cancel{% endif %}",
       "actionVariants": [
@@ -3362,7 +3362,7 @@
       ]
     },
     {
-      "source": "templates/identity/email_change.html:24",
+      "source": "templates/identity/email_change.html:27",
       "ordinal": 1,
       "action": "",
       "actionVariants": [

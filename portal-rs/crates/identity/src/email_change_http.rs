@@ -95,6 +95,7 @@ struct Page {
     title: String,
     status: String,
     csrf: String,
+    unavailable: bool,
     request: bool,
     signed_out: bool,
     current_email: String,
@@ -142,6 +143,7 @@ async fn page(
     language: Language,
     session: BrowserSession,
     kind: &str,
+    unavailable: bool,
     settings: Settings,
     deadlines: HashMap<Uuid, String>,
 ) -> Result<Response, StatusCode> {
@@ -186,6 +188,7 @@ async fn page(
         title: text(if signed_out { "recover-title" } else { "title" })?,
         status,
         csrf,
+        unavailable,
         request: kind == "request",
         signed_out,
         current_email: text("current-email")?,
@@ -247,28 +250,45 @@ async fn show(
         ).bind(account).fetch_all(&service.pool).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
          .into_iter().collect()
     };
-    page(l, s, "request", settings, deadlines).await
+    page(
+        l,
+        s,
+        "request",
+        require_agreed(&service).await.is_err(),
+        settings,
+        deadlines,
+    )
+    .await
 }
 async fn show_recovery(
+    State(service): State<Service>,
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     if s.account_id().await.is_some() {
         return Ok(redirect(&format!("/{}/account/security/email", l.code())));
     }
-    page(l, s, "recover", Settings::default(), HashMap::new()).await
+    page(
+        l,
+        s,
+        "recover",
+        require_agreed(&service).await.is_err(),
+        Settings::default(),
+        HashMap::new(),
+    )
+    .await
 }
 async fn show_confirm(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(l, s, "confirm", Settings::default(), HashMap::new()).await
+    page(l, s, "confirm", false, Settings::default(), HashMap::new()).await
 }
 async fn show_revert(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(l, s, "revert", Settings::default(), HashMap::new()).await
+    page(l, s, "revert", false, Settings::default(), HashMap::new()).await
 }
 fn source_keys(
     limiter: &RateLimiter,

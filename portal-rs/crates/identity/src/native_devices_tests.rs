@@ -164,7 +164,7 @@ async fn postgres_native_device_revocation_rechecks_session_after_family_wait()
     let pool = &db.pool;
     let owner = account(pool, "native-wait").await?;
     let family = family(pool, owner, true).await?;
-    for stale in [true, false] {
+    for (stale, expired) in [(true, false), (false, true), (false, false)] {
         let token = oteryn_db::test_support::authority_session_fixture(pool, owner).await?;
         sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '10 minutes',
                        authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$1)
@@ -186,11 +186,16 @@ async fn postgres_native_device_revocation_rechecks_session_after_family_wait()
                 .bind(token)
                 .execute(pool)
                 .await?;
+        } else if expired {
+            sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp() WHERE id_hash=$1")
+                .bind(token)
+                .execute(pool)
+                .await?;
         }
         blocker.rollback().await?;
         assert_eq!(
             task.await??,
-            if stale {
+            if stale || expired {
                 Revocation::Denied
             } else {
                 Revocation::Revoked
@@ -201,7 +206,7 @@ async fn postgres_native_device_revocation_rechecks_session_after_family_wait()
                 .bind(family)
                 .fetch_one(pool)
                 .await?;
-        assert_eq!(revoked, !stale);
+        assert_eq!(revoked, !stale && !expired);
     }
     db.close().await
 }

@@ -442,6 +442,14 @@ pub struct SmtpSender {
     transport: AsyncSmtpTransport<Tokio1Executor>,
     from: String,
 }
+impl From<crate::smtp::AccountMail> for SmtpSender {
+    fn from(mail: crate::smtp::AccountMail) -> Self {
+        Self {
+            transport: mail.transport,
+            from: mail.from.to_string(),
+        }
+    }
+}
 impl SmtpSender {
     /// Uses the portal mail sender when the dedicated SMTP sender is unset.
     pub fn configured() -> Result<Self> {

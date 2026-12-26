@@ -1708,3 +1708,50 @@ async fn reset_notice_rolls_back_and_checks_delivery_address()
     assert!(!probe.0.into_inner());
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_reset_work_is_shared_across_concurrent_connections()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = open().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = account(pool).await?;
+    let email = "reset@example.test";
+    request(pool, email, &key()).await?;
+    let link = token(pool).await?;
+    sqlx::query("CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql AS 'SELECT instant FROM audit_rate_clock'").execute(pool).await?;
+    let name = "identity-reset-account";
+    let owner = id.to_string();
+    for n in 1..=9 {
+        assert_eq!(
+            crate::abuse::http::charge(pool, name, &owner, 10, 60)
+                .await?
+                .0,
+            n
+        );
+    }
+    let (a, b) = tokio::join!(
+        crate::abuse::http::charge(pool, name, &owner, 10, 60),
+        crate::abuse::http::charge(pool, name, &owner, 10, 60)
+    );
+    let mut counts = [a?.0, b?.0];
+    counts.sort_unstable();
+    assert_eq!(counts, [10, 11]);
+    assert_eq!(
+        complete(pool, input(" RESET@example.test ", &link)).await?,
+        Completion::Refused
+    );
+    sqlx::query("UPDATE audit_rate_clock SET instant=instant+interval '1 minute'")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        complete(pool, input(email, &link)).await?,
+        Completion::Completed
+    );
+    assert_eq!(
+        complete(pool, input(email, &link)).await?,
+        Completion::Refused
+    );
+    db.close().await
+}

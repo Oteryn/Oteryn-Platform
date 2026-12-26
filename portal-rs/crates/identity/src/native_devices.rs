@@ -134,22 +134,15 @@ pub async fn revoke(
     if active.is_none() {
         return Ok(Revocation::Denied);
     }
-    let recent: Option<bool> = sqlx::query_scalar(
-        "SELECT coalesce(sudo_until > clock_timestamp()
-                  AND sudo_until <= clock_timestamp() + interval '15 minutes', false)
-         FROM web_sessions
-         WHERE id_hash=$1 AND account_id=$2
-           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
-    )
-    .bind(session_hash)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(recent) = recent else {
-        return Ok(Revocation::Denied);
-    };
-    if !recent {
-        return Ok(Revocation::Confirm);
+    let grant = crate::credentials::player_sudo(&mut *tx, session_hash).await?;
+    if !matches!(grant, Some((id,_)) if id == owner) {
+        return Ok(
+            if oteryn_db::live_browser_session(&mut tx, owner, session_hash).await? {
+                Revocation::Confirm
+            } else {
+                Revocation::Denied
+            },
+        );
     }
 
     let existing: Option<Option<i64>> = sqlx::query_scalar(
@@ -184,7 +177,9 @@ pub async fn revoke(
         .await?;
     }
     expire_unused_tickets(&mut tx, owner, family).await?;
-    if !oteryn_db::live_browser_session(&mut tx, owner, session_hash).await? {
+    if !oteryn_db::live_browser_session(&mut tx, owner, session_hash).await?
+        || crate::credentials::player_sudo(&mut *tx, session_hash).await? != grant
+    {
         tx.rollback().await?;
         return Ok(Revocation::Denied);
     }

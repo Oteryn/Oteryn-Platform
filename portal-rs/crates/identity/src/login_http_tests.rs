@@ -149,6 +149,15 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|value| value.starts_with("__Host-oteryn-login-alert=")
+                && value.ends_with("Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"))
+    );
     let authenticated = cookie(&response)?;
     assert_ne!(guest, authenticated);
     let stale_get = app
@@ -3268,4 +3277,51 @@ EXECUTE FUNCTION mark_rotation()",
     pool.close().await;
     *pool = relay;
     Ok((count, task))
+}
+
+pub(crate) fn assert_recovery_links(html: &str, lang: &str, enabled: bool, failed: bool) {
+    for path in [
+        "forgot-password",
+        "recovery-key",
+        "email-change/recover",
+        "verify-email/resend",
+        "verify-email/correct",
+    ] {
+        assert_eq!(
+            html.contains(&format!("href=\"/{lang}/{path}\"")),
+            enabled && (failed || !path.starts_with("verify-email")),
+            "{lang} {path}"
+        );
+    }
+}
+
+#[test]
+fn sign_in_recovery_navigation() -> Result<(), askama::Error> {
+    for language in [Language::En, Language::Pl] {
+        for enabled in [false, true] {
+            for failed in [false, true] {
+                let page = LoginPage {
+                    lang: language.code(),
+                    language,
+                    staff: false,
+                    registration_available: enabled,
+                    csrf: String::new(),
+                    failed,
+                    passkeys_enabled: false,
+                    native_query: String::new(),
+                    report_query: String::new(),
+                    recovery_notice: String::new(),
+                    turnstile: Widget::default(),
+                    recovery_links: RecoveryLinks {
+                        password: enabled,
+                        email: enabled,
+                        key: enabled,
+                        correction: enabled,
+                    },
+                };
+                assert_recovery_links(&page.render()?, language.code(), enabled, failed);
+            }
+        }
+    }
+    Ok(())
 }

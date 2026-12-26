@@ -21,6 +21,9 @@
 <main class="op-card op-stack">
   <h1>{{ title }}</h1>
   <p role="status">{{ status }}</p>
+  {% if unavailable %}
+  <p>{% if lang == "pl" %}Nie możemy teraz wysłać wiadomości. Spróbuj zmienić adres później.{% else %}We can’t send email right now. Try changing your address later.{% endif %}</p>
+  {% else %}
   <form class="op-stack" method="post">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     {% if request || signed_out %}
@@ -43,6 +46,7 @@
     {% endif %}
     <button class="op-button" type="submit">{{ submit }}</button>
   </form>
+  {% endif %}
   {% for change in pending %}
   <section class="op-stack">
     <h2>{{ change.title }}</h2>
