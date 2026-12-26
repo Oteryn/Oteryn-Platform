@@ -89,11 +89,31 @@ pub enum Transition {
     Resolve,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceChange {
+    #[serde(skip_serializing, rename = "_csrf")]
+    _csrf: Option<String>,
+    pub publication_key: Uuid,
+    pub revision: i32,
+    pub action: MaintenanceAction,
+    pub starts_at: Option<String>,
+    pub ends_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MaintenanceAction {
+    Reschedule,
+    Cancel,
+}
+
 #[derive(Serialize)]
 pub enum Command {
     Create(CreateIncident),
     Transition(Uuid, Transition, Message),
     Schedule(ScheduleMaintenance),
+    Revise(Uuid, MaintenanceChange),
 }
 
 impl Command {
@@ -102,11 +122,11 @@ impl Command {
             Self::Create(_) => Permission::StatusIncidentCreate,
             Self::Transition(_, Transition::Update, _) => Permission::StatusIncidentUpdate,
             Self::Transition(_, Transition::Resolve, _) => Permission::StatusIncidentResolve,
-            Self::Schedule(_) => Permission::StatusMaintenanceSchedule,
+            Self::Schedule(_) | Self::Revise(..) => Permission::StatusMaintenanceSchedule,
         }
     }
 
-    fn validate(&mut self) -> Result<(), Error> {
+    pub(super) fn validate(&mut self) -> Result<(), Error> {
         match self {
             Self::Create(form) => {
                 validate_text(&mut form.title_pl, 120)?;
@@ -115,6 +135,15 @@ impl Command {
             }
             Self::Transition(_, _, message) => message.validate(),
             Self::Schedule(form) => form.message.validate(),
+            Self::Revise(_, change) => match (&change.action, &change.starts_at, &change.ends_at) {
+                (MaintenanceAction::Cancel, None, None)
+                | (MaintenanceAction::Reschedule, Some(_), Some(_))
+                    if change.revision > 0 =>
+                {
+                    Ok(())
+                }
+                _ => Err(Error::Invalid),
+            },
         }
     }
 
@@ -122,7 +151,7 @@ impl Command {
         let scope = match self {
             Self::Create(form) => &form.scope,
             Self::Schedule(form) => &form.scope,
-            Self::Transition(..) => return Ok(None),
+            Self::Transition(..) | Self::Revise(..) => return Ok(None),
         };
         if scope.is_empty() {
             Ok(None)
@@ -168,11 +197,12 @@ fn utc_minute(input: &str) -> Result<OffsetDateTime, Error> {
 }
 
 fn maintenance_window(
-    form: &ScheduleMaintenance,
+    starts_at: &str,
+    ends_at: &str,
     now: OffsetDateTime,
 ) -> Result<(OffsetDateTime, OffsetDateTime), Error> {
-    let start = utc_minute(&form.starts_at)?;
-    let end = utc_minute(&form.ends_at)?;
+    let start = utc_minute(starts_at)?;
+    let end = utc_minute(ends_at)?;
     // Allow a publication during the current minute.
     if now - start >= Duration::minutes(1)
         || start > now + Duration::days(365)
@@ -198,6 +228,16 @@ pub async fn mutate(
     let digest = Sha256::digest(serde_json::to_vec(&command)?);
     let world = command.world()?;
     let incident = command.incident();
+    let maintenance = match &command {
+        Command::Revise(id, change) => Some((
+            *id,
+            match change.action {
+                MaintenanceAction::Cancel => "status.maintenance.cancel",
+                MaintenanceAction::Reschedule => "status.maintenance.reschedule",
+            },
+        )),
+        _ => None,
+    };
     let permission = command.permission();
     let mut tx = db.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
@@ -214,6 +254,15 @@ pub async fn mutate(
                     .fetch_optional(&mut *connection)
                     .await?
                     .ok_or(Error::Invalid)?;
+                }
+                if let Some((id, _)) = maintenance {
+                    sqlx::query_scalar::<_, Uuid>(
+                        "SELECT id FROM status_maintenance WHERE id=$1 FOR UPDATE",
+                    )
+                    .bind(id)
+                    .fetch_optional(&mut *connection)
+                    .await?
+                    .ok_or(Error::Missing)?;
                 }
                 if let Some(incident) = incident {
                     sqlx::query_scalar::<_, Uuid>(
@@ -278,6 +327,7 @@ pub async fn mutate(
         Command::Transition(id, transition, message) => {
             transition_incident(&mut tx, id, transition, message).await?
         }
+        Command::Revise(id, change) => revise_maintenance(&mut tx, id, change).await?,
         Command::Schedule(form) => schedule_maintenance(&mut tx, world, form).await?,
     };
     sqlx::query(
@@ -297,7 +347,7 @@ pub async fn mutate(
                 actor: Some(context.account),
                 request_id: Uuid::now_v7(),
             },
-            action: permission.as_str(),
+            action: maintenance.map_or(permission.as_str(), |(_, action)| action),
             target: &id.to_string(),
             before,
             after,
@@ -404,18 +454,63 @@ async fn insert_update(
     Ok(())
 }
 
+// The resource lock and current staff authorization precede replay and revision checks.
+async fn revise_maintenance(
+    db: &mut PgConnection,
+    id: Uuid,
+    change: MaintenanceChange,
+) -> Result<(Uuid, Value, Value), Error> {
+    let now = clock(db).await?;
+    let (world, start, end): (Option<Uuid>, OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "SELECT world_id, starts_at, ends_at FROM status_maintenance
+         WHERE id=$1 AND revision=$2 AND NOT cancelled AND ends_at>$3 AND revision<100",
+    )
+    .bind(id)
+    .bind(change.revision)
+    .bind(now)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or(Error::Conflict)?;
+    let cancel = matches!(change.action, MaintenanceAction::Cancel);
+    let (next_start, next_end) = if cancel {
+        (start, end)
+    } else {
+        let times = maintenance_window(
+            change.starts_at.as_deref().ok_or(Error::Invalid)?,
+            change.ends_at.as_deref().ok_or(Error::Invalid)?,
+            now,
+        )?;
+        // Reserve the final revision for cancellation.
+        if times == (start, end) || change.revision >= 99 {
+            return Err(Error::Conflict);
+        }
+        times
+    };
+    sqlx::query("UPDATE status_maintenance SET revision=revision+1, cancelled=$2,
+        previous_starts=CASE WHEN $2 THEN previous_starts ELSE array_append(previous_starts, starts_at) END,
+        previous_ends=CASE WHEN $2 THEN previous_ends ELSE array_append(previous_ends, ends_at) END,
+        starts_at=$3, ends_at=$4 WHERE id=$1")
+        .bind(id).bind(cancel).bind(next_start).bind(next_end).execute(db).await?;
+    Ok((
+        id,
+        json!({"world_id":world,"starts_at":iso(start),"ends_at":iso(end),"revision":change.revision,"cancelled":false}),
+        json!({"world_id":world,"starts_at":iso(next_start),"ends_at":iso(next_end),"revision":change.revision+1,"cancelled":cancel}),
+    ))
+}
+
 async fn schedule_maintenance(
     db: &mut PgConnection,
     world: Option<Uuid>,
     form: ScheduleMaintenance,
 ) -> Result<(Uuid, Value, Value), Error> {
     let now = clock(db).await?;
-    let (start, end) = maintenance_window(&form, now)?;
-    let scheduled: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM status_maintenance WHERE ends_at>$1")
-            .bind(now)
-            .fetch_one(&mut *db)
-            .await?;
+    let (start, end) = maintenance_window(&form.starts_at, &form.ends_at, now)?;
+    let scheduled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM status_maintenance WHERE NOT cancelled AND ends_at>$1",
+    )
+    .bind(now)
+    .fetch_one(&mut *db)
+    .await?;
     if scheduled >= MAX_MAINTENANCE_WINDOWS {
         return Err(Error::Conflict);
     }
@@ -477,7 +572,7 @@ pub async fn components(
            CASE WHEN i.major THEN 'major'
                 WHEN EXISTS (SELECT FROM status_maintenance m
                   WHERE c.id IS NOT NULL AND (m.world_id IS NULL OR m.world_id=c.id)
-                    AND m.starts_at <= $1 AND m.ends_at > $1) THEN 'maintenance'
+                    AND NOT m.cancelled AND m.starts_at <= $1 AND m.ends_at > $1) THEN 'maintenance'
                 WHEN i.active THEN 'minor' ELSE 'operational' END AS state,
            (100 * (1 - coalesce((SELECT sum(extract(epoch FROM upper(r)-lower(r)))
                    FROM unnest(i.ranges) r),0) / 7776000))::double precision AS uptime
@@ -575,12 +670,22 @@ pub async fn timeline(
 
 #[derive(FromRow)]
 pub struct Maintenance {
+    pub revision: i32,
+    pub cancelled: bool,
+    pub previous_starts: Vec<OffsetDateTime>,
+    pub previous_ends: Vec<OffsetDateTime>,
     pub id: Uuid,
     pub world: Option<String>,
     pub starts_at: OffsetDateTime,
     pub ends_at: OffsetDateTime,
     pub message: String,
     pub active: bool,
+}
+
+impl Maintenance {
+    pub fn history(&self) -> impl Iterator<Item = (&OffsetDateTime, &OffsetDateTime)> {
+        self.previous_starts.iter().zip(&self.previous_ends)
+    }
 }
 
 pub async fn maintenance(
@@ -590,10 +695,13 @@ pub async fn maintenance(
     banner: bool,
 ) -> Result<Vec<Maintenance>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT m.id,w.name AS world,m.starts_at,m.ends_at,m.starts_at <= $2 AS active,
+        "SELECT m.id,w.name AS world,m.starts_at,m.ends_at,NOT m.cancelled AND m.starts_at <= $2 AS active,
+                m.cancelled,m.revision,m.previous_starts,m.previous_ends,
                 CASE WHEN $1='pl' THEN m.message_pl ELSE m.message_en END AS message
          FROM status_maintenance m LEFT JOIN world_status w ON w.id=m.world_id
-         WHERE m.ends_at > $2 AND (NOT $3 OR m.starts_at <= $2 + interval '24 hours')
+         WHERE m.ends_at > $2 AND (NOT $3 OR m.starts_at <= $2 + interval '24 hours'
+             OR EXISTS (SELECT FROM unnest(m.previous_starts,m.previous_ends) AS old(start_at,end_at)
+                        WHERE start_at <= $2 + interval '24 hours' AND end_at > $2))
          ORDER BY m.starts_at, m.id",
     )
     .bind(lang)

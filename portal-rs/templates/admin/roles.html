@@ -4,7 +4,7 @@
 <body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1>{% let panel_links = navigation %}{% let panel_label = title %}{% let panel_name = "admin" %}{% include "components/panel-navigation.html" %}<nav class="op-tabs" aria-label="{{ title }}">
 {% if players && !self.has_panel_link("/admin/players") %}<a href="/admin/players">{{ players_label }}</a>{% endif %}
 {% if manage && !self.has_panel_link("/admin/roles") %}<a href="/admin/roles?lang={{ lang }}">{{ roles_label }}</a>{% endif %}
-{% for (href, label) in section_links %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
+{% for (href, label) in section_links %}<a href="{{ href }}{% if href == &"/admin/wiki" || href == &"/admin/media" || href.starts_with("/admin/console/") %}?lang={{ lang }}{% endif %}">{{ label }}</a>{% endfor %}
 {% if moderate_reports %}<a href="/admin/moderation/reports">{{ reports_label }}</a>{% endif %}
 {% if let Some(label) = mail_link %}<a href="/admin/mail-outbox">{{ label }}</a>{% endif %}
 {% if manage %}<a href="/admin/staff-invites?lang={{ lang }}">{{ self.text("staff-invite-title") }}</a>{% endif %}
@@ -46,8 +46,8 @@
 <dl>
 <dt>{{ self.text("account-read-api") }}</dt>
 <dd>{% if status.configured %}{{ self.text("account-read-configured") }}{% else %}{{ self.text("account-read-unconfigured") }}{% endif %}</dd>
-<dt>{{ self.text("account-read-journal") }}</dt><dd>{{ self.text("account-read-journal-pending") }}</dd>
-<dt>{{ self.text("account-read-coins") }}</dt><dd>{{ self.text("account-read-coins-off") }}</dd>
+<dt>{{ self.text("account-read-journal") }}</dt><dd>{{ self.text(status.journal.label()) }}</dd>
+<dt>{{ self.text("account-read-coins") }}</dt><dd>{{ self.text(status.coins.label()) }}</dd>
 <dt>{{ self.text("account-read-consents") }}</dt>
 <dd>{% if optional_consents %}{{ self.text("account-read-consents-enabled") }}{% else %}{{ self.text("account-read-consents-disabled") }}{% endif %}</dd>
 </dl>

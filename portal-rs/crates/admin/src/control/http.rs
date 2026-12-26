@@ -460,11 +460,17 @@ fn advertised(
             }
             kind
         } else if catalog::phase2_operation(&op.operation).is_some() {
+            if op.version != catalog::PHASE2_VERSION {
+                return Err(HttpError::unknown_operation());
+            }
             let Some(entry) = phase2.operation(&op.operation, op.version) else {
                 continue;
             };
             Some(entry.kind)
         } else if catalog::phase3_operation(&op.operation).is_some() {
+            if op.version != catalog::PHASE3_VERSION {
+                return Err(HttpError::unknown_operation());
+            }
             // Known phase-3 operations register only when allowlisted.
             let Some(entry) = phase2.phase3_operation(&op.operation, op.version) else {
                 continue;

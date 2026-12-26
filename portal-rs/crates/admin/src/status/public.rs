@@ -311,6 +311,8 @@ const DISMISSED: SessionKey<String> = SessionKey::new("status_notice_edition");
 
 #[derive(Serialize)]
 struct BannerItem {
+    #[serde(skip)]
+    revision: i32,
     id: Uuid,
     label: String,
     message: String,
@@ -345,6 +347,7 @@ async fn load_notices(
         .into_iter()
         .filter(|i| i.severity == "major")
         .map(|i| BannerItem {
+            revision: 1,
             id: i.id,
             label: i.world.unwrap_or_else(|| labels.get("portal")),
             message: i.title,
@@ -354,9 +357,16 @@ async fn load_notices(
         })
         .collect();
     items.extend(maintenance.into_iter().map(|m| BannerItem {
+        revision: m.revision,
         id: m.id,
         label: m.world.unwrap_or_else(|| labels.get("all-worlds")),
-        message: m.message,
+        message: if m.cancelled {
+            labels.get("maintenance-cancelled")
+        } else if m.revision > 1 {
+            format!("{} · {}", labels.get("maintenance-rescheduled"), m.message)
+        } else {
+            m.message
+        },
         link: format!("/{lang}/status#maintenance-{}", m.id),
         starts: Some(iso(m.starts_at)),
         ends: Some(iso(m.ends_at)),
@@ -367,10 +377,13 @@ async fn load_notices(
 
     // An edition is independent of language and ordering. New notices can be shown
     // even when a viewer dismissed an earlier edition in another tab.
-    let mut ids: Vec<_> = items.iter().map(|item| item.id).collect();
+    let mut ids: Vec<_> = items.iter().map(|item| (item.id, item.revision)).collect();
     ids.sort_unstable();
     let mut hash = Sha256::new();
-    for id in ids {
+    for (id, revision) in ids {
+        if revision > 1 {
+            hash.update(revision.to_be_bytes());
+        }
         hash.update(id.as_bytes());
     }
     let edition = hex::encode(hash.finalize());

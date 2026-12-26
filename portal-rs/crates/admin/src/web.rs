@@ -255,7 +255,7 @@ pub fn configured_router(
         PortalIdentity::configured(pool.clone()),
         PortalIdentity::configured(pool.clone()),
         std::env::var("OTERYN_ADMIN_PLAYERS").is_ok_and(|value| value == "true"),
-        std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
+        crate::console::access::enabled(),
     );
     let router = router.merge(invitations::acceptance_router(pool.clone(), config.clone()));
     let router = router.merge(character_services_router(pool.clone(), config));
@@ -268,7 +268,7 @@ pub fn configured_router(
     };
     Ok(router.layer(Extension(PortalNavigation {
         reports_enabled,
-        console_enabled: std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
+        console_enabled: crate::console::access::enabled(),
         tickets_enabled: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
         commerce_enabled: std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true"),
         season_pass_publication,
@@ -1202,6 +1202,33 @@ pub(crate) fn locale_source(lang: &str) -> &'static str {
 #[derive(Debug, Clone, Copy)]
 pub struct AccountReadStatus {
     pub configured: bool,
+    pub journal: ReadAvailability,
+    pub coins: ReadAvailability,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadAvailability {
+    Disabled,
+    Unavailable,
+    Ready,
+}
+
+impl ReadAvailability {
+    pub fn from_source(enabled: bool, qualified: bool) -> Self {
+        match (enabled, qualified) {
+            (false, _) => Self::Disabled,
+            (true, false) => Self::Unavailable,
+            (true, true) => Self::Ready,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "account-read-disabled",
+            Self::Unavailable => "account-read-unavailable",
+            Self::Ready => "account-read-ready",
+        }
+    }
 }
 
 #[derive(Template)]
@@ -1550,7 +1577,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         Err(Error::Denied) => None,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let audit_link = if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
+    let audit_link = if navigation.as_ref().is_some_and(|nav| nav.console_enabled)
         && s.auth.check_console_audit(context).await.is_ok()
     {
         Some(text(lang, "audit-link"))
@@ -1698,29 +1725,24 @@ async fn page<I: StaffSession, A: AccountStateReader>(
             );
         }
     }
-    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true") {
-        let game_auth = Authorizer::new(s.pool.clone(), PortalIdentity::configured(s.pool.clone()))
-            .with_game_flags(crate::rbac::GamePermissionFlags {
-                enabled: true,
-                deploy: false,
-            });
-        let console_permissions = crate::rbac::GM_PANEL_SECTIONS
-            .iter()
-            .map(|section| section.2)
-            .chain([Permission::GameAnalyticsRead, Permission::GameOpsLogsRead]);
-        for permission in console_permissions {
-            if game_auth.check(context, permission).await.is_ok() {
-                registry.register(
-                    true,
-                    panels::Entry {
-                        panel: PanelKind::Admin,
-                        route: PanelKind::Gm.root(),
-                        label: PanelKind::Gm.label(),
-                        permission: panels::Permission::Staff(permission.as_str()),
-                    },
-                );
-                break;
-            }
+    if navigation.as_ref().is_some_and(|nav| nav.console_enabled) {
+        let permissions = crate::console::PgPermissions {
+            pool: s.pool.clone(),
+            accounts: PortalIdentity::configured(s.pool.clone()),
+        };
+        if crate::console::landing_destination(&permissions, &s.pool, context, lang)
+            .await
+            .is_some()
+        {
+            registry.register(
+                true,
+                panels::Entry {
+                    panel: PanelKind::Admin,
+                    route: PanelKind::Gm.root(),
+                    label: PanelKind::Gm.label(),
+                    permission: panels::Permission::Staff(Permission::Access.as_str()),
+                },
+            );
         }
     }
     let Some(translations) = messages(lang) else {
@@ -1835,7 +1857,29 @@ async fn section_links<A: AccountStateReader>(
     use crate::console::{self, Operation};
     let mut links = Vec::new();
     links.extend(crate::data_browser::navigation(auth, context, lang).await?);
+    for (permission, href, label) in [
+        (Permission::WikiAccess, "/admin/wiki", "cms-wiki"),
+        (Permission::ManageMedia, "/admin/media", "cms-media"),
+    ] {
+        match auth.check(context, permission).await {
+            Ok(()) => links.push((href, text(lang, label))),
+            Err(Error::Denied) => (),
+            Err(error) => return Err(error),
+        }
+    }
     if nav.console_enabled {
+        for (area, href) in [
+            ("players", "/admin/console/players"),
+            ("access", "/admin/console/access"),
+        ] {
+            if let Some(permissions) = console::access::area_permissions(area) {
+                match auth.check_any(context, permissions).await {
+                    Ok(()) => links.push((href, console::access::tr(lang, area))),
+                    Err(Error::Denied) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         for (operation, href, label) in [
             (Operation::Overview, "/console/dashboard", "dashboard"),
             (Operation::Worlds, "/console/worlds", "worlds"),

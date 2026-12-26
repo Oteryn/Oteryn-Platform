@@ -540,3 +540,94 @@ async fn exercise(url: &str, pool: &PgPool) -> TestResult {
     assert!(!granted().await?);
     Ok(())
 }
+
+#[test]
+fn grant_role_binary_requires_distinct_flags() -> TestResult {
+    let result = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
+        .env_clear()
+        .args([
+            "admin-cli",
+            "staff",
+            "grant-role",
+            "--role",
+            "support",
+            "--role",
+            "support",
+        ])
+        .output()?;
+    outcome(result, 2, "Usage:");
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_grant_role_binary_records_one_assignment() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = oteryn_db::lazy_pool(&url)?;
+    let schema = format!("staff_grant_{}", Uuid::now_v7().simple());
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let pool = oteryn_db::lazy_pool(&url)?;
+    oteryn_db::migrate(&pool).await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+        VALUES ('staff@example.invalid','fixture','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let session = || {
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,authorization_generation,csrf_token,data,user_agent_summary,idle_expires_at,absolute_expires_at)
+        SELECT sha256(uuid_send(uuidv7())),id,native_security_generation,$2,'{}','staff test',now()+interval '1 hour',now()+interval '1 day' FROM accounts WHERE id=$1").bind(id).bind(CSRF).execute(&pool)
+    };
+    let effects = || {
+        sqlx::query_as::<_,(i64,i64,i64)>("SELECT
+        (SELECT count(*) FROM web_sessions WHERE account_id=$1),
+        (SELECT count(*) FROM account_roles ar JOIN roles r ON r.id=ar.role_id WHERE ar.account_id=$1 AND r.key='support'),
+        (SELECT count(*) FROM audit_log WHERE target=$1::uuid::text AND action='rbac.role.granted' AND actor IS NULL AND actor_source='operator-cli')").bind(id).fetch_one(&pool)
+    };
+    let grant = |email: &str, role: &str| {
+        let mut cmd = portal(&url, false);
+        cmd.args([
+            "admin-cli",
+            "staff",
+            "grant-role",
+            "--role",
+            role,
+            "--email",
+            email,
+        ]);
+        cmd
+    };
+    let email = "staff@example.invalid";
+    session().await?;
+    for (target, role) in [
+        ("missing@example.invalid", "support"),
+        (email, "security_admin"),
+        (email, "unknown_role"),
+        ("invalid", "support"),
+    ] {
+        assert_eq!(grant(target, role).output()?.status.code(), Some(2));
+        assert_eq!(effects().await?, (1, 0, 0));
+    }
+    let first = grant(email, "support").stdout(Stdio::piped()).spawn()?;
+    let second = grant(email, "support").output()?;
+    let mut results = [first.wait_with_output()?, second];
+    results.sort_by_key(|result| result.stdout.clone());
+    let [replay, created] = results;
+    outcome(created, 0, "Role granted");
+    outcome(replay, 0, "Role already assigned");
+    assert_eq!(effects().await?, (0, 1, 1));
+    session().await?;
+    outcome(
+        grant(email, "support").output()?,
+        0,
+        "Role already assigned",
+    );
+    assert_eq!(effects().await?, (1, 1, 1));
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    Ok(())
+}

@@ -565,6 +565,21 @@ impl<B: Backend> Console<B> {
         Ok(())
     }
 }
+pub(crate) fn area_permissions(area: &str) -> Option<&'static [Permission]> {
+    match area {
+        // Support staff reach the landing page; Game reads are checked again inside.
+        "players" => Some(&[Permission::GamePlayerRead, Permission::ManageSupportTickets]),
+        "audit" => Some(&[Permission::ViewAudit, Permission::GameAuditRead]),
+        // Role managers and Game staff share this page.
+        "access" => Some(&[Permission::ManageRoles, Permission::GameOpsRead]),
+        _ => None,
+    }
+}
+
+pub(crate) fn enabled() -> bool {
+    std::env::var("OTERYN_ADMIN_CONSOLE").is_ok_and(|v| v == "true")
+}
+
 /// All adapters are trusted application wiring, never request extensions or input.
 pub fn router<I, A, B>(
     pool: PgPool,
@@ -615,14 +630,7 @@ where
         .with_state(state.clone());
         // Areas more than one staff group may open. The guard decides, so a refusal
         // is audited like every other panel refusal.
-        let any: Option<&[Permission]> = match area {
-            // Support staff reach the landing page; Game reads are checked again inside.
-            "players" => Some(&[Permission::GamePlayerRead, Permission::ManageSupportTickets]),
-            "audit" => Some(&[Permission::ViewAudit, Permission::GameAuditRead]),
-            // Role managers and Game staff share this page.
-            "access" => Some(&[Permission::ManageRoles, Permission::GameOpsRead]),
-            _ => None,
-        };
+        let any = area_permissions(area);
         if let Some(any) = any {
             routes = routes.merge(crate::web::guarded_any_with(
                 page,
@@ -662,9 +670,7 @@ where
 }
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     // Channel operations remain unavailable until a verified agent is connected.
-    let flags = Flags {
-        console: std::env::var("OTERYN_ADMIN_CONSOLE").is_ok_and(|v| v == "true"),
-    };
+    let flags = Flags { console: enabled() };
     if !flags.console {
         return Ok(Router::new());
     }
@@ -742,6 +748,9 @@ pub(crate) struct Page {
     pub audit_diff: Option<super::audit::DiffLabels>,
 
     pub next_page_label: String,
+    pub can_open_players: bool,
+    pub can_open_audit: bool,
+    pub can_open_access: bool,
     pub players: String,
     pub audit: String,
     pub access: String,
@@ -806,6 +815,9 @@ impl Page {
             audit_diff: None,
 
             next_page_label: tr(lang, "next-page"),
+            can_open_players: false,
+            can_open_audit: false,
+            can_open_access: false,
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
             access: tr(lang, "access"),
@@ -845,6 +857,21 @@ impl Page {
             },
         }
     }
+    pub(super) async fn navigation<B: Backend>(&mut self, state: &Console<B>, actor: CheckContext) {
+        for (area, visible) in [
+            ("players", &mut self.can_open_players),
+            ("audit", &mut self.can_open_audit),
+            ("access", &mut self.can_open_access),
+        ] {
+            for permission in area_permissions(area).unwrap_or_default() {
+                if state.check(actor, permission.as_str()).await.is_ok() {
+                    *visible = true;
+                    break;
+                }
+            }
+        }
+    }
+
     fn policy_result(
         &mut self,
         result: Result<Option<PolicySnapshot>, Error>,
@@ -988,6 +1015,7 @@ pub(crate) async fn page<B: Backend>(
     }
     let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let mut page = Page::new(lang, "access");
+    page.navigation(&state, actor).await;
     if manages_roles {
         platform_access(&state, actor, &mut page).await?;
     }
