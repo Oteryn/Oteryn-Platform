@@ -129,13 +129,13 @@ fn restore_settings(values: &Values, enabled: bool, qualified: bool) -> restore:
 fn enforcement_exchange_configured(settings: enforcement::Settings, bindings: &[Binding]) -> bool {
     settings.reader_enabled
         && settings.results_enabled
-        && has_groups(
+        && binds_groups(
             bindings,
             [enforcement::READER_GROUP, enforcement::RESULTS_GROUP],
         )
 }
 
-fn has_groups(bindings: &[Binding], groups: [&str; 2]) -> bool {
+fn binds_groups(bindings: &[Binding], groups: [&str; 2]) -> bool {
     groups
         .into_iter()
         .all(|group| bindings.iter().any(|binding| binding.group == group))
@@ -601,7 +601,7 @@ impl Routes {
                     && enforcement_exchange_configured(enforcement_settings, &bindings),
                 ip_bans_available: notice
                     && ip_bans::enabled(get)
-                    && has_groups(&bindings, [ip_bans::READER_GROUP, ip_bans::RESULTS_GROUP]),
+                    && binds_groups(&bindings, [ip_bans::READER_GROUP, ip_bans::RESULTS_GROUP]),
             }
         });
         if restore_enabled {
