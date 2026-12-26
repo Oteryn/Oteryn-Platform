@@ -20,9 +20,9 @@
 | [ADMIN-16](#admin-16) | Staff-actions v1 defines operations without executable delivery | important | L | Game yes. Owner approves joint rollout. | `portal-rs/crates/admin/src/control/catalog.rs:11`<br>`portal-rs/crates/admin/src/control/catalog.rs:336` |
 | [ADMIN-17](#admin-17) | GM live operations remain catalog or planning surfaces | important | L | Game yes. Owner chooses permitted operations; node management is deferred in the plan. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:46`<br>`docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:51` |
 | [ADMIN-18](#admin-18) | Agent SPKI config and production transport are unqualified | important | L | Game yes for peer integration. Owner decides production trust policy. | `portal-rs/crates/admin/src/control/README.md:31`<br>`portal-rs/crates/admin/src/control/http.rs:180` |
-| [ADMIN-19](#admin-19) | Agent health, streams and rollups have storage without consumers | important | M | Game yes for versioned data shape. Owner decides audience and retention. | `portal-rs/crates/admin/src/control/http.rs:599`<br>`portal-rs/crates/admin/src/control/http.rs:673` |
+| [ADMIN-19](#admin-19) | Agent health and rollups have storage without a typed shape | important | M | Game yes for versioned data shape. Owner decides audience and retention. | See section |
 | [ADMIN-20](#admin-20) | Accepted analytics lacks end-to-end release qualification | important | L | Game yes. Owner approves source coverage and privacy/retention. | `docs/contracts/OTERYN_V2_ADMIN_ANALYTICS_CONTRACT_PROPOSAL.md:161`<br>`docs/contracts/OTERYN_V2_ADMIN_ANALYTICS_CONTRACT_PROPOSAL.md:176` |
-| [ADMIN-21](#admin-21) | Admin-only analytics routes are composed onto the shared public router | important | M | Game no for router separation. Owner no. | `portal-rs/crates/admin/src/analytics/mod.rs:68`<br>`portal-rs/crates/admin/src/analytics/mod.rs:192` |
+| [ADMIN-21](#admin-21) | Closed · Analytics ingest separated from browser routes | important | M | Game no. Owner no. | See section |
 | [ADMIN-22](#admin-22) | IP bans: Platform policy and v2 command wire are in place, default off; Game qualification remains | important | L | Game yes. Owner approved wire; rollout prerequisites still apply. | `docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:5`<br>`docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:24` |
 | [ADMIN-23](#admin-23) | IP-ban trusted ingress and issuer checks are absent | important | L | Game yes for bootstrap and direct resume. Owner approved wire; rollout prerequisites still apply. | `docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:15`<br>`portal-rs/crates/gateway/src/lib.rs:195` |
 | [ADMIN-24](#admin-24) | Typed MUTE/JAIL missing from player history and appeal entry | blocker-for-launch | M | Game no for Platform page. Game yes for receipt qualification. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:786`<br>`docs/contracts/OTERYN_V2_ENFORCEMENT_AND_ENTITLEMENT_WIRE_CONTRACT_PROPOSAL.md:332` |
@@ -212,13 +212,13 @@ Startup identity schema accepts SAN or SPKI. The current TLS agent adapter only 
 Own portal-rs/bin/oteryn-portal/src/internal_tls.rs, portal-rs/bin/oteryn-portal/src/game_routes.rs and portal-rs/crates/admin/src/control/http.rs. Either support verified SPKI at TLS ingress under the same single-purpose registry or reject that setting at startup until approved. Qualify scoped SAN/SPKI, overlap, wrong peer and unchanged ratified bodies through TLS before production activation.
 
 <a id="admin-19"></a>
-### ADMIN-19 · Agent health, streams and rollups have storage without consumers
+### ADMIN-19 · Agent health and rollups have storage without a typed shape
 
-**Evidence.** `portal-rs/crates/admin/src/control/http.rs:599`, `portal-rs/crates/admin/src/control/http.rs:673`, `portal-rs/crates/admin/src/control/http.rs:680`, `portal-rs/crates/admin/src/control/README.md:88`, `portal-rs/crates/admin/src/console/stored.rs:601`, `docs/contracts/OTERYN_V2_ADMIN_ANALYTICS_CONTRACT_PROPOSAL.md:149`.
+**Open, blocked on a versioned Game shape.** The agent routes in `crates/admin/src/control/http.rs` store the health object, the rollup payloads and the stream chunks as opaque content. The signed envelope proves who sent them. No pinned contract says what the health or rollup members mean, so no page presents them as measurements. Stream chunks are read again only to verify a retry and by the legacy bridge in `crates/admin/src/control/bridge.rs`.
 
-The agent routes store chunks, optional health and opaque rollups. Production references to admin_control_stream_chunks, admin_control_health and analytics_cache are the writes plus schema definitions, confirmed by rg -n 'admin_control_stream_chunks|admin_control_health|analytics_cache' portal-rs. The console consumes verified requests/results and agent metadata, and the typed analytics feed is independent. No authorized presentation, retrieval or per-record retention path exists for these raw stores.
+The read-only data browser can show the raw health and rollup payloads as stored text. It leaves the chunk payload out. The console shows typed agent metadata, and the game analytics overview shows typed signed query answers.
 
-Own portal-rs/crates/admin/src/control/, portal-rs/crates/admin/src/console/ and additive migrations. Either disable unused payload admission or implement typed verified consumers tied to operation, agent, epoch and bounds, with explicit retention and safe fields. Qualify successful capture-to-display, stale owner refusal and invalid payload with actual peers.
+To close it, Game publishes a versioned schema for health and rollups. Platform then validates that schema on write, adds a small console view and sets a retention period. Until then no typed view is added.
 
 <a id="admin-20"></a>
 ### ADMIN-20 · Accepted analytics lacks end-to-end release qualification
@@ -230,13 +230,9 @@ Platform has parser, PostgreSQL publication, retention, access-audit and economy
 Own portal-rs/crates/admin/src/analytics/, portal-rs/bin/oteryn-portal/src/game_routes.rs and test fixtures. Qualify both peers through mTLS with exact fixture revisions, realistic restore and correction evidence, and verify source proofs for supported metrics. Keep incomplete cells and use production policy only after the owner accepts the resulting coverage.
 
 <a id="admin-21"></a>
-### ADMIN-21 · Admin-only analytics routes are composed onto the shared public router
+### ADMIN-21 · Analytics ingest separated from browser routes
 
-**Evidence.** `portal-rs/crates/admin/src/analytics/mod.rs:68`, `portal-rs/crates/admin/src/analytics/mod.rs:192`, `portal-rs/bin/oteryn-portal/src/main.rs:308`, `portal-rs/bin/oteryn-portal/src/main.rs:558`, `portal-rs/bin/oteryn-portal/src/main.rs:969`, `docs/contracts/OTERYN_V2_ADMIN_ANALYTICS_CONTRACT_PROPOSAL.md:84`.
-
-The configured module merges private ingest and staff presentation before the listener split, so public/native routers carry the ingest routes. The guard requires a verified peer and these listeners lack that authority. Exposure is a listener-boundary mismatch, rather than evidence of a successful public ingest.
-
-Own portal-rs/crates/admin/src/analytics/mod.rs and portal-rs/bin/oteryn-portal/src/main.rs. Split browser presentation and internal ingest composition with a shared validated identity registry, retaining Content-Type, bounds and wrong-peer refusals. Add real listener tests for external 404 and internal qualified success and bad input.
+**Closed.** `configured_routers` in `crates/admin/src/analytics/mod.rs` returns the staff pages and the Game ingest wire as two routers. `main.rs` merges the pages into the shared application and the wire into the internal listener only. The peer, body and JSON guards are unchanged. `public_listener_guard.rs` covers the external 404 on a running container without the staff panel. See `postgres_split_routers_keep_ingest_on_the_internal_wire` for the split, accepted input and bad input, and `global_registry_refuses_analytics_and_public_before_dispatch` for the wrong-peer refusal. Both use an injected peer. `postgres_analytics_ingest_answers_over_the_internal_listener` sends an accepted page, bad input and a wrong peer through the real mutual-TLS listener.
 
 <a id="admin-22"></a>
 ### ADMIN-22 · IP bans have no policy and v2 command implementation

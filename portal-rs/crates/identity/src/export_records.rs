@@ -461,6 +461,11 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "window_start, attempts, created_at, updated_at"
     ),
     rows!(
+        "admin_control_analytics_refreshes",
+        "id, world_id, created_at, closed_at",
+        "actor=$1"
+    ),
+    rows!(
         "admin_control_approvals",
         "id, preview_id, step_up_at, approved_at, created_at",
         "admin_id=$1"

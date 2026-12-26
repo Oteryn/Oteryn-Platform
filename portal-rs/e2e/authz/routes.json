@@ -11133,7 +11133,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:699",
+          "source": "crates/admin/src/console/mod.rs:718",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11149,7 +11149,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:699",
+          "source": "crates/admin/src/console/mod.rs:718",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11166,7 +11166,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:716",
+          "source": "crates/admin/src/console/mod.rs:735",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11183,7 +11183,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:716",
+          "source": "crates/admin/src/console/mod.rs:735",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11201,7 +11201,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:716",
+          "source": "crates/admin/src/console/mod.rs:735",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11218,7 +11218,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:720",
+          "source": "crates/admin/src/console/mod.rs:739",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11235,7 +11235,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:720",
+          "source": "crates/admin/src/console/mod.rs:739",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11253,7 +11253,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:720",
+          "source": "crates/admin/src/console/mod.rs:739",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11261,6 +11261,93 @@
               "game.analytics.read"
             ]
           }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/analytics/overview",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/analytics_overview.rs:449",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.analytics.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/analytics/overview",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/analytics_overview.rs:449",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.analytics.read"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/analytics/overview",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/analytics_overview.rs:449",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.analytics.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/analytics/overview.css",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/analytics_overview.rs:453",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.analytics.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/analytics/overview.css",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/analytics_overview.rs:453",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.analytics.read"
+            ]
+          },
+          "implicitFrom": "GET"
         }
       ]
     },
@@ -11557,7 +11644,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:700",
+          "source": "crates/admin/src/console/mod.rs:719",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11574,7 +11661,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:700",
+          "source": "crates/admin/src/console/mod.rs:719",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11592,7 +11679,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:700",
+          "source": "crates/admin/src/console/mod.rs:719",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11609,7 +11696,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:712",
+          "source": "crates/admin/src/console/mod.rs:731",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11626,7 +11713,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:712",
+          "source": "crates/admin/src/console/mod.rs:731",
           "guard": {
             "kind": "staff",
             "all": [
@@ -11644,7 +11731,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:712",
+          "source": "crates/admin/src/console/mod.rs:731",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12246,7 +12333,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:708",
+          "source": "crates/admin/src/console/mod.rs:727",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12263,7 +12350,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:708",
+          "source": "crates/admin/src/console/mod.rs:727",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12281,7 +12368,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:708",
+          "source": "crates/admin/src/console/mod.rs:727",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12338,7 +12425,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:704",
+          "source": "crates/admin/src/console/mod.rs:723",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12355,7 +12442,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:704",
+          "source": "crates/admin/src/console/mod.rs:723",
           "guard": {
             "kind": "staff",
             "all": [
@@ -12373,7 +12460,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/mod.rs:704",
+          "source": "crates/admin/src/console/mod.rs:723",
           "guard": {
             "kind": "staff",
             "all": [

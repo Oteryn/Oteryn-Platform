@@ -268,6 +268,8 @@ pub const GAME_OPERATIONS: &[GameOperation] = game_operations! {
 #[derive(Debug, Clone, Copy)]
 pub struct EconomyQuery {
     pub id: &'static str,
+    /// The wire version of `analytics.query` that serves this form.
+    pub version: i32,
     pub minimum: signer::RiskClass,
     pub params_schema: &'static str,
     pub result_schema: &'static str,
@@ -278,6 +280,7 @@ macro_rules! economy_queries {
         &[
             $(EconomyQuery {
                 id: $id,
+                version: PHASE2_VERSION,
                 minimum: signer::RiskClass::$minimum,
                 params_schema: include_str!(concat!("fixtures/admin-control-v1/analytics.query.", $id, ".params.schema.json")),
                 result_schema: include_str!(concat!("fixtures/admin-control-v1/analytics.query.", $id, ".result.schema.json")),
@@ -391,6 +394,45 @@ pub const ECONOMY_QUERIES: &[EconomyQuery] = economy_queries! {
     "npc_trade_flow", R0;
     "top_wealth", R1;
 };
+
+/// The activity forms are served by this version of `analytics.query` alone.
+pub(crate) const ACTIVITY_VERSION: i32 = 2;
+
+const fn activity(id: &'static str) -> EconomyQuery {
+    EconomyQuery {
+        id,
+        version: ACTIVITY_VERSION,
+        minimum: signer::RiskClass::R0,
+        params_schema: include_str!("fixtures/analytics-forms/activity.params.schema.json"),
+        result_schema: include_str!("fixtures/analytics-forms/activity.result.schema.json"),
+    }
+}
+
+/// Forms pinned after the phase-2 vectors. `fixtures/analytics-forms/SOURCE.md`
+/// names their source.
+const LATER_QUERIES: &[EconomyQuery] = &[
+    EconomyQuery {
+        id: "house_occupancy",
+        version: PHASE2_VERSION,
+        minimum: signer::RiskClass::R0,
+        params_schema: include_str!("fixtures/analytics-forms/house_occupancy.params.schema.json"),
+        result_schema: include_str!("fixtures/analytics-forms/house_occupancy.result.schema.json"),
+    },
+    activity("ccu_peak"),
+    activity("dau"),
+    activity("players_online"),
+    activity("queue_drops"),
+    activity("session_length"),
+];
+
+/// Every named form with a pinned schema pair.
+pub(crate) fn analytics_queries() -> impl Iterator<Item = &'static EconomyQuery> {
+    ECONOMY_QUERIES.iter().chain(LATER_QUERIES)
+}
+
+pub(crate) fn analytics_query(id: &str) -> Option<&'static EconomyQuery> {
+    analytics_queries().find(|query| query.id == id)
+}
 
 /// Phase-1 query schemas.
 pub const READ_OPERATIONS: [&str; 15] = [
@@ -540,6 +582,11 @@ pub(crate) const AGENT_CATALOG_READS: [&str; 2] = ["admin.agent.list", "analytic
 
 pub(crate) fn global_read(operation: &str) -> bool {
     GLOBAL_READS.contains(&operation) || AGENT_CATALOG_READS.contains(&operation)
+}
+
+/// Activity analytics, their stored history and the analytics overview.
+pub(crate) fn analytics_overview_enabled() -> bool {
+    std::env::var("PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED").as_deref() == Ok("true")
 }
 
 pub(crate) fn catalog_reads_enabled() -> bool {

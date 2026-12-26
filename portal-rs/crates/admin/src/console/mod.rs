@@ -24,6 +24,9 @@ pub use stored::StoredChannel;
 mod alert_triage;
 mod alerts;
 mod analytics;
+mod analytics_history;
+mod analytics_overview;
+pub use analytics_history::AnalyticsHistory;
 mod character_creation;
 mod dashboard;
 mod database;
@@ -555,6 +558,15 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         channel: channel.clone(),
         pool: pool.clone(),
     });
+    let analytics_overview = analytics_overview::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
     routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -572,6 +584,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(logs)
     .merge(alert_triage)
     .merge(query_charts)
+    .merge(analytics_overview)
     .merge(capabilities)
     .merge(world_daily)
     .merge(event_instances)
@@ -636,6 +649,12 @@ async fn navigation<P: Permissions>(
             label: text(language, "adm3-d-title"),
             url: format!("{}?lang={language}", economy_query_charts::PATH),
         });
+        if crate::control::catalog::analytics_overview_enabled() {
+            links.push(panels::Link {
+                label: text(language, "ana-title"),
+                url: format!("{}?lang={language}", analytics_overview::PATH),
+            });
+        }
     }
     if let Some(link) = monitoring::links(permissions, context, language)
         .await

@@ -10,6 +10,9 @@ use tower::ServiceExt;
 #[path = "stored_deletion_tests.rs"]
 mod deletion;
 
+#[path = "stored_analytics_tests.rs"]
+mod analytics;
+
 #[derive(Clone)]
 struct Browser(Uuid);
 impl web::StaffSession for Browser {

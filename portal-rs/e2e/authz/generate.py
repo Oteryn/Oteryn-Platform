@@ -647,6 +647,8 @@ def guard_for(files, file, url, method, permission, permissions):
         "/console/monitoring/alerts": ["GameOpsRead"],
         "/console/monitoring/alerts/ack": ["GameOpsRead", "GameOpsWrite"],
         "/console/analytics/query-charts": ["GameAnalyticsRead"],
+        "/console/analytics/overview": ["GameAnalyticsRead"],
+        "/console/analytics/overview.css": ["GameAnalyticsRead"],
         "/console/worlds/daily": ["GameWorldRead"],
         "/console/worlds/events": ["GameWorldRead"],
     }

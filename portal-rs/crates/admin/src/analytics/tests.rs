@@ -1813,6 +1813,90 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
     clean(pool, root, name).await;
 }
 #[tokio::test]
+async fn postgres_split_routers_keep_ingest_on_the_internal_wire() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some((pool, root, name)) = database().await else {
+        eprintln!("SKIPPED: PORTAL_TEST_DATABASE_URL unset");
+        return;
+    };
+    // The helper also seeds the authority fence that both envelopes need.
+    store(pool.clone()).await;
+    let lookup = |key: &str| {
+        match key {
+            "OTERYN_ADMIN_ANALYTICS_INGEST" | "OTERYN_ADMIN_ANALYTICS_PRESENT" => Some("true"),
+            "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game"),
+            "OTERYN_ADMIN_ANALYTICS_PRIVACY" => Some("policy-1"),
+            "OTERYN_ADMIN_ANALYTICS_PEER_SAN" => Some("game-admin-analytics"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    };
+    let (presentation, wire) = routers_from_lookup(pool.clone(), &lookup).unwrap();
+    let send = |app: &Router, operation: &str, body: Vec<u8>| {
+        let mut request = Request::post(format!("/internal/v1/admin-analytics/{operation}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(guard::VerifiedClient::from_verified_tls13_http11(
+                guard::Identity::san("game-admin-analytics").unwrap(),
+            ));
+        app.clone().oneshot(request)
+    };
+    let mut p = page();
+    recent(&mut p);
+    let page_body = serde_json::to_vec(&p).unwrap();
+    let commit_body = serde_json::to_vec(&commit(&p)).unwrap();
+    // Merged halves answer the qualified peer, so the 404 below means no route.
+    let merged = router_from_lookup(pool.clone(), &lookup).unwrap();
+    for operation in ["page", "commit", "watermark"] {
+        let response = send(&merged, operation, b"{}".to_vec()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{operation}");
+        let response = send(&presentation, operation, b"{}".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{operation}");
+    }
+    // A valid page changes nothing there either.
+    for operation in ["page", "commit", "watermark"] {
+        let response = send(&presentation, operation, page_body.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{operation}");
+    }
+    let stored = "SELECT (SELECT count(*) FROM admin_analytics.pages),
+                         (SELECT count(*) FROM admin_analytics.receipts)";
+    let before: (i64, i64) = sqlx::query_as(stored).fetch_one(&pool).await.unwrap();
+    assert_eq!(before, (0, 0));
+    // Bad input on the internal half changes nothing.
+    for operation in ["page", "commit", "watermark"] {
+        let response = send(&wire, operation, b"{}".to_vec()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{operation}");
+    }
+    let refused: (i64, i64) = sqlx::query_as(stored).fetch_one(&pool).await.unwrap();
+    assert_eq!(refused, before);
+    // A qualified page and its commit are accepted.
+    for (operation, body) in [("page", page_body), ("commit", commit_body)] {
+        let response = send(&wire, operation, body).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{operation}");
+        let body = to_bytes(response.into_body(), 256).await.unwrap();
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["result"], "accepted", "{operation}");
+    }
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_analytics.receipts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(receipts, 1);
+    // The staff pages are not on the internal half.
+    assert_eq!(
+        get(wire, "/admin/analytics").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    clean(pool, root, name).await;
+}
+#[tokio::test]
 async fn postgres_economy_migration_rollback_reapply() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some((pool, root, name)) = database().await else {
