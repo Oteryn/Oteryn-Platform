@@ -3,6 +3,7 @@
   const view = document.getElementById('atlas');
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
+  const npcNames = new Map(Object.entries(data.npc_names ?? {}));
   const wikiNpcs = new Map(Object.entries(data.npc_wiki_links ?? {}));
   const npcThumbnails = new Map(Object.entries(data.npc_thumbnails ?? {}));
   const lang = document.documentElement.lang;
@@ -16,6 +17,34 @@
   }
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
   if (!ctx) return;
+  view.hidden = false;
+  const controls = document.getElementById('atlas-controls');
+  if (controls) {
+    document.getElementById('atlas-floors').hidden = true;
+    setupDrawer(controls);
+    controls.hidden = false;
+  }
+  if (data.fullscreen && document.fullscreenEnabled) {
+    const viewer = document.getElementById('atlas-viewer');
+    const fullscreen = document.createElement('button');
+    fullscreen.id = 'atlas-fullscreen';
+    fullscreen.type = 'button';
+    fullscreen.textContent = data.fullscreen.enter;
+    const outcome = document.createElement('span');
+    outcome.setAttribute('role', 'status');
+    view.after(fullscreen, outcome);
+    fullscreen.onclick = async () => {
+      announce(outcome, '');
+      try {
+        if (document.fullscreenElement === viewer) await document.exitFullscreen();
+        else await viewer.requestFullscreen();
+      } catch { announce(outcome, data.fullscreen.failed); }
+    };
+    document.addEventListener('fullscreenchange', () => {
+      fullscreen.textContent = document.fullscreenElement === viewer ? data.fullscreen.exit : data.fullscreen.enter;
+      fullscreen.focus();
+    });
+  }
   const floor = document.getElementById('floor'), status = document.getElementById('status');
   const tiles = document.getElementById('tiles'), markers = document.getElementById('markers');
   const tileStatus = document.getElementById('tile-status');
@@ -91,29 +120,32 @@
       markerFloor = z;
       markersShown = markers.checked;
     }
+    function thumbnail(url, mx, my) {
+      const image = url && imageFor(url, visibleImages);
+      if (!image?.complete || !image.naturalWidth) return false;
+      const ratio = 32 / Math.max(image.naturalWidth, image.naturalHeight);
+      const width = image.naturalWidth * ratio, height = image.naturalHeight * ratio;
+      ctx.drawImage(image, mx - width / 2, my - height / 2, width, height);
+      return true;
+    }
     if (markers.checked) for (const marker of data.markers.filter(mk => mk.floor === z)) {
       const mx = (marker.x - m.bounds.min_x) / scale - left;
       const my = (marker.y - m.bounds.min_y) / scale - top;
       if (mx >= -16 && mx <= canvas.width + 16 && my >= -16 && my <= canvas.height + 16) {
-        const url = npcThumbnails.get(marker.entity_key);
-        const image = url && imageFor(url, visibleImages);
-        if (image?.complete && image.naturalWidth) {
-          const scale = 32 / Math.max(image.naturalWidth, image.naturalHeight);
-          const width = image.naturalWidth * scale;
-          const height = image.naturalHeight * scale;
-          ctx.drawImage(image, mx - width / 2, my - height / 2, width, height);
-        } else {
+        if (!thumbnail(npcThumbnails.get(marker.entity_key), mx, my)) {
           ctx.fillStyle = '#ffdc78'; ctx.beginPath();
           ctx.arc(mx, my, 6, 0, 2 * Math.PI); ctx.fill();
         }
       }
       if (updateMarkerList) {
         const li = document.createElement('li');
-        const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
+        const label = `${npcNames.get(marker.entity_key) ?? marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
         li.append(wikiEntityLabel(wikiNpcs.get(marker.entity_key), label));
         list.append(li);
       }
     }
+    shareUrl = viewportUrl(location.href);
+    overlay({x,y,z,zoom,scale,left,top,m,canvas,ctx,shareUrl,thumbnail});
     // Retry failed images when they next enter view. A failed visible
     // image must not spin in a request/redraw loop.
     lastVisibleImages = visibleImages;
@@ -126,7 +158,6 @@
     announce(status, status.dataset.position.replace(/%(x|y|floor|zoom)/g,
       (_, key) => ({x, y, floor: z, zoom})[key]));
     announce(tileStatus, missing ? tileStatus.dataset.missing : '');
-    shareUrl = viewportUrl(location.href);
     if (alternate) alternate.href = viewportUrl(alternate.href);
     if (historyTimer === undefined && shareUrl !== location.href) {
       // Coalesce pointer moves and tile callbacks below Safari's history update limit.
@@ -135,7 +166,6 @@
         replaceAtlasUrl(shareUrl);
       }, 350);
     }
-    overlay({x,y,z,zoom,scale,left,top,m,canvas,ctx,shareUrl});
     zoomIn.setAttribute('aria-disabled', zoom === m.levels.at(-1).z);
     zoomOut.setAttribute('aria-disabled', zoom === m.levels[0].z);
   }
@@ -167,13 +197,31 @@
     if (actions[event.key]) { event.preventDefault(); actions[event.key](); }
   };
   let drag;
-  view.onpointerdown = event => { drag={x:event.clientX,y:event.clientY}; view.setPointerCapture(event.pointerId); view.focus(); };
-  view.onpointermove = event => { if(drag) { const dx=drag.x-event.clientX,dy=drag.y-event.clientY; drag={x:event.clientX,y:event.clientY}; move(dx,dy); } };
+  view.onpointerdown = event => { drag={x:event.clientX,y:event.clientY}; view.setPointerCapture(event.pointerId); view.focus({preventScroll:true}); };
+  view.onpointermove = event => { if(drag) { const dx=drag.x-event.clientX,dy=drag.y-event.clientY; drag={x:event.clientX,y:event.clientY}; move(dx,event.pointerType === 'touch' ? 0 : dy); } };
   view.onpointerup = view.onpointercancel = () => { drag=null; };
   new ResizeObserver(draw).observe(view);
   draw();
   atlasSpawns(data.publication, data.manifests, draw, scheduleDraw, fn => { overlay=fn; draw(); });
 })();
+
+function setupDrawer(drawer) {
+  const summary = drawer.querySelector('summary');
+  const phone = matchMedia('(max-width: 40rem)');
+  function layout() {
+    if (phone.matches && drawer.contains(document.activeElement)) summary.focus();
+    drawer.open = !phone.matches;
+  }
+  layout();
+  phone.addEventListener('change', layout);
+  drawer.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && drawer.open) {
+      event.preventDefault();
+      drawer.open = false;
+      summary.focus();
+    }
+  });
+}
 
 function announce(node, value) {
   if (node.textContent !== value) node.textContent = value;
@@ -217,25 +265,18 @@ async function atlasSpawns(publication, manifests, redraw, scheduleDraw, install
   const viewer = document.getElementById('atlas-viewer');
   heading.id = 'spawn-layer-title';
   panel.setAttribute('aria-labelledby', heading.id);
-  panel.className='spawn-panel'; panel.append(heading); viewer.append(panel);
+  const drawer = element('details');
+  drawer.className = 'atlas-drawer';
+  drawer.id = 'atlas-spawns';
+  panel.className='spawn-panel'; panel.append(heading);
+  drawer.append(element('summary', text.spawns), panel);
+  viewer.append(drawer);
+  setupDrawer(drawer);
   const toggleLabel=element('label',text.spawns), toggle=element('input');
   toggle.type='checkbox'; toggle.checked=true; toggleLabel.prepend(toggle);
   const place=element('a',text.place);
   const controls=element('nav');
   controls.setAttribute('aria-labelledby', heading.id);
-  if (document.fullscreenEnabled) {
-    const fullscreen = button('fullscreen', async () => {
-      try {
-        if (document.fullscreenElement === viewer) await document.exitFullscreen();
-        else await viewer.requestFullscreen();
-      } catch { announce(outcome, text.failed); }
-    });
-    document.addEventListener('fullscreenchange', () => {
-      fullscreen.textContent = document.fullscreenElement === viewer ? text['exit-fullscreen'] : text.fullscreen;
-      fullscreen.focus();
-    });
-    controls.append(fullscreen);
-  }
   controls.append(toggleLabel, place);
   // Spawn loading owns `notice`; marker and report outcomes own `outcome`, so a late spawn load cannot erase them.
   const count=element('p'), notice=element('p'), outcome=element('p'), list=element('ul');
@@ -327,14 +368,17 @@ async function atlasSpawns(publication, manifests, redraw, scheduleDraw, install
       if(!groups.has(key)) groups.set(key,[]); groups.get(key).push(point);
     }
     for(const group of groups.values()) {
-      const cell=group[0].cell; dot(cell,String(group.length),'#ffdc78');
+      const {cell, thumbnail} = group[0];
+      const px = (cell.x-state.m.bounds.min_x)/state.scale-state.left;
+      const py = (cell.y-state.m.bounds.min_y)/state.scale-state.top;
+      if (group.length > 1 || !state.thumbnail(thumbnail, px, py)) dot(cell,String(group.length),'#ffdc78');
       if (!updateList) continue;
       const item=element('li');
       item.append(link(cell,`${text.monsters}: ${group.length}; ${text.sites}: ${new Set(group.map(p=>p.spawn)).size} (${cell.x}, ${cell.y}, ${cell.floor})`));
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
         const row=element('p');
-        const creature = wikiEntityLabel(point.wiki_url, point.creature);
+        const creature = wikiEntityLabel(point.wiki_url, point.name ?? point.creature);
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;

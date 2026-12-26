@@ -26,8 +26,10 @@ visible monster point. A point without an ordinary respawn timer returns
 malformed queries are 400. The viewer groups points in a screen-space grid when zoomed out,
 counts distinct source spawns separately from monsters, and exposes floor,
 coordinates, respawn information and creature links in a keyboard-accessible list.
-No creature artwork is invented when a thumbnail-serving API is unavailable;
-the numbered map symbol identifies points and groups.
+The optional `name` comes from the visible creature definition for the requested
+`lang` (English by default). The optional `thumbnail` requires an approved
+`Creature.Sprite` mapping and verified bytes in the same publication. Groups
+and single points without usable art keep the numbered map symbol.
 
 Private routes require an active account. Mutations also require the shared
 synchronizer CSRF token.

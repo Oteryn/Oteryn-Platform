@@ -7,6 +7,22 @@ use axum::{
 use tower::ServiceExt;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn map_labels_prefer_local_names_and_fall_back_to_valid_text() {
+    let mut creature = Entity {
+        kind: "Creature".into(),
+        version_id: Uuid::nil(),
+        key: "stone-golem".into(),
+        data: serde_json::json!({
+            "definition":{"names":{"pl":"Kamienny golem", "en":"bad\nname"}, "name":"Stone golem"}
+        }),
+    };
+    assert_eq!(entity_name(&creature, "pl"), "Kamienny golem");
+    assert_eq!(entity_name(&creature, "en"), "Stone golem");
+    creature.data = serde_json::json!({"name":"  "});
+    assert_eq!(entity_name(&creature, "pl"), "stone-golem");
+}
+
 #[tokio::test]
 async fn flag_off_hides_route() -> TestResult {
     let world = WorldStore::new(
@@ -216,6 +232,13 @@ async fn postgres_viewer_routes() -> TestResult {
         assert!(body.contains(&translate(lang, "controls")));
         assert!(body.contains(&translate(lang, "position")));
         assert!(body.contains("public-npc"));
+        assert!(body.contains("&#34;public-npc&#34;:&#34;Keeper&#34;"));
+        let publication = "01900000-0000-7000-8000-000000000001";
+        assert!(body.contains(&format!("/{lang}/atlas?z=7&amp;version={publication}")));
+        assert!(body.contains(&format!(
+            "/{lang}/atlas/7/100/200?version={publication}\">Keeper (100, 200, 7)</a>"
+        )));
+        assert!(body.contains(&translate(lang, "fullscreen")));
         assert!(body.contains("&#34;entity_key&#34;:&#34;public-npc&#34;,&#34;x&#34;:108"));
         assert!(!body.contains("&#34;x&#34;:109"));
         assert!(!body.contains("hidden-npc"));
