@@ -221,17 +221,9 @@ pub async fn alert_browser(
             if (response.status().is_success() || response.status().is_redirection())
                 && let Some(value) = ALERT_BROWSER.with(|browser| browser.borrow().new_cookie())
             {
-                // The session cookie stays the last one, as before this hint.
-                let headers = response.headers_mut();
-                let session: Vec<_> = headers
-                    .get_all(axum::http::header::SET_COOKIE)
-                    .iter()
-                    .cloned()
-                    .collect();
-                headers.insert(axum::http::header::SET_COOKIE, value);
-                for cookie in session {
-                    headers.append(axum::http::header::SET_COOKIE, cookie);
-                }
+                response
+                    .headers_mut()
+                    .append(axum::http::header::SET_COOKIE, value);
             }
             response
         })
