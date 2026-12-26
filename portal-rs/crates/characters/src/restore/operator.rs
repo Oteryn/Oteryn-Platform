@@ -205,6 +205,12 @@ impl Operator {
                             .map_err(|_| Error::Unavailable)?,
                     );
                 }
+                sqlx::query("UPDATE character_service_orders o
+                    SET namelock_claim=CASE WHEN r.receipt_json::jsonb->>'outcome'='COMMITTED'
+                        THEN 'consumed' ELSE 'released' END
+                    FROM character_restore_receipts r
+                    WHERE r.id=$1 AND r.operation_id=o.operation_id AND o.namelock_stream_id IS NOT NULL")
+                    .bind(receipt_id).execute(&mut *tx).await?;
                 let reserved: Option<(Uuid, Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
                     "SELECT o.operation_id,o.account_id,o.settlement_id,o.reservation_id,
                             r.receipt_json::jsonb->>'outcome'='COMMITTED'

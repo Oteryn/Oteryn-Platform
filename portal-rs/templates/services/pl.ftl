@@ -69,3 +69,9 @@ deletion-finalized = Usuwanie zakończone
 
 rename-in-session = Gra zgłosiła aktywną sesję postaci.
 rename-previous-name = wcześniej
+
+namelock-general = Imię zablokowane z powodu naruszenia zasad nazewnictwa. Przed zalogowaniem wybierz bezpłatnie inne imię.
+namelock-impersonation = Imię zablokowane za podszywanie się. Przed zalogowaniem wybierz bezpłatnie inne imię.
+namelock-offensive = Imię zablokowane za obraźliwe słowa. Przed zalogowaniem wybierz bezpłatnie inne imię.
+namelock-wait = Imię zablokowane z powodu naruszenia zasad nazewnictwa. Poczekaj na potwierdzenie przed bezpłatną zmianą imienia i zalogowaniem.
+namelock-multiple = Aktywnych jest kilka blokad imienia. Bezpłatna zmiana imienia i logowanie są wstrzymane. Skontaktuj się z pomocą techniczną.

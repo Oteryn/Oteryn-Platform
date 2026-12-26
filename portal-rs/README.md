@@ -347,3 +347,14 @@ names it and it always needs a second staff approver. Consent of the player
 confirmed blocks further staff placements of that character, but not the
 player's own transfer; one that expired unsent does not. The known limits are in
 [docs/FLAG_BOUNDARY.md](docs/FLAG_BOUNDARY.md), *Staff placement and deletion status*.
+
+## Owner rename after a name lock
+
+`OTERYN_CHARACTER_NAMELOCK_RENAME_ENABLED` defaults to false. Enable only after
+replaying verified staff results and reconciling a Game baseline for all other
+locks. Only applied, signed successes with a Game ledger ID qualify.
+Decisions accumulate while issuance is off. Multiple active
+streams hold renaming until Game resolves them. The flag requires the staff
+panel, account overview, recent authentication, LCFA, signed admin control with `staff.namelock` allowed, character services,
+rename, wallet, qualified projection and private receipt exchange on both sides.
+A pending free rename drains through the receipt exchange after switch-off.

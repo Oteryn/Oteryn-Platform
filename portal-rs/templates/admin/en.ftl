@@ -209,6 +209,7 @@ system-flag-oteryn-character-services-cancel-enabled = Allows cancellation of sc
 system-flag-oteryn-character-services-enabled = Enables character services.
 system-flag-oteryn-character-services-exchange-enabled = Enables character exchange workflows.
 system-flag-oteryn-character-services-projection-enabled = Accepts character service projection updates.
+system-flag-oteryn-character-namelock-rename-enabled = Allows one free rename for a locked character name.
 system-flag-oteryn-character-services-rename-enabled = Allows character name changes.
 system-flag-oteryn-character-services-schedule-enabled = Allows scheduling character deletion.
 system-flag-oteryn-collection-enabled = Enables the player collection.

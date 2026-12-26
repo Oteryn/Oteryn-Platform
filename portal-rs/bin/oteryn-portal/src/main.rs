@@ -423,6 +423,15 @@ async fn run_configured(
             // staff-only router, starts none of their tasks and needs none of
             // their settings.
             let staff_panel = oteryn_admin::web::PanelConfig::configured()?.admin_panel;
+            match std::env::var("OTERYN_CHARACTER_NAMELOCK_RENAME_ENABLED").as_deref() {
+                Ok("false") | Err(std::env::VarError::NotPresent) => {}
+                Ok("true") if staff_panel && lcfa_eligible && lcfa.is_some()
+                    && oteryn_identity::navigation::sudo_enabled()
+                    && oteryn_identity::navigation::overview_enabled()
+                    && internal_configuration.namelock_ready()
+                    && oteryn_admin::control_http::namelock_ready()? => {}
+                _ => return Err("invalid namelock flag or missing character services and signed staff control prerequisites".into()),
+            }
             let (app, analytics_wire) = if staff_panel {
                 let (analytics, analytics_wire) =
                     oteryn_admin::analytics::configured_routers(db.clone())?;

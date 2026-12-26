@@ -57,20 +57,22 @@
 <section class="op-panel op-stack" aria-labelledby="rename">
 <h2 id="rename">{{ self.t("rename") }}</h2>
 <p>{{ self.t("name-lock") }}</p>
+{% if let Some(message) = lock_message %}<p>{{ message }}</p>{% endif %}
 {% if rename %}
-{% if credit %}<p>{{ self.t("free-restore") }}</p>{% else %}<p>{{ self.t("price") }} {{ price }} {{ self.t("coins") }}</p>{% endif %}
+{% if lock_quote.is_some() %}<p>{{ self.t("price") }} 0 {{ self.t("coins") }}</p>{% else if credit %}<p>{{ self.t("free-restore") }}</p>{% else %}<p>{{ self.t("price") }} {{ price }} {{ self.t("coins") }}</p>{% endif %}
 <form class="op-stack" method="post" action="/{{ lang }}/account/characters/{{ character }}/services">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="request_id" value="{{ rename_id }}">
 <input type="hidden" name="action" value="rename">
+{% if let Some(quote) = lock_quote %}<input type="hidden" name="namelock" value="{{ quote }}">{% endif %}
 <input type="hidden" name="confirmed_name" value="{{ name }}">
 <input type="hidden" name="confirmed_revision" value="{{ character_revision }}">
-<input type="hidden" name="accepted_price" value="{% if credit %}0{% else %}{{ price }}{% endif %}">
+<input type="hidden" name="accepted_price" value="{% if credit || lock_quote.is_some() %}0{% else %}{{ price }}{% endif %}">
 <label for="requested-name">{{ self.t("new-name") }}</label>
 <input class="op-input" id="requested-name" name="requested_name" minlength="2" maxlength="29" pattern="[A-Za-z]+( [A-Za-z]+)*" aria-describedby="name-help" autocomplete="off" required>
 <p id="name-help">{{ self.t("name-help") }}</p>
 <label><input type="checkbox" name="confirm" value="yes" required>
-{% if credit %}{{ self.t("confirm-replacement") }}{% else %}{{ self.t("confirm-rename") }}{% endif %}
+{% if credit && lock_quote.is_none() %}{{ self.t("confirm-replacement") }}{% else %}{{ self.t("confirm-rename") }}{% endif %}
 </label>
 <button class="op-button" type="submit">{{ self.t("rename") }}</button>
 </form>

@@ -1090,6 +1090,16 @@ async fn record_result(
                 error => error.into(),
             })?;
     }
+    if phase2 {
+        store::project_namelock(
+            &mut tx,
+            &request,
+            status,
+            &e.result.0,
+            e.game_ledger_id.as_deref(),
+        )
+        .await?;
+    }
     if let Some(row) = bare_delivery.as_ref().or(delivery.as_ref())
         && row.outcome.is_none()
         && !matches!(status, store::Status::Accepted | store::Status::InProgress)
@@ -1386,6 +1396,17 @@ async fn rollups(
 #[cfg(test)]
 #[path = "http_tests.rs"]
 pub(super) mod tests;
+
+pub fn namelock_ready() -> Result<bool, Box<dyn std::error::Error>> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    Ok(store::Config::from_env().enabled
+        && store::Phase2Allowlist::from_env()?
+            .operation("staff.namelock", 1)
+            .is_some()
+        && configured_bindings()?.iter().any(|binding| {
+            !binding.allowed_worlds.is_empty() && binding.current_result_key(now).is_some()
+        }))
+}
 
 /// Startup configuration contains public identities and public verification keys only.
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
