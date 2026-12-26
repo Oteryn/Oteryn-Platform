@@ -14,7 +14,7 @@
 | [MONEY-12](#money-12-store-v2-and-revision-bound-funding) | Store v2 and revision-bound funding | blocker-for-launch | L | Yes | No |
 | [MONEY-13](#money-13-native-step-up-issuance) | Native step-up issuance | blocker-for-launch | L | Yes | No |
 | [MONEY-14](#money-14-legacy-market-recovery-fence) | Legacy market recovery fence | blocker-for-launch | M | Yes | No |
-| [MONEY-15](#money-15-recovery-deadlines-and-reviewed-event-binding) | Recovery deadlines and reviewed event binding | blocker-for-launch | M | No | No |
+| [MONEY-15](#money-15-recovery-deadlines-and-reviewed-event-binding) | Recovery deadlines and reviewed event binding<br>DONE [Wallet capture](../../migrations/20261227060000_wallet_mfa_removal_holds.sql#L7) · [reviewed keys](../../crates/wallet/src/outgoing.rs#L219) | blocker-for-launch | M | No | No |
 | [MONEY-16](#money-16-outbound-money-notices) | Outbound money notices | important | M | For integrated proof | No |
 | [MONEY-17](#money-17-pending-funded-character-bazaar) | Pending-funded Character Bazaar | blocker-for-launch | L | Yes | No |
 | [MONEY-18](#money-18-cross-ledger-market-restore) | Cross-ledger market restore | blocker-for-launch | L | Yes | No |
@@ -137,9 +137,9 @@ PostgreSQL 18.6 tests use mocked Stripe responses for matching, missing records 
 
 ### MONEY-15 Recovery deadlines and reviewed event binding
 
-**Evidence.** `portal-rs/crates/wallet/src/outgoing.rs:8` reads an environment override and calculates expiry from the latest credential change on every call. `portal-rs/migrations/20261129120000_integration_wallet_outgoing_guard.sql:31` is a source-event view with event keys and timestamps, no fixed deadline or generation per Wallet event. `outgoing.rs:118` inserts every visible key at approval time without accepting an event set bound to staff review. Split freeze/unfreeze/lift actions and durable lifted keys already exist. [Maturity §6](../../../docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md#L86)
+**DONE.** At `b3672976`, [credential capture](../../migrations/20261201080000_integration_hold_discovery.sql#L30) already stored fixed deadlines and security generations, preserving historical event times and leaving unknown generations unset. [Primary email filtering](../../migrations/20261205022001_wallet_primary_email_holds.sql#L16) excludes backup addresses. [Wallet](../../crates/wallet/src/outgoing.rs#L23) reads the latest unlifted deadline. The [staff page](../../crates/admin/src/commerce/wallet_console.rs#L147) records the reviewed keys. The [command](../../crates/admin/src/commerce/effects.rs#L234) retrieves them by actor, account and request. The [lift](../../crates/wallet/src/outgoing.rs#L219) audits reviewed and lifted keys once and leaves separate freezes intact.
 
-**Implementation.** Own fixed deadlines and security generations in `portal-rs/crates/{wallet,identity}/src/` and an additive migration. Persist an event at credential commit, backfill historical evidence conservatively and bind selected event keys or an exact reviewed snapshot to the staff command and audit in `portal-rs/crates/admin/src/commerce/`. Exercise late-arriving events, changed configuration, restore, self-target/permission refusal and preservation of a separate active freeze.
+[Player MFA removal](../../crates/identity/src/mfa.rs#L646) now uses the same policy. [Capture at commit](../../migrations/20261227060000_wallet_mfa_removal_holds.sql#L7) reads the generation after factor deletion. Backfill uses the original audit time and preserves existing keys and deadlines. [Wallet tests](../../crates/wallet/tests/debt.rs#L1396) cover configuration changes, concurrent replay, later events and upgrades. [Staff HTTP coverage](../../crates/admin/src/commerce/tests.rs#L7250) exercises refusals and the submitted snapshot. [Maturity §6](../../../docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md#L86)
 
 ### MONEY-16 Outbound money notices
 
