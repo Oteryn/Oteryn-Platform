@@ -15,6 +15,11 @@ async fn postgres_restore_free_rename_waits_for_retry_claim() -> TestResult {
     database(free_rename).await
 }
 
+#[tokio::test]
+async fn postgres_restore_refused_rename_resolves_after_its_retry_committed() -> TestResult {
+    database(async |pool: &PgPool, actor, _| free_rename_case(pool, actor, false).await).await
+}
+
 async fn database(case: impl AsyncFnOnce(&PgPool, Uuid, Uuid) -> TestResult) -> TestResult {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("SKIPPED DB test: PORTAL_TEST_DATABASE_URL is unset");
@@ -421,6 +426,10 @@ async fn receive(
 }
 
 async fn free_rename(pool: &PgPool, actor: Uuid, _: Uuid) -> TestResult {
+    free_rename_case(pool, actor, true).await
+}
+
+async fn free_rename_case(pool: &PgPool, actor: Uuid, restored_commit: bool) -> TestResult {
     let character = Uuid::now_v7();
     let stream = Uuid::now_v7();
     sqlx::query("INSERT INTO character_namelocks(character_id,stream_id,decision_revision,state,reason_code)
@@ -475,12 +484,39 @@ async fn free_rename(pool: &PgPool, actor: Uuid, _: Uuid) -> TestResult {
             r#""new_recovery_generation":"5""#,
         );
     restore.notice(later.as_bytes()).await?;
+    let operator = Operator::new(pool.clone(), true);
+    let id = conflict_id(pool, first.operation_id).await?;
+    if !restored_commit {
+        // A refused original never needs the lock that the retry used.
+        receive(&service, &first, 5, "CHAR_CMD_INTENT_EXPIRED").await?;
+        let review = operator.inspect(actor, id - 1, 1).await?.remove(0);
+        assert!(review.releasable);
+        assert_eq!(
+            operator
+                .record(actor, id, &review.version, Decision::Resolve)
+                .await?,
+            Recorded::Applied
+        );
+        let claims: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT operation_id,namelock_claim FROM character_service_orders
+             WHERE namelock_stream_id=$1 ORDER BY namelock_claim",
+        )
+        .bind(stream)
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(
+            claims,
+            [
+                (retry.operation_id, Some("consumed".into())),
+                (first.operation_id, Some("released".into())),
+            ]
+        );
+        return Ok(());
+    }
     service
         .receive(committed(first.operation_id, 5).as_bytes())
         .await?;
 
-    let operator = Operator::new(pool.clone(), true);
-    let id = conflict_id(pool, first.operation_id).await?;
     let review = operator.inspect(actor, id - 1, 1).await?.remove(0);
     assert_eq!(review.id, id);
     assert!(!review.releasable);

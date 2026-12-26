@@ -45,6 +45,15 @@ WITH config AS (
         OR EXISTS (SELECT FROM coin_purchase_reversals r WHERE r.order_id=o.id AND r.kind='refund' AND r.provider='test')
         OR EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text AND a.action='coin_purchase.refund_dispatched'))
     UNION ALL
+    -- A browser refund can already have advanced to a chargeback.
+    SELECT 'payment-refunded',p.id::text,p.account_id,e.created_at,p.id,NULL,NULL
+    FROM payment_intents p JOIN LATERAL (
+        SELECT min(created_at) AS created_at FROM payment_events
+        WHERE intent_id=p.id AND provider='test' AND state='refunded' AND browser_reversal_digest IS NOT NULL
+    ) e ON e.created_at IS NOT NULL
+    WHERE p.provider='test' AND p.state='chargeback'
+      AND NOT EXISTS (SELECT FROM coin_purchase_orders o WHERE o.payment_intent_id=p.id)
+    UNION ALL
     SELECT 'auction-payment-due', listing_id::text, buyer, ends_at, listing_id, due, deadline
     FROM awaiting_payment
     UNION ALL
@@ -106,5 +115,8 @@ FROM candidates c
 JOIN accounts a ON a.id = c.account_id
 WHERE a.status = 'active' AND a.email_verified_at IS NOT NULL
   AND NOT EXISTS (SELECT FROM email_outbox m WHERE m.id = c.mail_id)
+  -- Payments made before this notice existed stay quiet.
+  AND (c.kind NOT LIKE 'payment-%'
+       OR c.occurred_at > coalesce($1::timestamptz, statement_timestamp()) - interval '7 days')
 ORDER BY c.occurred_at, c.mail_id
 LIMIT 100
