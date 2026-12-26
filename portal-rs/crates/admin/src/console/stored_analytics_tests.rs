@@ -104,6 +104,19 @@ async fn answer_all(
         assert!(!request.dry_run);
         assert_eq!(request.actor.permission, "game.analytics.read");
         match reply(&request, epoch)? {
+            // The pinned v1 envelope schema has no activity results.
+            Some(value) if request.operation_version == 2 => {
+                let schema: Value = serde_json::from_str(include_str!(
+                    "../control/fixtures/analytics-forms/activity.result.schema.json"
+                ))?;
+                assert!(jsonschema::validator_for(&schema)?.is_valid(&value));
+                let result = signed_result(key, &request, value)?;
+                let response = internal
+                    .clone()
+                    .oneshot(agent_request("results", serde_json::to_value(&result)?)?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+            }
             Some(value) => answer(internal, key, request, value).await?,
             None => {
                 answer_with_status(

@@ -1037,15 +1037,31 @@ async fn postgres_analytics_ingest_answers_over_the_internal_listener() -> TestR
         None,
     )
     .await?;
-    // The pinned page, moved to a finished day that is still retained.
-    let mut page: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../crates/admin/tests/fixtures/admin_analytics/valid/page-creature_kills_daily.json"
-    ))?;
+    // The pinned page, moved to a finished day that is still retained. The wire
+    // form fixes the member order, so only the values change.
     let today = i64::try_from(oteryn_admin::analytics::now())? / DAY * DAY;
-    page["bucket_start"] = (today - 2 * DAY).to_string().into();
-    page["bucket_end"] = (today - DAY).to_string().into();
-    page["source_observed_at"] = today.to_string().into();
-    let page = page.to_string();
+    let mut page = include_str!(
+        "../../../crates/admin/tests/fixtures/admin_analytics/valid/page-creature_kills_daily.json"
+    )
+    .trim_end()
+    .to_owned();
+    for (pinned, moved) in [
+        (
+            r#""bucket_start":"1793664000""#,
+            format!(r#""bucket_start":"{}""#, today - 2 * DAY),
+        ),
+        (
+            r#""bucket_end":"1793750400""#,
+            format!(r#""bucket_end":"{}""#, today - DAY),
+        ),
+        (
+            r#""source_observed_at":"1793836800""#,
+            format!(r#""source_observed_at":"{today}""#),
+        ),
+    ] {
+        assert!(page.contains(pinned), "{pinned}");
+        page = page.replace(pinned, &moved);
+    }
     let (cert, key) = fixture
         .ca
         .issue(&[SAN], ExtendedKeyUsagePurpose::ClientAuth)?;
