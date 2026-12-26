@@ -3420,6 +3420,14 @@ impl oteryn_notify::EmailSender for RefusingSender {
     }
 }
 
+#[derive(Debug)]
+struct StalledSender;
+impl oteryn_notify::EmailSender for StalledSender {
+    fn send<'a>(&'a self, _: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
 #[tokio::test]
 async fn postgres_refused_closure_mail_waits_and_is_given_up() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
@@ -3443,5 +3451,20 @@ async fn postgres_refused_closure_mail_waits_and_is_given_up() -> TestResult {
         .await?;
     send().await?;
     assert_eq!(attempts(), 2);
+    sqlx::query("UPDATE email_outbox SET created_at=now(),updated_at=now()")
+        .execute(&db.pool)
+        .await?;
+    let stalled = receipts::dispatch(&db.pool, &StalledSender, "https://portal.example.test");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(20), stalled)
+            .await?
+            .is_err()
+    );
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT updated_at>created_at AND delivered_at IS NULL FROM email_outbox",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(recorded);
     db.close().await
 }

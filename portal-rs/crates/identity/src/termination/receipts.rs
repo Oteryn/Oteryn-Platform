@@ -102,8 +102,10 @@ pub(super) async fn event(tx: &mut Transaction<'_, Postgres>, id: Uuid, kind: &s
     Ok(())
 }
 
-/// One slow mail server must not hold the shared cleanup job.
-const DISPATCH_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+/// The worker cancels a job after 30 seconds, which would undo the attempt record
+/// and put the same mail first again. Both limits together stay well below that.
+const SEND_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+const DISPATCH_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A failed address waits an hour between attempts and is given up after a week.
 pub(super) async fn dispatch(pool: &PgPool, sender: &dyn EmailSender, origin: &str) -> Result<()> {
@@ -153,7 +155,10 @@ pub(super) async fn dispatch(pool: &PgPool, sender: &dyn EmailSender, origin: &s
             html: format!("{html}<p><a href=\"{url}\">{label}</a></p>"),
             unsubscribe: None,
         };
-        let sent = sender.send(&email).await.is_ok();
+        let sent = matches!(
+            tokio::time::timeout(SEND_TIME, sender.send(&email)).await,
+            Ok(Ok(()))
+        );
         failed |= !sent;
         sqlx::query(
             "UPDATE email_outbox SET updated_at=clock_timestamp(),
