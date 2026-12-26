@@ -88,7 +88,7 @@ impl Downloads {
                 .is_ok_and(|channel| self.trusted_roots.contains_key(&channel))
     }
 
-    fn enabled(&self) -> Result<(), Error> {
+    pub(crate) fn enabled(&self) -> Result<(), Error> {
         if self.flags.downloads {
             Ok(())
         } else {
@@ -392,4 +392,101 @@ fn check_identity(
         return Err(Error::Conflict);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+    use crate::{UpdateMode, router};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    fn package(channel: &str, path: &str, descriptor: &serde_json::Value) -> Option<Package> {
+        let channel = Channel::parse(channel).ok()?;
+        let artifact = Artifact {
+            platform: "linux".into(),
+            architecture: path.split('/').nth(5)?.into(),
+            target_path: path.into(),
+        };
+        let policy = UpdaterPolicy {
+            schema_version: 1,
+            policy_revision: 1,
+            channel,
+            current_release_id: "release-a".into(),
+            current_release_sequence: 1,
+            current_version_display: "1".into(),
+            minimum_supported_release_sequence: 1,
+            update_mode: UpdateMode::Optional,
+            artifacts: vec![artifact.clone()],
+            revoked_release_ids: vec![],
+            revoked_artifact_targets: vec![],
+            rollback_authorization: RollbackAuthorization::None,
+        };
+        policy.validate(channel).ok()?;
+        let mut descriptor = descriptor.clone();
+        descriptor["length"] = 7.into();
+        Package::from_target(channel, artifact, serde_json::from_value(descriptor).ok()?).ok()
+    }
+
+    #[test]
+    fn published_packages_use_the_signed_target_name() -> Result<(), Box<dyn std::error::Error>> {
+        let descriptor = serde_json::json!({"hashes": {"sha256": "ab".repeat(32)}});
+        let target = "channels/stable/releases/release-a/linux/arm64/client.tar.gz";
+        let package = package("stable", target, &descriptor).ok_or("expected the package link")?;
+        assert_eq!(
+            package.url,
+            format!(
+                "https://downloads.oteryn.com/updates/stable/targets/channels/stable/releases/release-a/linux/arm64/{}.client.tar.gz",
+                "ab".repeat(32)
+            )
+        );
+        assert_eq!(package.platform_name(), "Linux");
+        Ok(())
+    }
+
+    #[test]
+    fn package_descriptors_require_safe_segments_and_matching_channels() {
+        let digest = serde_json::json!({"hashes": {"sha256": "ab".repeat(32)}});
+        for path in [
+            "channels/beta/releases/release-a/linux/arm64/client.tar.gz",
+            "channels/stable/releases/../linux/arm64/client.tar.gz",
+            "channels/stable/releases/release-a/linux/arm64/%2f",
+            "channels/stable/releases/release-a/linux/arm64/..",
+            "channels/stable/releases/release-a/linux/other/client.tar.gz",
+        ] {
+            assert!(package("stable", path, &digest).is_none(), "{path}");
+        }
+        assert!(
+            package(
+                "stable",
+                "channels/stable/releases/release-a/linux/arm64/client.tar.gz",
+                &serde_json::json!({"hashes": {"sha256": "short"}}),
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_downloads_and_unknown_channels_are_refused_before_storage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        for (channel, enabled) in [
+            (None, false),
+            (Some("stable"), false),
+            (Some("unknown"), true),
+        ] {
+            let uri = channel.map_or_else(
+                || "/en/download".into(),
+                |name| format!("/en/download/{name}"),
+            );
+            let response = router(pool.clone(), FeatureFlags { downloads: enabled })
+                .oneshot(Request::get(uri).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        Ok(())
+    }
 }

@@ -102,7 +102,8 @@ Browser and API 503 entries cover explicitly unavailable feature surfaces.
 | `OTERYN_DAILY_PUZZLES_ENABLED` | `P:/admin/puzzles/publish` | — | Requires world data and staff authorization. puzzles_daily, audit_log |
 | `OTERYN_DAILY_PUZZLES_ENABLED` | `G:/{lang}/puzzles` `P:/{lang}/puzzles/{id}/answer` `G:/{lang}/puzzles/{id}/image` | — | puzzles_daily, puzzles_answers, puzzles_streaks |
 | `OTERYN_DAILY_PUZZLES_ENABLED`, `OTERYN_ADMIN_PANEL`, `OTERYN_WORLD_ENABLED`, `PORTAL_WORLD_ENABLED` | `P:/admin/puzzles/publish` | — | puzzles_daily, audit_log |
-| `OTERYN_DOWNLOADS_ENABLED` | `G:/{lang}/download/linux` `G:/{lang}/download/macos` `G:/{lang}/download/windows` `G:/updates/stable/metadata/root.json` `G:/updates/stable/policy-v1.json` `G:/updates/stable/targets/client.zip` | — | Publish command only. client_channels, client_releases |
+| `OTERYN_DOWNLOADS_ENABLED` | `G:/{lang}/download/stable` `G:/{lang}/download/beta` `G:/{lang}/download/linux` `G:/{lang}/download/macos` `G:/{lang}/download/windows` `G:/updates/stable/metadata/root.json` `G:/updates/stable/policy-v1.json` `G:/updates/stable/targets/client.zip` | — | CLI and staff publication write client_channels and client_releases. |
+| `OTERYN_ADMIN_PANEL` | `GP:/admin/downloads` | — | Staff history and publication. POST counts against web_rate_limits. See [download publication](#download-publication). |
 | `OTERYN_JOURNAL_REPORTS_ENABLED` | `G503:/{lang}/account/journal/reports` `GP503:/{lang}/account/journal/reports/notes` `G503:/{lang}/account/journal/reports/notes/export` `P503:/{lang}/account/journal/reports/email` | — | pd_report_notes, pd_report_preferences, pd_report_deliveries |
 | `OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY` | — | Registers journal.weekly-email.schedule and journal.weekly-email.deliver only with mode `smtp`, journal reports enabled and mail configured. | Off by default. The opt-in form and new opt-ins also need a worker running both jobs against the same portal database; reports and authenticated opt-outs remain available. The worker advertises readiness on a dedicated PostgreSQL session, which expires after two minutes of inactivity. Sends opted-in accounts their weekly journal report. pd_report_preferences, pd_report_deliveries, outbox |
 | `OTERYN_LCFA_ENABLED` | `~P@internal:/internal/v1/game-auth/native-account-characters` `P@closure:/internal/v1/game-auth/native-account-characters` `~P@internal:/internal/v1/game-auth/native-account-characters/watermark` `P@closure:/internal/v1/game-auth/native-account-characters/watermark` | — | account_character_feed, account_character_publisher_limits, account_character_snapshots, account_characters |
@@ -345,3 +346,32 @@ To roll back the integrity rules surface and evaluator, disable either feature f
 and retain the rules, evaluations, and cases. Re-enable the flags after deploying
 the corrected build. Reapply through the normal SQLx migrator, which tracks applied
 versions. Direct execution of the migration SQL is intended for fresh schemas.
+
+## Download publication
+
+Both `downloads-publish --channel stable|beta --actor <UUIDv7> --dir <bundle>`
+and the staff form use the same local verification and locked publication
+transaction. Both require `OTERYN_DOWNLOADS_ENABLED=true`, an active actor
+with `downloads.manage` and the selected channel's configured public Root
+file (`OTERYN_DOWNLOADS_ROOT_STABLE` or `OTERYN_DOWNLOADS_ROOT_BETA`).
+The command reads `policy-v1.json` and `metadata/` locally and runs independently
+of the staff panel.
+
+GET and POST `/admin/downloads` require `OTERYN_ADMIN_PANEL=true`, the configured
+`OTERYN_ADMIN_HOST`, a current session for an active, email-verified staff
+account with confirmed MFA, `admin.access` and `downloads.manage`. Browser
+sign-in needs `OTERYN_ACCOUNT_LOGIN=true`, `OTERYN_ACCOUNT_MFA=true` and
+a configured `OTERYN_MFA_KEY`. With the panel off both return 404 before session work.
+With downloads off or a channel Root unavailable, staff can still read history.
+That channel is absent from the form and a well-formed submission returns 503
+without changing either release table. POST checks origin and CSRF, allows ten
+attempts per account per minute, and rechecks staff authority under lock.
+
+The browser sends JSON (12 MiB request limit) containing the channel and
+base64-encoded policy and named metadata files. Both paths accept a policy up
+to 256 KiB and 1–32 signed metadata files up to 1 MiB each and 8 MiB total.
+Package bytes and signing keys stay outside the portal. The configured Root
+anchors verification. A successful publication records actor, previous head
+and immutable documents in `client_releases` and advances `client_channels`
+atomically. Browser success returns 201 and replay of the same revision returns
+409. See the [signed bundle profile](../crates/downloads/README.md#bounded-tuf-upload-profile).

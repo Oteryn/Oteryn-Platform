@@ -1,3 +1,4 @@
+import { checkNarrowPage } from './accessibility-360.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {test, expect} from '../fixtures.mjs';
@@ -67,7 +68,7 @@ test('community forum is reachable from the portal', async ({page}, info) => {
   await fitsViewport(page);
 });
 
-test('players publish, quote, subscribe and report while staff manage discussion', async ({page, browser}, info) => {
+test('players publish, quote, subscribe and report while staff manage discussion', { tag: ['@layout', '@i18n'] }, async ({page, browser}, info) => {
   test.setTimeout(330_000);
   const lang = info.project.metadata.locale;
   const root = `/${lang}/forum`;
@@ -90,10 +91,21 @@ test('players publish, quote, subscribe and report while staff manage discussion
     await team.page.goto('/admin');
     await team.page.locator('main a[href^="/admin/forum"]').click();
     await expect(team.page).toHaveURL(/\/admin\/forum/);
+    const help = team.page.locator('[data-staff-help]');
+    await help.locator('summary').click();
+    await expect(help).toContainText(lang === 'pl' ? 'sprawdź dział i wątek' : 'Check the board and the discussion');
+    await help.getByRole('link', {name: lang === 'pl' ? 'Zgłoś błąd panelu' : 'Report a panel bug'}).click();
+    await expect(team.page).toHaveURL(new URL(`/${lang}/support/tickets/create?entry=bug`, options.baseURL).href);
+    await expect(team.page.locator('main select[name=category]')).toHaveValue('technical');
+    for (const field of ['steps', 'expected', 'actual']) {
+      await expect(team.page.locator(`main textarea[name=${field}]`)).toBeEditable();
+    }
     const board = await createBoard(team.page, `Adventures ${unique}`, 'public', 123);
     const signed = await createBoard(team.page, `Campfire ${unique}`, 'signed-in', 124);
     const restricted = await createBoard(team.page, `Operations ${unique}`, 'staff', 125);
     await team.page.goto(`/admin/forum/boards/${board}`);
+    expect((await responseFor(team.page, form('edit-board'), {position: '-1'})).status()).toBe(422);
+    expect((await responseFor(team.page, form('edit-board'), {id: 'invalid'})).status()).toBe(422);
     await action(team.page, form('edit-board'), {position: '122'});
     await expect(team.page.locator(`${form('edit-board')} [name=position]`)).toHaveValue('122');
     await query("UPDATE accounts SET created_at=clock_timestamp()-interval '2 days' WHERE id=$1", [staffId]);
@@ -110,6 +122,10 @@ test('players publish, quote, subscribe and report while staff manage discussion
     await page.goto(boardUrl);
     await expect(page.locator('main h1')).toHaveText(`${lang.toUpperCase()} Adventures ${unique}`);
 
+    await expect(page.locator('main')).toContainText(lang === 'pl'
+      ? 'W tym dziale nie ma jeszcze żadnych wątków.' : 'There are no threads on this board yet.');
+    await checkNarrowPage(page, info, 'empty-forum-board');
+
     const author = await forumAccount(page, lang, writer);
     const other = await forumAccount(replyPage, lang, responder);
     expect((await page.request.get(`${root}/boards/${signed}`)).status()).toBe(200);
@@ -120,7 +136,8 @@ test('players publish, quote, subscribe and report while staff manage discussion
     })).status()).toBe(403);
     expect((await responseFor(page, form('new-thread'), {title: '  ', body: 'Field validation'})).status()).toBe(422);
     await submit(page, form('new-thread'), {
-      title, body: '**Looking for a party**\n\n[Quest notes](https://example.invalid/guide)\n\n<i>Meet at the gate</i>',
+      title, body: '**Looking for a party**\n\n[Quest notes](https://example.invalid/guide)\n\n<i>Meet at the gate</i>\n\n'
+        + (lang === 'pl' ? 'Przynieś pochodnię na wyprawę. ' : 'Bring a torch for the expedition. ').repeat(90),
     });
     await expect(page).toHaveURL(/\/forum\/threads\/[\da-f-]+$/);
     const threadUrl = new URL(page.url()).pathname;
@@ -130,6 +147,8 @@ test('players publish, quote, subscribe and report while staff manage discussion
     await expect(firstPost.locator('strong')).toHaveText('Looking for a party');
     await expect(firstPost.locator('a[rel="nofollow ugc"]')).toHaveText('Quest notes');
     await expect(firstPost.locator('.forum-message')).toContainText('<i>Meet at the gate</i>');
+    expect((await firstPost.locator('.forum-message').innerText()).length).toBeGreaterThan(2500);
+    await checkNarrowPage(page, info, 'long-forum-post');
     await firstPost.locator('.forum-author').click();
     await expect(page.locator('main h1')).toHaveText(writer);
     await page.goto(threadUrl);
@@ -219,6 +238,7 @@ test('players publish, quote, subscribe and report while staff manage discussion
     await moderate(team.page, 'post-delete', {}, reply);
     await replyPage.goto(threadUrl);
     await expect(replyPage.locator(`#post-${reply}`)).toHaveCount(0);
+    expect((await responseFor(team.page, form('post-restore'), {id: staffThread, reason: 'Review'})).status()).toBe(404);
     await moderate(team.page, 'post-restore', {}, reply);
     await replyPage.goto(threadUrl);
     await expect(replyPage.locator(`#post-${reply}`)).toContainText('Moderated reply.');
@@ -232,10 +252,12 @@ test('players publish, quote, subscribe and report while staff manage discussion
       form: {...replyFields, body: 'Attempt after lock'},
       headers: {origin: new URL(replyPage.url()).origin}, maxRedirects: 0,
     })).status()).toBe(409);
+    expect((await responseFor(team.page, form('move'), {destination: thread, reason: 'Review'})).status()).toBe(404);
     await moderate(team.page, 'move', {destination: signed});
     await expect(team.page.locator(`main nav a[href^="/admin/forum/boards/${signed}"]`)).toBeVisible();
     await moderate(team.page, 'thread-delete', {});
     expect((await page.request.get(threadUrl)).status()).toBe(404);
+    expect((await responseFor(team.page, form('thread-restore'), {reason: ' '})).status()).toBe(422);
     await moderate(team.page, 'thread-restore', {});
     await page.goto(threadUrl);
     await expect(page.locator('main h1')).toHaveText(title);
@@ -257,6 +279,9 @@ test('players publish, quote, subscribe and report while staff manage discussion
     const auditRows = await query('SELECT action FROM audit_log WHERE target=ANY($1::text[]) AND action LIKE $2', [
       [board, thread, reply], 'forum.%',
     ]);
+    for (const action of ['forum.board.edit', 'forum.thread.move', 'forum.thread.restore', 'forum.post.restore']) {
+      expect(auditRows.filter(row => row.action === action)).toHaveLength(1);
+    }
     expect(auditRows.map((row) => row.action)).toEqual(expect.arrayContaining([
       'forum.board.create', 'forum.board.edit', 'forum.post.edit', 'forum.post.delete', 'forum.post.restore',
       'forum.thread.pin', 'forum.thread.lock', 'forum.thread.move', 'forum.thread.delete', 'forum.thread.restore',

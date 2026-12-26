@@ -227,8 +227,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/pages/edit.html:18` · `POST /admin/pages/{slug}/{lang}` · `action`, `body`, `expected_revision`, `final_approved`, `legal_effective_date`, `legal_version`, `published_at`, `reason`, `reviewed_source_revision`, `title`
 - `templates/admin/pages/edit.html:38` · `POST /admin/pages/{slug}/{lang}` · `action`, `reason`, `schedule_at`, `schedule_revision`, `schedule_until`, `translation_revision`
 - `templates/admin/pages/index.html:33` · `GET /admin/pages` · `locale`, `slug`
-- `templates/content/announcements.html:23` · `POST /admin/announcements` · `lock_version`, `publication_state`, `request_key`, `severity`, `{{ field.0 }}`
-- `templates/content/announcements.html:23` · `POST /admin/announcements/{id}/edit` · `lock_version`, `publication_state`, `request_key`, `severity`, `{{ field.0 }}`
+- `templates/content/announcements.html:25` · `POST /admin/announcements` · `lock_version`, `publication_state`, `request_key`, `severity`, `{{ field.0 }}`
+- `templates/content/announcements.html:25` · `POST /admin/announcements/{id}/edit` · `lock_version`, `publication_state`, `request_key`, `severity`, `{{ field.0 }}`
 - `templates/content/discovery-editor.html:15` · `POST /admin/discovery/announcements/{id}` · `description_en`, `description_pl`, `indexing`, `menu_key`, `menu_label_en`, `menu_label_pl`, `menu_position`, `placement`, `revision`, `title_en`, `title_pl`
 - `templates/content/discovery-editor.html:15` · `POST /admin/discovery/events/{id}` · `description_en`, `description_pl`, `indexing`, `menu_key`, `menu_label_en`, `menu_label_pl`, `menu_position`, `placement`, `revision`, `title_en`, `title_pl`
 - `templates/content/discovery-editor.html:15` · `POST /admin/discovery/news/{id}` · `description_en`, `description_pl`, `indexing`, `menu_key`, `menu_label_en`, `menu_label_pl`, `menu_position`, `placement`, `revision`, `title_en`, `title_pl`
@@ -298,8 +298,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/profile/settings.html:15` · `POST /account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
 - `templates/profile/settings.html:15` · `POST /{lang}/account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
 - `templates/search/index.html:4` · `GET /{lang}/search` · `kind`, `q`
-- `templates/search/index.html:18` · `GET /search` · `kind`, `page`, `q`
-- `templates/search/index.html:18` · `GET /{lang}/search` · `kind`, `page`, `q`
+- `templates/search/index.html:21` · `GET /search` · `kind`, `page`, `q`
+- `templates/search/index.html:21` · `GET /{lang}/search` · `kind`, `page`, `q`
 - `templates/services/manage.html:29` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `request_id`
 - `templates/services/manage.html:44` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `deletion_operation_id`, `request_id`
 - `templates/services/manage.html:63` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `confirm`, `confirmed_name`, `confirmed_revision`, `namelock`, `request_id`, `requested_name`

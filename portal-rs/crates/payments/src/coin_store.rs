@@ -2340,7 +2340,7 @@ impl CoinPurchases {
     ) -> Result<CoinOrder, CoinError> {
         let receipt = if next == OrderState::Paid {
             let receipt = oteryn_core::new_id();
-            sqlx::query(crate::storage::ISSUE_RECEIPT)
+            sqlx::query(crate::storage::issue_receipt(&mut *tx).await?)
                 .bind(receipt)
                 .bind(order.intent)
                 .bind(order.payer)

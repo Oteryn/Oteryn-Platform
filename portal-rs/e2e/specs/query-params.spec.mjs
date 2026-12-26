@@ -242,6 +242,7 @@ const acceptedProbes = new Map([
 ]);
 
 function expectedStatus(route, parameter, probe, gated) {
+  if (route === 'atlas/delivery' && parameter === 'item' && probe === 'unknown') return 404;
   if (route === 'news' && parameter === 'page' && ['negative', ...clampedPage].includes(probe)) {
     return 422;
   }
@@ -312,6 +313,11 @@ async function checkRoute(page, locale, [route, parameters, required = {}, desti
             page, browserNavigation ? null : response.body, response.url, parameter, gated?.noticeSelector,
           );
           expect.soft(document.markerCount, `${label} inert HTML marker in DOM`).toBe(0);
+          if (route === 'atlas/delivery' && status === 404) {
+            expectLocalizedError(document, expectedLocale, route, label, {
+              pl: 'Ten przedmiot jest niedostępny.', en: 'This item is unavailable.',
+            });
+          }
           if (status === 400) {
             if (route === 'today') {
               expect.soft(document.lang, label).toBe(expectedLocale);
@@ -645,7 +651,7 @@ async function catalogControls(page, locale, {origin, database}) {
   await expect(allItems.locator(itemLink('alpha'))).toHaveCount(1);
   await expect(allItems.locator(itemLink('beta'))).toHaveCount(1);
   for (const [item, excludedItem, source, excludedSource] of options) {
-    for (const [route, kind] of [['wiki/search', 'kind=items&'], ['wiki/items', ''], ['search', 'kind=world&']]) {
+    for (const [route, kind] of [['wiki/search', 'kind=items&'], ['wiki/items', ''], ['search', 'kind=world&'], ['search', '']]) {
       const main = await result(page, `${path}/${route}?${kind}q=fixture.${item}`, locale, database);
       await expect(main.locator(itemLink(item))).toHaveCount(1);
       await expect(main.locator(itemLink(excludedItem))).toHaveCount(0);

@@ -4281,58 +4281,6 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/announcements_staff.rs:44",
-          "guard": {
-            "kind": "staff",
-            "all": [
-              "admin.access",
-              "portal.announcements.manage"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/admin/announcements",
-      "method": "HEAD",
-      "registrations": [
-        {
-          "source": "crates/content/src/announcements_staff.rs:44",
-          "guard": {
-            "kind": "staff",
-            "all": [
-              "admin.access",
-              "portal.announcements.manage"
-            ]
-          },
-          "implicitFrom": "GET"
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/admin/announcements",
-      "method": "POST",
-      "registrations": [
-        {
-          "source": "crates/content/src/announcements_staff.rs:44",
-          "guard": {
-            "kind": "staff",
-            "all": [
-              "admin.access",
-              "portal.announcements.manage"
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/admin/announcements/create",
-      "method": "GET",
-      "registrations": [
-        {
           "source": "crates/content/src/announcements_staff.rs:45",
           "guard": {
             "kind": "staff",
@@ -4346,7 +4294,7 @@
     },
     {
       "listener": "public",
-      "path": "/admin/announcements/create",
+      "path": "/admin/announcements",
       "method": "HEAD",
       "registrations": [
         {
@@ -4364,7 +4312,24 @@
     },
     {
       "listener": "public",
-      "path": "/admin/announcements/{id}/edit",
+      "path": "/admin/announcements",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/content/src/announcements_staff.rs:45",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "portal.announcements.manage"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/announcements/create",
       "method": "GET",
       "registrations": [
         {
@@ -4381,11 +4346,46 @@
     },
     {
       "listener": "public",
-      "path": "/admin/announcements/{id}/edit",
+      "path": "/admin/announcements/create",
       "method": "HEAD",
       "registrations": [
         {
           "source": "crates/content/src/announcements_staff.rs:46",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "portal.announcements.manage"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/announcements/{id}/edit",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/content/src/announcements_staff.rs:47",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "portal.announcements.manage"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/announcements/{id}/edit",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/content/src/announcements_staff.rs:47",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4403,7 +4403,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/content/src/announcements_staff.rs:46",
+          "source": "crates/content/src/announcements_staff.rs:47",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4420,7 +4420,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/announcements_staff.rs:55",
+          "source": "crates/content/src/announcements_staff.rs:56",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4437,7 +4437,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/announcements_staff.rs:55",
+          "source": "crates/content/src/announcements_staff.rs:56",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4455,7 +4455,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/announcements_staff.rs:50",
+          "source": "crates/content/src/announcements_staff.rs:51",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4472,7 +4472,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/announcements_staff.rs:50",
+          "source": "crates/content/src/announcements_staff.rs:51",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4490,7 +4490,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/content/src/announcements_staff.rs:51",
+          "source": "crates/content/src/announcements_staff.rs:52",
           "guard": {
             "kind": "staff",
             "all": [
@@ -13864,40 +13864,11 @@
     },
     {
       "listener": "public",
-      "path": "/en/download",
-      "method": "GET",
-      "registrations": [
-        {
-          "source": "crates/web/src/entry_points.rs:35",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "profile": "web-entry-embedding"
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/en/download",
-      "method": "HEAD",
-      "registrations": [
-        {
-          "source": "crates/web/src/entry_points.rs:35",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET",
-          "profile": "web-entry-embedding"
-        }
-      ]
-    },
-    {
-      "listener": "public",
       "path": "/en/download/linux",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           }
@@ -13910,7 +13881,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           },
@@ -13924,7 +13895,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           }
@@ -13937,7 +13908,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           },
@@ -13951,7 +13922,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           }
@@ -13964,7 +13935,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           },
@@ -13978,7 +13949,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/entry_points.rs:45",
+          "source": "crates/downloads/src/http.rs:39",
           "guard": {
             "kind": "anonymous"
           }
@@ -13991,7 +13962,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/entry_points.rs:45",
+          "source": "crates/downloads/src/http.rs:39",
           "guard": {
             "kind": "anonymous"
           },
@@ -15305,7 +15276,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/search.rs:122",
+          "source": "crates/web/src/search.rs:127",
           "guard": {
             "kind": "anonymous"
           }
@@ -15318,7 +15289,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/search.rs:122",
+          "source": "crates/web/src/search.rs:127",
           "guard": {
             "kind": "anonymous"
           },
@@ -15365,7 +15336,7 @@
           }
         },
         {
-          "source": "crates/web/src/entry_points.rs:27",
+          "source": "crates/web/src/entry_points.rs:19",
           "guard": {
             "kind": "anonymous"
           },
@@ -15386,7 +15357,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/entry_points.rs:27",
+          "source": "crates/web/src/entry_points.rs:19",
           "guard": {
             "kind": "anonymous"
           },
@@ -18406,40 +18377,11 @@
     },
     {
       "listener": "public",
-      "path": "/pl/download",
-      "method": "GET",
-      "registrations": [
-        {
-          "source": "crates/web/src/entry_points.rs:35",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "profile": "web-entry-embedding"
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/pl/download",
-      "method": "HEAD",
-      "registrations": [
-        {
-          "source": "crates/web/src/entry_points.rs:35",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET",
-          "profile": "web-entry-embedding"
-        }
-      ]
-    },
-    {
-      "listener": "public",
       "path": "/pl/download/linux",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           }
@@ -18452,7 +18394,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           },
@@ -18466,7 +18408,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           }
@@ -18479,7 +18421,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           },
@@ -18493,7 +18435,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           }
@@ -18506,7 +18448,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:34",
+          "source": "crates/downloads/src/http.rs:47",
           "guard": {
             "kind": "anonymous"
           },
@@ -18520,7 +18462,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/entry_points.rs:45",
+          "source": "crates/downloads/src/http.rs:39",
           "guard": {
             "kind": "anonymous"
           }
@@ -18533,7 +18475,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/entry_points.rs:45",
+          "source": "crates/downloads/src/http.rs:39",
           "guard": {
             "kind": "anonymous"
           },
@@ -19847,7 +19789,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/search.rs:121",
+          "source": "crates/web/src/search.rs:126",
           "guard": {
             "kind": "anonymous"
           }
@@ -19860,7 +19802,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/search.rs:121",
+          "source": "crates/web/src/search.rs:126",
           "guard": {
             "kind": "anonymous"
           },
@@ -19907,7 +19849,7 @@
           }
         },
         {
-          "source": "crates/web/src/entry_points.rs:27",
+          "source": "crates/web/src/entry_points.rs:19",
           "guard": {
             "kind": "anonymous"
           },
@@ -19928,7 +19870,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/entry_points.rs:27",
+          "source": "crates/web/src/entry_points.rs:19",
           "guard": {
             "kind": "anonymous"
           },
@@ -20754,7 +20696,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/search.rs:120",
+          "source": "crates/web/src/search.rs:125",
           "guard": {
             "kind": "anonymous"
           }
@@ -20767,7 +20709,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/search.rs:120",
+          "source": "crates/web/src/search.rs:125",
           "guard": {
             "kind": "anonymous"
           },
@@ -21716,7 +21658,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:27",
+          "source": "crates/downloads/src/http.rs:35",
           "guard": {
             "kind": "anonymous"
           }
@@ -21729,7 +21671,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:27",
+          "source": "crates/downloads/src/http.rs:35",
           "guard": {
             "kind": "anonymous"
           },
@@ -21743,7 +21685,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:28",
+          "source": "crates/downloads/src/http.rs:36",
           "guard": {
             "kind": "anonymous"
           }
@@ -21756,7 +21698,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:28",
+          "source": "crates/downloads/src/http.rs:36",
           "guard": {
             "kind": "anonymous"
           },
@@ -21770,7 +21712,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:29",
+          "source": "crates/downloads/src/http.rs:37",
           "guard": {
             "kind": "anonymous"
           }
@@ -21783,7 +21725,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:29",
+          "source": "crates/downloads/src/http.rs:37",
           "guard": {
             "kind": "anonymous"
           },
@@ -24131,7 +24073,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/discovery/public.rs:468",
+          "source": "crates/content/src/discovery/public.rs:469",
           "guard": {
             "kind": "anonymous"
           }
@@ -24144,7 +24086,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/discovery/public.rs:468",
+          "source": "crates/content/src/discovery/public.rs:469",
           "guard": {
             "kind": "anonymous"
           },
@@ -24891,7 +24833,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:21",
+          "source": "crates/downloads/src/http.rs:29",
           "guard": {
             "kind": "anonymous"
           }
@@ -24904,7 +24846,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:21",
+          "source": "crates/downloads/src/http.rs:29",
           "guard": {
             "kind": "anonymous"
           },
@@ -24918,7 +24860,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:23",
+          "source": "crates/downloads/src/http.rs:31",
           "guard": {
             "kind": "anonymous"
           }
@@ -24931,7 +24873,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:23",
+          "source": "crates/downloads/src/http.rs:31",
           "guard": {
             "kind": "anonymous"
           },
@@ -26236,7 +26178,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:22",
+          "source": "crates/downloads/src/http.rs:30",
           "guard": {
             "kind": "anonymous"
           }
@@ -26249,7 +26191,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/downloads/src/http.rs:22",
+          "source": "crates/downloads/src/http.rs:30",
           "guard": {
             "kind": "anonymous"
           },

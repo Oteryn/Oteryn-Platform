@@ -7,7 +7,7 @@ mod storage;
 mod verification;
 
 pub use domain::*;
-pub use http::router;
+pub use http::{router, router_with_channel_policy};
 pub use storage::Downloads;
 
 pub mod admin;

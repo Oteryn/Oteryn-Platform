@@ -487,6 +487,21 @@ struct Entry {
     credit: Option<String>,
     held_checkout: Option<String>,
 }
+// The list also opens before the receipt-line migration has run.
+macro_rules! entries_sql {
+    ($sale:expr, $lines:expr) => {
+        concat!("SELECT p.id,p.amount,p.currency,",$sale,credit_state!(),",",payment_state!(),",p.created_at,i.id AS receipt,
+        CASE WHEN p.state='succeeded' AND o.review_required AND o.state='processing' AND o.environment=$4
+             THEN o.id END AS held_order,
+        CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
+                  AND o.code=$3 AND EXISTS (SELECT FROM refundable_coin_purchase_lots l WHERE l.order_id=o.id)
+             THEN o.id END AS refund_order
+        FROM payment_intents p ",$lines,"
+        LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
+        LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
+    };
+}
+
 async fn entries(
     pool: &PgPool,
     account: Uuid,
@@ -495,17 +510,25 @@ async fn entries(
     checkout_environment: Option<&str>,
     refunds: Option<&crate::refund_policy::Dispatch>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let rows = sqlx::query(concat!("SELECT p.id,p.amount,p.currency,",sale!(),credit_state!(),",",payment_state!(),",p.created_at,i.id AS receipt,
-        CASE WHEN p.state='succeeded' AND o.review_required AND o.state='processing' AND o.environment=$4
-             THEN o.id END AS held_order,
-        CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
-                  AND o.code=$3 AND EXISTS (SELECT FROM refundable_coin_purchase_lots l WHERE l.order_id=o.id)
-             THEN o.id END AS refund_order
-        FROM payment_intents p
-        LEFT JOIN sandbox_payment_lines l ON l.intent_id=p.id AND l.account_id=p.account_id
-        LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
-        LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2"))
-        .bind(account).bind(i64::from(page - 1) * 20).bind(crate::coin::OrderState::Paid.code()).bind(checkout_environment).fetch_all(pool).await?;
+    let statement = if crate::storage::receipt_lines(pool).await? {
+        entries_sql!(
+            sale!(),
+            "LEFT JOIN sandbox_payment_lines l ON l.intent_id=p.id AND l.account_id=p.account_id"
+        )
+    } else {
+        entries_sql!(
+            "p.provider='test' AS sandbox,NULL::uuid AS sale_order,
+             NULL::bigint AS quantity,NULL::smallint AS exponent,",
+            ""
+        )
+    };
+    let rows = sqlx::query(statement)
+        .bind(account)
+        .bind(i64::from(page - 1) * 20)
+        .bind(crate::coin::OrderState::Paid.code())
+        .bind(checkout_environment)
+        .fetch_all(pool)
+        .await?;
     let refund_orders = if let Some(refunds) = refunds {
         let candidates = rows
             .iter()

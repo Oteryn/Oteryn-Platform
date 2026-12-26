@@ -31,3 +31,5 @@ sprite = Grafika przedmiotu
 reward = Nagroda
 source-map = Mapa źródeł przedmiotu
 source-map-unavailable = Mapa źródeł przedmiotu jest niedostępna.
+busy = Nie możemy teraz wyświetlić mapy. Spróbuj ponownie później.
+item-missing = Ten przedmiot jest niedostępny.
