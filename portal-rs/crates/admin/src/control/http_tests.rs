@@ -4101,3 +4101,91 @@ fn activity_analytics_registers_only_behind_its_switch() -> Result<(), Box<dyn s
     assert_eq!(versions(&listed.with_activity(true))?, [1, 2]);
     Ok(())
 }
+
+/// Bare-delivery recovery accepts the version that a named form fixes, and no other.
+#[tokio::test]
+async fn bare_recovery_finds_a_signed_activity_query_at_its_own_version() {
+    use crate::control::recovery::{Error as RecoveryError, issuance::lookup_bare};
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let world = Uuid::now_v7().to_string();
+    let route = format!("world/{world}");
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging',$1,'agent-a',10)")
+        .bind(&route)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO admin_control_agents
+         (agent_id,build,catalog_digest,advertised_operations,served_worlds,served_nodes,owner_epoch)
+         VALUES ('agent-a','fixture',decode(repeat('00',32),'hex'),'[]',ARRAY[$1::text],'{}',10)",
+    )
+    .bind(&world)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (version, found) in [(2, true), (1, false)] {
+        let request = request_for_target("analytics.query", Kind::Query, Some(world.clone()));
+        let id = request.request_id;
+        let mut signed =
+            dispatch::signed_request(&request.canonical_envelope, &request.signature).unwrap();
+        signed["operation_version"] = json!(version);
+        signed["params"] = json!({"query_id":"players_online","params":{},
+            "from":"2026-11-05T00:00:00Z","to":"2026-11-07T00:00:00Z","grain":"day"});
+        sqlx::query(
+            "INSERT INTO admin_control_requests
+             (request_id,admin_operation_id,operation,operation_version,kind,target,params,
+              params_digest,dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,nonce,
+              signer_key_id,canonical_envelope,signature,status,agent_id,delivered_at)
+             VALUES ($1,$1,'analytics.query',$2,'query',$3,$4,$5,false,'R2',$6,$7,'[]',$8,$9,$10,
+              $11,$12,$13,'delivered','agent-a',$8)",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(&signed["target"])
+        .bind(&signed["params"])
+        .bind(&request.params_digest)
+        .bind(request.actor)
+        .bind(&request.reason)
+        .bind(request.issued_at)
+        .bind(request.expires_at)
+        .bind(&request.nonce)
+        .bind(&request.signer_key_id)
+        .bind(signer::adm_x1_signing_bytes(&signed).unwrap())
+        .bind(&request.signature)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO audit_log (action,target,before,after,request_id)
+             VALUES ('admin.control.transition',$1,'{\"status\":\"queued\"}',
+             '{\"status\":\"delivered\",\"owner_epoch\":10}',$2)",
+        )
+        .bind(id.to_string())
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let signing: Uuid = sqlx::query_scalar(
+            "INSERT INTO audit_log (action,target,actor,request_id,before,after)
+             VALUES ('admin.control.phase2.signed',$1,$2,$3,'null','null') RETURNING id",
+        )
+        .bind(id.to_string())
+        .bind(request.actor)
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        let issuance = lookup_bare(&mut tx, "staging", id, false).await;
+        tx.rollback().await.unwrap();
+        if found {
+            let issuance = issuance.unwrap();
+            assert_eq!(issuance.signing_event, Some(signing));
+            assert_eq!(issuance.route, route);
+        } else {
+            assert!(matches!(issuance, Err(RecoveryError::Missing)));
+        }
+    }
+    db.close().await;
+}

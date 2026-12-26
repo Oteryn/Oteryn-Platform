@@ -41,6 +41,9 @@ pub enum Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
+/// Source table, source key, policy, nonce and encrypted payload of one copy.
+type ArchivedCopy = (String, Uuid, String, Vec<u8>, Vec<u8>);
+
 /// The key accepts the same format as the reset delivery key.
 #[derive(Clone)]
 pub struct ArchiveKey([u8; 32]);
@@ -439,7 +442,7 @@ impl RetentionArchive {
             .bind(&accounts)
             .execute(&mut *tx)
             .await?;
-        let copy: Option<(String, Uuid, String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        let copy: Option<ArchivedCopy> = sqlx::query_as(
             "SELECT source_table,source_key,policy,nonce,payload FROM retention_archive
              WHERE id=$1 AND purge_after>now() AND NOT EXISTS (SELECT FROM account_terminations
                  WHERE account_id=ANY(account_ids) AND disposed_at IS NOT NULL)
