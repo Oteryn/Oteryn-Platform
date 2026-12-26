@@ -2,6 +2,7 @@
 use crate::lcfa::{AccountId, AccountState, AccountStateLookup, Projection, ReadState, Settings};
 mod display;
 mod game;
+mod notices;
 mod wallet;
 use askama::Template;
 use axum::{
@@ -66,6 +67,7 @@ struct Page {
     lang: &'static str,
     title: String,
     facts: Vec<(String, String)>,
+    notices: notices::Notices,
     characters_label: String,
     lifecycle: Vec<String>,
     create_character: Option<String>,
@@ -97,6 +99,9 @@ struct Page {
     links: Vec<Link>,
 }
 impl Page {
+    fn notice_error(&self) -> String {
+        text(self.lang, "notices-unavailable")
+    }
     fn label(&self, key: &str) -> String {
         oteryn_ui::text(self.lang, key)
     }
@@ -491,6 +496,18 @@ async fn load(
         .to_vec(),
         lang,
         title: t("overview"),
+        notices: notices::load(
+            pool,
+            account,
+            lang,
+            verified
+                && oteryn_identity::email_change::readiness::configured_web_origin(|key| {
+                    std::env::var(key).ok()
+                })
+                .is_some(),
+            enabled("OTERYN_SUPPORT_TICKETS"),
+        )
+        .await,
         facts,
         characters_label: t("characters"),
         create_character: creation_mounted.then(|| t("create-character")),

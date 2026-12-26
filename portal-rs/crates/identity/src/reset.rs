@@ -467,6 +467,7 @@ pub async fn complete_with(
             recovery_key::revoke_mailbox_reset_credentials(&mut tx, id).await?;
             crate::email_change::cancel_pending(&mut tx, id).await?;
             sqlx::query("INSERT INTO credential_security_events(account_id,kind) VALUES($1,'password_changed')").bind(id).execute(&mut *tx).await?;
+            recovery_key::password_notice(pool, &mut tx, id).await?;
             accepted = true;
         }
     }

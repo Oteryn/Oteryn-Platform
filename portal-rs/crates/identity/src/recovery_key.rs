@@ -414,6 +414,7 @@ impl RecoveryKeys {
         .execute(&mut *tx)
         .await?;
         event(&mut tx, id, "used").await?;
+        password_notice(&self.pool, &mut tx, id).await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -737,6 +738,30 @@ const SECOND_FACTOR_ESTABLISHED: &str = "SELECT EXISTS(
         SELECT 1 FROM account_mfa_totp
         WHERE account_id=$1 AND confirmed
           AND coalesce(confirmed_at,created_at) < clock_timestamp()-interval '8 days')";
+
+/// The caller holds the owner lock. Pending signups have no verified recipient.
+pub(crate) async fn password_notice(
+    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: AccountId,
+) -> Result<(), sqlx::Error> {
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT status='active' AND email_verified_at IS NOT NULL FROM accounts WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if eligible {
+        let unavailable = || sqlx::Error::Protocol("security notification unavailable".into());
+        crate::sessions::security_notifications(pool.clone())
+            .map_err(|_| unavailable())?
+            .enqueue(tx, id, &oteryn_notify::EmailTemplate::PasswordChanged)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+    }
+    Ok(())
+}
 
 /// Queues a security notice outside any transaction that holds locks. Delivery
 /// is best effort: the confirmation it reports has already committed.

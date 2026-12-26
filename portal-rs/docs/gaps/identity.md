@@ -8,16 +8,16 @@
 | [IDENTITY-06](#identity-06) | Registration repeats breached-password screening | important | S | No | No | [portal-rs/crates/identity/src/abuse/http.rs:206](../../../portal-rs/crates/identity/src/abuse/http.rs#L206) |
 | [IDENTITY-07](#identity-07) | Web session revocation has no player-wide containment action | important | L | Yes | Yes | [portal-rs/crates/identity/src/sessions.rs:184](../../../portal-rs/crates/identity/src/sessions.rs#L184) |
 | [IDENTITY-08](#identity-08) | Game revocation consumer and enforcement evidence remain outstanding | blocker-for-launch | L | Yes | Yes | [docs/contracts/OTERYN_V2_ACCOUNT_SECURITY_REVOCATION_STREAM_CONTRACT_PROPOSAL.md:3](../../../docs/contracts/OTERYN_V2_ACCOUNT_SECURITY_REVOCATION_STREAM_CONTRACT_PROPOSAL.md#L3) |
-| [IDENTITY-09](#identity-09) | Password reset and recovery-key completion send no credential-change notice | important | M | No | No | [portal-rs/crates/identity/src/reset.rs:210](../../../portal-rs/crates/identity/src/reset.rs#L210) |
+| [IDENTITY-09](#identity-09) | **Closed**. Recovery sends a password change notice | important | M | No | No | [portal-rs/crates/identity/src/recovery_key.rs:743](../../../portal-rs/crates/identity/src/recovery_key.rs#L743) |
 | [IDENTITY-10](#identity-10) | Email-only MFA enrollment is absent | important | M | No | Yes | [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:261](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L261) |
 | [IDENTITY-11](#identity-11) | Email MFA delivery happens inside the request | important | M | No | No | [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:789](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L789) |
 | [IDENTITY-12](#identity-12) | Resolved · Authenticator replacement and backup-code renewal | important | M | No | No | [mfa.rs:578](../../crates/identity/src/mfa.rs#L578) |
-| [IDENTITY-13](#identity-13) | Remembered browsers and passkeys are hard to distinguish before revocation | important | M | No | No | [portal-rs/templates/account/mfa/page.html:47](../../../portal-rs/templates/account/mfa/page.html#L47) |
+| [IDENTITY-13](#identity-13) | **Closed**. Owners can name passkeys and remembered browsers | important | M | No | No | [portal-rs/crates/identity/src/mfa.rs:1279](../../../portal-rs/crates/identity/src/mfa.rs#L1279) |
 | [IDENTITY-14](#identity-14) | Passkey cannot serve as a second factor for a TOTP-protected account | important | L | No | Yes | [portal-rs/crates/identity/src/passkeys.rs:150](../../../portal-rs/crates/identity/src/passkeys.rs#L150) |
 | [IDENTITY-15](#identity-15) | New-device alerts conflate separate browsers | important | M | No | No | [portal-rs/crates/identity/src/sessions.rs:212](../../../portal-rs/crates/identity/src/sessions.rs#L212) |
 | [IDENTITY-16](#identity-16) | Native remembered devices lack real client and Game qualification | important | L | Yes | Yes | [portal-rs/crates/identity/GAP-22_NATIVE_DEVICE_QUALIFICATION.md:20](../../../portal-rs/crates/identity/GAP-22_NATIVE_DEVICE_QUALIFICATION.md#L20) |
 | [IDENTITY-17](#identity-17) | Accepted U23 restart-recovery callback has no Platform implementation | important | L | Yes | Yes | [docs/contracts/OTERYN_V2_REMEMBERED_DEVICE_RESTART_CALLBACK_PROPOSAL.md:3](../../../docs/contracts/OTERYN_V2_REMEMBERED_DEVICE_RESTART_CALLBACK_PROPOSAL.md#L3) |
-| [IDENTITY-18](#identity-18) | Security overview and setup wizard do not lead to each unfinished step | important | S | No | No | [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:173](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L173) |
+| [IDENTITY-18](#identity-18) | **Closed**. Security settings and wizard link to available steps | important | S | No | No | [portal-rs/crates/identity/src/security_wizard.rs:236](../../../portal-rs/crates/identity/src/security_wizard.rs#L236) |
 | [IDENTITY-19](#identity-19) | Resolved · Owner email settings | important | M | No | No | [email_change_http.rs:241](../../crates/identity/src/email_change_http.rs#L241) |
 | [IDENTITY-20](#identity-20) | Email-change mail has no terminal retention for expired or cancelled payloads | important | M | No | Yes | [portal-rs/crates/identity/src/email_change_mail.rs:126](../../../portal-rs/crates/identity/src/email_change_mail.rs#L126) |
 | [IDENTITY-21](#identity-21) | PARTIAL · Account export covers additional owner-scoped tables | blocker-for-launch | L | No | Yes | [Export table inventory](../../crates/identity/src/export_records.rs) |
@@ -40,7 +40,7 @@
 | [IDENTITY-38](#identity-38) | Player security step-up has no MFA assurance level | important | M | No | Yes | [portal-rs/crates/identity/src/credentials_http.rs:395](../../../portal-rs/crates/identity/src/credentials_http.rs#L395) |
 | [IDENTITY-39](#identity-39) | Resolved · Account devices | nice-to-have | M | No | No | [sessions_http.rs:80](../../crates/identity/src/sessions_http.rs#L80) |
 | [IDENTITY-40](#identity-40) | Account overview reports native login status as permanently unavailable | important | M | Conditional | No | [portal-rs/templates/account/overview.html:16](../../../portal-rs/templates/account/overview.html#L16) |
-| [IDENTITY-41](#identity-41) | Account overview omits several planned account-status notices | important | M | No | No | [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:297](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L297) |
+| [IDENTITY-41](#identity-41) | **Closed**. Account overview links to pending updates | important | M | No | No | [portal-rs/crates/characters/src/overview/notices.rs:22](../../../portal-rs/crates/characters/src/overview/notices.rs#L22) |
 | [IDENTITY-42](#identity-42) | Return-to-game mail has no distinct optional consent | nice-to-have | M | No | Yes | [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:326](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L326) |
 
 # Identity gap audit
@@ -117,11 +117,9 @@ Evidence. [docs/contracts/OTERYN_V2_ACCOUNT_SECURITY_REVOCATION_STREAM_CONTRACT_
 
 ### IDENTITY-09
 
-**Password reset and recovery-key completion send no credential-change notice.** The signed-in password change enqueues a security notification. Mail reset completion and key recovery record credential changes and revoke authorization, then commit without enqueueing the same notice. The reset-request email precedes completion and is a different event.
+**Closed. Recovery sends a password change notice.** Mail reset and key recovery enqueue the mandatory localized notice for the current verified mailbox before commit. Delivery checks the recipient again. See [reset tests](../../crates/identity/src/reset_tests.rs) and [key recovery tests](../../crates/identity/src/recovery_key_tests.rs).
 
-Evidence. [portal-rs/crates/identity/src/reset.rs:210](../../../portal-rs/crates/identity/src/reset.rs#L210) [L223](../../../portal-rs/crates/identity/src/reset.rs#L223) · [portal-rs/crates/identity/src/recovery_key.rs:249](../../../portal-rs/crates/identity/src/recovery_key.rs#L249) [L263](../../../portal-rs/crates/identity/src/recovery_key.rs#L263) · [portal-rs/crates/identity/src/credentials.rs:132](../../../portal-rs/crates/identity/src/credentials.rs#L132) · [portal-rs/crates/notify/src/service.rs:98](../../../portal-rs/crates/notify/src/service.rs#L98)
-
-**Implementation.** Enqueue a localized mandatory security notice transactionally on confirmed password replacement, addressed to the eligible current mailbox with an account recovery pointer. Check rollback, replay, and changed-recipient delivery refusal. Owners are `crates/identity/src/{reset,recovery_key,credentials}.rs` and `crates/notify/src/service.rs`.
+Evidence. [portal-rs/crates/identity/src/recovery_key.rs:743](../../../portal-rs/crates/identity/src/recovery_key.rs#L743)
 
 ### IDENTITY-10
 
@@ -145,11 +143,9 @@ Evidence. [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:789](../../../docs/archi
 
 ### IDENTITY-13
 
-**Remembered browsers and passkeys are hard to distinguish before revocation.** The remembered browser form shows a removal ordinal rather than recognizable metadata. The passkey page’s view model is a list of IDs, so it cannot show a user-chosen label, last used time or authenticator description. Players with several devices cannot reliably pick the device they lost.
+**Closed. Owners can name passkeys and remembered browsers.** Both lists show names, creation and use dates. Remembered browsers also show expiry and a current cookie match. Names follow the existing export and disposal rules. See [browser tests](../../crates/identity/src/mfa_tests.rs) and [passkey tests](../../crates/identity/src/passkeys_http_tests.rs).
 
-Evidence. [portal-rs/templates/account/mfa/page.html:47](../../../portal-rs/templates/account/mfa/page.html#L47) · [portal-rs/templates/account/passkeys/page.html:20](../../../portal-rs/templates/account/passkeys/page.html#L20) · [portal-rs/crates/identity/src/mfa_http.rs:853](../../../portal-rs/crates/identity/src/mfa_http.rs#L853) · [portal-rs/crates/identity/src/passkeys_http.rs:106](../../../portal-rs/crates/identity/src/passkeys_http.rs#L106) [L150](../../../portal-rs/crates/identity/src/passkeys_http.rs#L150)
-
-**Implementation.** Add sanitized owner-scoped labels, created and last-used dates, expiry and an intelligible current-device indicator where evidence exists. Cover owner-only rename and revocation, escaped labels, stale entries and safe fallback for existing rows. Owners are `crates/identity/src/{mfa,mfa_http,passkeys,passkeys_http}.rs`, `templates/account/{mfa,passkeys}/` and additive migrations.
+Evidence. [portal-rs/crates/identity/src/mfa.rs:1279](../../../portal-rs/crates/identity/src/mfa.rs#L1279)
 
 ### IDENTITY-14
 
@@ -185,11 +181,9 @@ Evidence. [docs/contracts/OTERYN_V2_REMEMBERED_DEVICE_RESTART_CALLBACK_PROPOSAL.
 
 ### IDENTITY-18
 
-**Security overview and setup wizard do not lead to each unfinished step.** Account navigation exposes several implemented security pages. The plan’s security landing redirects directly to password change, and the wizard links the key and generic security link while rendering MFA and backup email steps as static status text. It can link a disabled recovery-key page when flags are independent.
+**Closed. Security settings and wizard link to available steps.** The existing localized password and security page links to recovery, verification and the wizard when available. The wizard links to the mounted setup pages, eligible passkeys and devices. See [wizard tests](../../crates/identity/src/security_wizard_tests.rs).
 
-Evidence. [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:173](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L173) [L281](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L281) · [portal-rs/crates/identity/src/credentials_http.rs:104](../../../portal-rs/crates/identity/src/credentials_http.rs#L104) [L135](../../../portal-rs/crates/identity/src/credentials_http.rs#L135) · [portal-rs/crates/identity/src/security_wizard.rs:263](../../../portal-rs/crates/identity/src/security_wizard.rs#L263) [L286](../../../portal-rs/crates/identity/src/security_wizard.rs#L286) · [portal-rs/crates/identity/src/navigation.rs:125](../../../portal-rs/crates/identity/src/navigation.rs#L125) [L175](../../../portal-rs/crates/identity/src/navigation.rs#L175)
-
-**Implementation.** Make the existing security landing a localized index or direct it to a complete wizard and present reachable, flag-aware actions for verification, MFA, passkeys, recovery, backup email and devices. Keep independent password and sudo routes. Owners are `crates/identity/src/{credentials_http,navigation,security_wizard}.rs`, `templates/account/` and account-navigation tests.
+Evidence. [portal-rs/crates/identity/src/security_wizard.rs:236](../../../portal-rs/crates/identity/src/security_wizard.rs#L236)
 
 ### IDENTITY-19
 
@@ -378,11 +372,9 @@ Evidence. [portal-rs/templates/account/overview.html:16](../../../portal-rs/temp
 
 ### IDENTITY-41
 
-**Account overview omits several planned account-status notices.** The overview includes closure state and basic account facts. Its displayed facts and security shortcuts have no actionable pending email-change, new sanction or unread support-reply notice. The individual domains already retain relevant state. The post-signup verification inbox is a separate page.
+**Closed. Account overview links to pending updates.** The private overview links to a pending email change, the latest unread ticket and an unacknowledged penalty. Disabled features are omitted. A failed read displays an availability message. See [overview tests](../../crates/characters/src/overview/tests.rs).
 
-Evidence. [docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:297](../../../docs/architecture/OTERYN_PORTAL_RUST_PLAN.md#L297) · [portal-rs/crates/characters/src/overview/mod.rs:260](../../../portal-rs/crates/characters/src/overview/mod.rs#L260) [L284](../../../portal-rs/crates/characters/src/overview/mod.rs#L284) · [portal-rs/templates/account/overview.html:11](../../../portal-rs/templates/account/overview.html#L11) [L21](../../../portal-rs/templates/account/overview.html#L21) · [portal-rs/crates/identity/src/email_change.rs:317](../../../portal-rs/crates/identity/src/email_change.rs#L317)
-
-**Implementation.** Compose owner-only, bounded status facts from Identity, Support and Moderation with links to resolution and explicit unknown handling. Keep details out of the dashboard when access is ambiguous, and test each notice, clearing and disabled feature behavior. Owners are `crates/characters/src/overview/`, `templates/account/overview.html`, and the email-change, Support and Moderation read paths.
+Evidence. [portal-rs/crates/characters/src/overview/notices.rs:22](../../../portal-rs/crates/characters/src/overview/notices.rs#L22)
 
 ### IDENTITY-42
 

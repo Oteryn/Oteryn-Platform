@@ -420,11 +420,24 @@ async fn postgres_concurrent_consumption_only_one_succeeds() -> Result {
     let id = db.account().await?;
     let key = db.key(id).await?;
     let service = db.keys();
+    sqlx::query("ALTER TABLE email_outbox ADD CONSTRAINT fixture_notice CHECK(template_kind <> 'password-changed')").execute(&db.pool).await?;
+    assert!(
+        service
+            .recover("owner@example.test", &key, NEW, NEW)
+            .await
+            .is_err()
+    );
+    sqlx::query("ALTER TABLE email_outbox DROP CONSTRAINT fixture_notice")
+        .execute(&db.pool)
+        .await?;
     let (a, b) = tokio::join!(
         service.recover("owner@example.test", &key, NEW, NEW),
         service.recover("owner@example.test", &key, NEW, NEW)
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    let notices: Vec<String> = sqlx::query_scalar("SELECT recipient FROM email_outbox WHERE account_id=$1 AND template_kind='password-changed' AND subject='Password changed'")
+        .bind(id).fetch_all(&db.pool).await?;
+    assert_eq!(notices, ["owner@example.test"]);
     db.close().await
 }
 fn failed_reset(conn: &mut PgConnection, id: AccountId) -> ResetFuture<'_> {

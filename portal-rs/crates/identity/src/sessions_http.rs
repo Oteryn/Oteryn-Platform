@@ -73,7 +73,7 @@ struct Devices {
     pl: bool,
     lang: &'static str,
     sessions: Option<Vec<oteryn_identity::sessions::ActiveSession>>,
-    browsers: Option<Vec<String>>,
+    browsers: Option<Vec<oteryn_identity::mfa::RememberedBrowser>>,
     game: Option<Vec<oteryn_identity::native_devices::Device>>,
 }
 
@@ -107,11 +107,14 @@ async fn devices(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         {
-            Some(grant) => {
-                oteryn_identity::mfa::Mfa::remembered_browser_dates(&pool, owner.account, &grant)
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            }
+            Some(grant) => oteryn_identity::mfa::Mfa::remembered_browsers(
+                &pool,
+                owner.account,
+                &grant,
+                crate::mfa_http::device_cookie(&headers).as_deref(),
+            )
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
             None => None,
         }
     } else {

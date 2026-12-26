@@ -1075,6 +1075,31 @@ async fn browser_flow(
             .fetch_one(&db.pool)
             .await?;
     let device = mfa.devices(id).await?.pop().ok_or("remembered device")?;
+    let rename = axum::http::Request::post("/en/mfa/devices/rename")
+        .header(header::COOKIE, authenticated_cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+        .body(axum::body::Body::from(format!(
+            "_csrf={authenticated_csrf}&device={device}&label=%3CHome%3E"
+        )))?;
+    assert_eq!(
+        app.clone().oneshot(rename).await?.status(),
+        StatusCode::FOUND
+    );
+    let settings = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/en/mfa")
+                .header(header::COOKIE, authenticated_cookie)
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    let html = String::from_utf8(
+        axum::body::to_bytes(settings.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(html.contains("Home") && !html.contains("<Home>"));
     let remove_request = || -> Result<_, Box<dyn std::error::Error>> {
         Ok(axum::http::Request::post("/en/mfa/devices")
             .header(header::COOKIE, authenticated_cookie)

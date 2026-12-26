@@ -10,7 +10,7 @@
 <a href="/{{ lang }}/account/sessions">{% if pl %}Zarządzaj sesjami{% else %}Manage signed-in browsers{% endif %}</a>{% endif %}
 {% if let Some(rows) = browsers %}
 <h2>{% if pl %}Zapamiętane przeglądarki{% else %}Remembered browsers{% endif %}</h2>
-<ul>{% for date in rows %}<li>{% if pl %}Zapamiętano{% else %}Remembered{% endif %} {{ date }} UTC</li>{% else %}<li>{% if pl %}Brak przeglądarek{% else %}No browsers{% endif %}</li>{% endfor %}</ul>
+<ul>{% for device in rows %}<li>{% include "account/mfa/browser.html" %}</li>{% else %}<li>{% if pl %}Brak przeglądarek{% else %}No browsers{% endif %}</li>{% endfor %}</ul>
 <a href="/{{ lang }}/mfa#remembered-devices">{% if pl %}Zarządzaj przeglądarkami{% else %}Manage remembered browsers{% endif %}</a>{% endif %}
 {% if let Some(rows) = game %}
 <h2>{% if pl %}Zapamiętane urządzenia gry{% else %}Remembered game devices{% endif %}</h2>

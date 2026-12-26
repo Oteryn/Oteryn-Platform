@@ -84,6 +84,7 @@ fn router(service: Passkeys, sessions: SessionLayer) -> Router {
             "/{lang}/account/passkeys/authenticate/finish",
             post(authenticate_finish),
         )
+        .route("/{lang}/account/passkeys/{id}/rename", post(rename))
         .route("/{lang}/account/passkeys/{id}/remove", post(remove))
         .route_layer(axum::middleware::from_fn_with_state(
             sessions,
@@ -114,7 +115,7 @@ struct Page {
     csrf: String,
     login_query: String,
     account: bool,
-    ids: Vec<Uuid>,
+    keys: Vec<oteryn_identity::passkeys::ListedPasskey>,
 }
 impl Page {
     fn overview_enabled(&self) -> bool {
@@ -186,8 +187,8 @@ async fn page(
     {
         return Ok(Redirect::to(&target).into_response());
     }
-    let ids = if let Some(id) = account {
-        service.list(id).await.map_err(|error| match error {
+    let keys = if let Some(id) = account {
+        service.entries(id).await.map_err(|error| match error {
             Error::Refused => StatusCode::FORBIDDEN,
             Error::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
         })?
@@ -207,7 +208,7 @@ async fn page(
             native_query
         },
         account: account.is_some(),
-        ids,
+        keys,
     };
     let mut response = oteryn_web::render(&page);
     response.headers_mut().insert(
@@ -506,6 +507,54 @@ struct RemovalForm {
     password: String,
     #[serde(default)]
     step_up: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameForm {
+    _csrf: String,
+    label: String,
+}
+
+async fn rename(
+    State(service): State<Passkeys>,
+    Path((lang, id)): Path<(String, String)>,
+    Extension(session): Extension<BrowserSession>,
+    Extension(limiter): Extension<RateLimiter>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let language = language(&lang)?;
+    if let Err(response) = charge(
+        &service,
+        &limiter,
+        &session,
+        peer,
+        request.headers(),
+        language,
+    )
+    .await
+    {
+        return Ok(*response);
+    }
+    let owner = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
+    let binding = session
+        .csrf_token()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let actor = oteryn_identity::mutation_actor::MutationActor::browser(owner, binding);
+    let id = Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Form(input) = Form::<RenameForm>::from_request(request, &())
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    service
+        .rename(actor, id, &input.label)
+        .await
+        .map_err(|e| match e {
+            Error::Refused => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
+    Ok(Redirect::to(&format!("/{lang}/account/passkeys/manage")).into_response())
 }
 
 async fn remove(
