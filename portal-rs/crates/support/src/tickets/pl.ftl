@@ -36,6 +36,6 @@ screenshot-invalid = Wybierz poprawny zrzut ekranu w formacie PNG, JPEG lub WebP
 screenshot-size = Zrzut ekranu może mieć najwyżej 8 MiB.
 screenshot-busy = Przetwarzanie zrzutów ekranu jest chwilowo zajęte. Spróbuj ponownie za chwilę.
 reason = Powód decyzji (8–500 znaków)
-steps = Co zrobiłeś przed wystąpieniem błędu?
+steps = Co się działo przed wystąpieniem błędu?
 expected = Co miało się wydarzyć?
 actual = Co się wydarzyło?
