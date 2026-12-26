@@ -273,6 +273,7 @@ async fn keep(
     completed: OffsetDateTime,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
     let id = answer.form.id();
     let taken = sqlx::query(
         "UPDATE admin_control_analytics_refresh_items
@@ -409,6 +410,7 @@ async fn collect(channel: &StoredChannel, pool: &PgPool, refresh: Uuid) -> Resul
 /// Closes a refresh that has nothing left to do or ran past its limit.
 async fn close(pool: &PgPool, refresh: Uuid) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
     let done: Option<bool> = sqlx::query_scalar(
         "SELECT closed_at IS NOT NULL OR expires_at<=clock_timestamp() OR NOT EXISTS (
              SELECT 1 FROM admin_control_analytics_refresh_items i
@@ -511,6 +513,7 @@ async fn open(
         close(pool, stale).await?;
     }
     let mut tx = pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
     let fresh: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO admin_control_analytics_refreshes(actor,world_id,expires_at)
          VALUES ($1,$2,clock_timestamp()+interval '10 minutes')
@@ -562,6 +565,7 @@ async fn open(
 /// request can no longer be live.
 async fn next(pool: &PgPool, refresh: Uuid) -> Result<Option<(String, Value)>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
     sqlx::query("SELECT 1 FROM admin_control_analytics_refreshes WHERE id=$1 FOR UPDATE")
         .bind(refresh)
         .execute(&mut *tx)

@@ -82,7 +82,6 @@ async fn authorize(
     authority: &dyn MutationCheck,
     context: CheckContext,
 ) -> Result<i64, Error> {
-    rbac::mutation_budget(tx).await?;
     rbac::authorize_mutation(
         tx,
         &[],
@@ -187,6 +186,7 @@ pub async fn issue(
     let source_address = Address::parse(raw_address).ok_or(Error::Address)?;
     terms.validate()?;
     let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
     let now = authorize(&mut tx, authority, context).await?;
     if let Some(current) = sqlx::query_as::<_, Ban>(sqlx::AssertSqlSafe(format!(
         "{BAN} WHERE source_address=$1 AND state='ACTIVE' FOR UPDATE"
@@ -278,6 +278,7 @@ pub async fn change(
         Change::Revoke { reason_code, note } => explained(reason_code, note)?,
     }
     let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
     let now = authorize(&mut tx, authority, context).await?;
     let mut ban = sqlx::query_as::<_, Ban>(sqlx::AssertSqlSafe(format!(
         "{BAN} WHERE sanction_stream_id=$1 FOR UPDATE"

@@ -134,7 +134,6 @@ async fn authorize(
     authority: &dyn MutationCheck,
     context: CheckContext,
 ) -> Result<(), Error> {
-    rbac::mutation_budget(tx).await?;
     rbac::authorize_mutation(
         tx,
         &[],
@@ -213,6 +212,7 @@ pub async fn issue(
     }
     let by = explained(LOCK_REASONS, reason, context.account, note)?;
     let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
     authorize(&mut tx, authority, context).await?;
     let (character, name) = character(&mut tx, typed).await?;
     let stream = namelock::issue(&mut tx, (character, &name), reason, days, by)
@@ -247,6 +247,7 @@ pub async fn lift(
 ) -> Result<(), Error> {
     let by = explained(LIFT_REASONS, reason, context.account, note)?;
     let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
     authorize(&mut tx, authority, context).await?;
     let character = namelock::lift(&mut tx, (stream, expected), reason, by)
         .await

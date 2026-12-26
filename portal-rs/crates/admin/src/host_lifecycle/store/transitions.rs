@@ -85,7 +85,6 @@ async fn seen(
     preview_id: &str,
     digest: &str,
 ) -> Result<(i64, i64, Preview), Error> {
-    rbac::mutation_budget(tx).await?;
     rbac::authorize_mutation(
         tx,
         &[],
@@ -127,6 +126,7 @@ pub async fn execute(
     execution: Execution<'_>,
 ) -> Result<String, Error> {
     let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
     let (at, step_up_at, preview) = seen(
         &mut tx,
         authority,
