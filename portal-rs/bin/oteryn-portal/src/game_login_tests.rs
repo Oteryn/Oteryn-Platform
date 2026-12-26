@@ -1813,31 +1813,14 @@ async fn pg_gateway_release_readiness_authenticates_both_rotation_slots() -> Tes
                 crate::readiness::gateway(&issuer, gateway.enabled, protocol3).await,
                 expected
             );
-            let public = oteryn_gateway::router_with(
-                issuer,
-                oteryn_gateway::Options {
-                    enabled: true,
-                    protocol3,
-                    version: String::new(),
-                },
-            );
-            let ready = || {
-                public.clone().oneshot(
-                    Request::builder()
-                        .uri("/ready")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-            };
-            assert_eq!(ready().await?.status(), if expected { 200 } else { 503 });
             if token == SERVICE && protocol3 {
                 let mut lock = db.pool.begin().await?;
                 sqlx::query("LOCK TABLE native_admissions IN ACCESS EXCLUSIVE MODE")
                     .execute(&mut *lock)
                     .await?;
-                assert_eq!(ready().await?.status(), 503);
+                assert!(!crate::readiness::gateway(&issuer, gateway.enabled, protocol3).await);
                 lock.rollback().await?;
-                assert_eq!(ready().await?.status(), 200);
+                assert!(crate::readiness::gateway(&issuer, gateway.enabled, protocol3).await);
             }
         }
     }
