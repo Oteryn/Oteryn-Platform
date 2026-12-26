@@ -71,7 +71,8 @@ native clients (`/oauth/token`, `/api/v1/*`, `/v1/client/directory`,
 `/v1/client/channel-probes`, `/updates/*`, `/healthz`) and redirects every other `GET`
 to the same path on `OTERYN_PUBLIC_ORIGIN`, so a client can use one platform address and
 still sign in on the website. Internal, metrics and release paths answer 404. The name
-must differ from the website and staff hosts, and the website origin must be `https`.
+must differ from the website and staff hosts, and the website origin must be `https`. Coin orders
+read there link the hosted checkout under this name.
 
 After migrating, use an existing active account with a verified email,
 confirmed TOTP MFA, and no pending closure. Run first-administrator bootstrap

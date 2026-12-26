@@ -11,7 +11,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use oteryn_web::staff_host::{canonical_authority, matches};
+use oteryn_web::staff_host::{NativeOrigin, canonical_authority, matches};
 
 const HOST: &str = "OTERYN_NATIVE_TLS_HOST";
 const PUBLIC_ORIGIN: &str = "OTERYN_PUBLIC_ORIGIN";
@@ -83,7 +83,7 @@ fn private_path(path: &str) -> bool {
     })
 }
 
-async fn boundary(State(native): State<NativeHost>, request: Request, next: Next) -> Response {
+async fn boundary(State(native): State<NativeHost>, mut request: Request, next: Next) -> Response {
     let uri = request.uri();
     // Absolute-form targets name a second authority; clients send origin-form.
     if uri.authority().is_some() || !matches(request.headers(), &native.host) {
@@ -91,6 +91,9 @@ async fn boundary(State(native): State<NativeHost>, request: Request, next: Next
     }
     let path = uri.path();
     if machine_path(path) {
+        request
+            .extensions_mut()
+            .insert(NativeOrigin(format!("https://{}", native.host).into()));
         return next.run(request).await;
     }
     if private_path(path) || !matches!(*request.method(), Method::GET | Method::HEAD) {

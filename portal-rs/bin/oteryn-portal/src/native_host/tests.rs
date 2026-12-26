@@ -193,3 +193,22 @@ fn serve_applies_the_name_to_the_native_listener_only() -> Result<(), &'static s
     assert!(!after.contains("native_host::apply("));
     Ok(())
 }
+
+#[tokio::test]
+async fn machine_requests_carry_the_native_origin() -> TestResult {
+    let native = NativeHost::parse(settings(NATIVE, "https://www.example.test", ""))?;
+    let app = apply(
+        Router::new().fallback(|origin: Option<axum::Extension<NativeOrigin>>| async move {
+            origin.map_or_else(String::new, |origin| origin.0.0.to_string())
+        }),
+        native,
+    );
+    let request = HttpRequest::builder()
+        .uri("/api/v1/native-account/coin-purchases/orders")
+        .header(header::HOST, NATIVE)
+        .body(Body::empty())?;
+    let response = app.oneshot(request).await?;
+    let body = axum::body::to_bytes(response.into_body(), 256).await?;
+    assert_eq!(&body[..], b"https://login.example.test");
+    Ok(())
+}
