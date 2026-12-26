@@ -14,7 +14,9 @@ pub fn enabled_from_env() -> bool {
     )
 }
 mod funding;
+mod policy;
 pub(super) use funding::funding_reversal_resolved;
+pub use policy::CatalogueItem;
 pub(crate) mod gold;
 mod gold_worker;
 mod invalidation;
@@ -213,6 +215,9 @@ impl Runtime {
                 continue;
             }
             return Ok(operation);
+        }
+        if command == Command::Escrow {
+            policy::check_escrow(tx, listing).await?;
         }
         let asset = sqlx::query("SELECT world_id FROM bazaar_authority_assets WHERE listing_id=$1")
             .bind(listing.id)
@@ -590,19 +595,21 @@ impl Runtime {
         {
             return Err(Error::Unavailable);
         }
-        let scoped = oteryn_wallet::op_auth::enabled();
+        // Serialize the stored-operation lookup with Wallet confirmation.
+        let mut buyers = vec![actor];
+        buyers.extend(row.leader);
+        buyers.sort_unstable();
+        buyers.dedup();
+        CoinReservations {
+            authority: self.authority().clone(),
+        }
+        .lock_accounts(&mut tx, &buyers)
+        .await
+        .map_err(core_error)?;
+        let scoped =
+            oteryn_wallet::op_auth::enabled() || funding::has_operation(&mut tx, key).await?;
         if scoped {
             let session_hash = session_hash.ok_or(Error::Denied)?;
-            let mut buyers = vec![actor];
-            buyers.extend(row.leader);
-            buyers.sort_unstable();
-            buyers.dedup();
-            CoinReservations {
-                authority: self.authority().clone(),
-            }
-            .lock_accounts(&mut tx, &buyers)
-            .await
-            .map_err(core_error)?;
             let context = format!("{listing}:{buyer_character}");
             super::coin_ports::consume_bid_authorization(
                 &mut tx,

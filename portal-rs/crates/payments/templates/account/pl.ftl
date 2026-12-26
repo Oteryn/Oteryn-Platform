@@ -95,3 +95,10 @@ statement-change = Zmiana liczby dostępnych monet
 statement-reserved = Zmiana liczby zarezerwowanych monet
 statement-reference = Numer operacji
 statement-payment = Kwota płatności
+
+method = Sposób płatności
+test-method = Płatność testowa
+coin-package = Liczba monet w pakiecie
+save-copy = Pobierz oryginał rachunku
+ask-payment = Zapytaj o tę płatność
+ask-terms = Zgłoszenie nie uruchamia zwrotu. Możesz poprosić o zwrot za niewykorzystane monety, jeśli przy zamówieniu widzisz taką opcję.

@@ -88,11 +88,12 @@ pending offers. The approval and outbox remain available for audit.
 
 - G-7 supplies no post-sale reversal contract. Such invalidation is refused;
   approval is a durable reconciliation request, never a successful reversal.
-- There is no admitted catalog/instance binding in this base. A new restriction
-  conservatively holds every active item listing and fences future item
-  activation/trading. The panel explicitly identifies its list as local
-  restrictions, not an authoritative transferable-item catalog. `item_allowed`
-  can only narrow a caller's fresh admitted Game decision; unknown denies.
+- The staff panel reads the configured world's admitted Game policy under the
+  current recovery fence and watermark. A local decision applies to one world,
+  family, item key and version. Removing it appends a non-denied minimum of one,
+  the lowest valid auction price. Only Game can grant eligibility. Creation
+  checks the declared definition before escrow and publication checks it again
+  against the audited receipt. Returns remain available.
 - D13 fixes free listing, 1000-bps coin commission and 250-bps gold commission.
   Staff cannot override these economics. The configurable positive featuring
   price does not enable featuring. Gold rounding and payout stay with T58 and

@@ -530,7 +530,8 @@ ownership('payment receipt is private to the billed player', async ({players: {a
   expect(account_id).toBe(a.id);
   const path = `/${lang}/panel/payments/receipts/${id}`;
   await view(a.page, path);
-  const price = `${amount} ${currency}`;
+  expect({ amount, currency }).toEqual({ amount: '250', currency: 'PLN' });
+  const price = lang === 'pl' ? '2,50 zł' : 'PLN 2.50';
   await expect(a.page.locator('main')).toContainText(price);
   await expect(a.page.locator('main')).toContainText(intent);
   await check(b.page, path, {

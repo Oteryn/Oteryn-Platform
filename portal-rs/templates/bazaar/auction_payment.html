@@ -1,8 +1,12 @@
 {% if let Some(reserve) = card.bid_reserve %}<dl><dt>{{ self.text("bid-reserve") }}</dt><dd>{{ reserve }} {{ self.payment_currency(card.currency_key) }}</dd></dl>{% endif %}
 {% if let Some(sale) = card.sale %}
+<p>{{ self.text("sale-reference") }} <code>{{ sale.id }}</code></p>
+<p>{{ self.text("sale-gross") }}: {{ sale.gross }} {{ self.payment_currency(card.currency_key) }}</p>
 <p><span>{{ self.text("sale-commission") }}: {{ sale.commission }} {{ self.payment_currency(card.currency_key) }}</span> {{ self.sale_commission_rate(card.commission_bps) }}</p>
-<p>{{ self.text("sale-net-proceeds") }}: {{ sale.seller_net }} {{ self.payment_currency(card.currency_key) }}</p>
+<p>{% if card.owner %}{{ self.text("sale-net-proceeds") }}{% else %}{{ self.text("seller-receives") }}{% endif %}: {{ sale.seller_net }} {{ self.payment_currency(card.currency_key) }}</p>
+<p>{{ self.text("sale-held") }}: {% if let Some(proceeds) = card.proceeds %}{{ proceeds.pending }}{% else %}0{% endif %} {{ self.payment_currency(card.currency_key) }}</p>
 {% endif %}
+{% if card.owner %}
 {% if let Some(proceeds) = card.proceeds %}
 <dl>
   <dt>{{ self.text("transferable-proceeds") }}</dt><dd>{{ proceeds.transferable }} {{ self.payment_currency(card.currency_key) }}</dd>
@@ -11,6 +15,7 @@
   <dt>{{ self.utc_date(date) }}</dt><dd>{{ amount }} {{ self.payment_currency(card.currency_key) }}</dd>
   {% endfor %}
 </dl>
+{% endif %}
 {% endif %}{% if let Some(payment) = card.payment %}
 <dl>
   <dt>{{ self.text("payment-reserve-applied") }}</dt>

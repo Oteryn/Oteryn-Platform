@@ -2340,10 +2340,14 @@ impl CoinPurchases {
     ) -> Result<CoinOrder, CoinError> {
         let receipt = if next == OrderState::Paid {
             let receipt = oteryn_core::new_id();
-            sqlx::query("INSERT INTO invoices (id,intent_id,account_id,amount,currency) VALUES ($1,$2,$3,$4,$5)")
-                .bind(receipt).bind(order.intent).bind(order.payer)
-                .bind(order.order.price.minor_units).bind(&order.order.price.currency)
-                .execute(&mut *tx).await?;
+            sqlx::query(crate::storage::issue_receipt(&mut *tx).await?)
+                .bind(receipt)
+                .bind(order.intent)
+                .bind(order.payer)
+                .bind(order.order.price.minor_units)
+                .bind(&order.order.price.currency)
+                .execute(&mut *tx)
+                .await?;
             Some(receipt)
         } else {
             None

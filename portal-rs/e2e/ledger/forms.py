@@ -28,7 +28,8 @@ ACTIONS = {
         ("/{lang}/admin/store/codes",),
     ],
     "crates/admin/src/commerce/panels/payments.html": [
-        ("/admin/payment-review", "/admin/commerce/reconcile"), (),
+        ("/admin/payment-review", "/admin/commerce/reconcile"), (), (),
+        ("/admin/payment-review", "/admin/commerce/reconcile"),
     ],
     "crates/admin/src/console/templates/audit.html": [("/admin/console/audit",)],
     "crates/admin/src/console/templates/page.html": [

@@ -383,6 +383,364 @@ mod flag_boundary {
         run_case("public_container_hides_staff_routes", false)
     }
 
+    #[tokio::test]
+    async fn gateway_mixed_issuer_profiles() -> TestResult {
+        use axum::{Router, http::StatusCode, routing::get};
+        use oteryn_gameauth::admission::{ServiceTokens, authenticated_release};
+
+        const PROFILE: &str = "BOUNDARY_GATEWAY";
+        if std::env::var_os(PROFILE).is_none() {
+            for enabled in [false, true] {
+                for protocol3 in [false, true] {
+                    let public = TcpListener::bind("127.0.0.1:0")?;
+                    let private = TcpListener::bind("127.0.0.1:0")?;
+                    let peer = TcpListener::bind("127.0.0.1:0")?;
+                    let dir = tempfile::tempdir()?;
+                    let file = tempfile::NamedTempFile::new()?;
+                    fs::write(file.path(), SESSION)?;
+                    let name = format!("{}::gateway_mixed_issuer_profiles", module_path!());
+                    let mut child = Command::new(std::env::current_exe()?);
+                    child
+                        .env_clear()
+                        .args(["--exact", name.split_once("::").ok_or("module")?.1])
+                        .env(PROFILE, peer.local_addr()?.to_string())
+                        .env("FLAG_BOUNDARY_ROUTE_DIR", dir.path())
+                        .env("OTERYN_ENV", "testing")
+                        .env("GATEWAY_LISTEN_ADDR", public.local_addr()?.to_string())
+                        .env(
+                            "GATEWAY_RELEASE_PORT",
+                            private.local_addr()?.port().to_string(),
+                        )
+                        .env(
+                            "OTERYN_PLATFORM_BASE_URL",
+                            format!("http://{}", peer.local_addr()?),
+                        )
+                        .env("OTERYN_PLATFORM_SERVICE_TOKEN_FILE", file.path())
+                        .env("GATEWAY_NATIVE_LOGIN_ENABLED", enabled.to_string())
+                        .env("GATEWAY_NATIVE_PROTOCOL3_ENABLED", protocol3.to_string());
+                    drop((public, private, peer));
+                    let output = child.output()?;
+                    let stdout = String::from_utf8(output.stdout)?;
+                    assert!(
+                        output.status.success() && stdout.contains("1 passed"),
+                        "enabled={enabled} protocol3={protocol3}: {stdout}"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let peer: SocketAddr = std::env::var(PROFILE)?.parse()?;
+        let public = std::env::var("GATEWAY_LISTEN_ADDR")?.parse()?;
+        let private = SocketAddr::V4(crate::gateway::release_address()?);
+        let enabled = std::env::var("GATEWAY_NATIVE_LOGIN_ENABLED")? == "true";
+        let v3 = std::env::var("GATEWAY_NATIVE_PROTOCOL3_ENABLED")? == "true";
+        let digest = tempfile::NamedTempFile::new()?;
+        fs::write(digest.path(), hex::encode(Sha256::digest(SESSION)))?;
+        let tokens = ServiceTokens::from_files(digest.path(), None)?;
+        let exercise = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while tokio::net::TcpStream::connect(private).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let dir = std::env::var("FLAG_BOUNDARY_ROUTE_DIR")?;
+            let registrations =
+                registered_routes(&fs::read_to_string(Path::new(&dir).join("gateway"))?)?;
+            assert_eq!(registrations.len(), 6);
+            for (method, path) in registrations {
+                let response = exchange_with_fields(
+                    public, None, http_method(method)?, &path, r#"{"protocol_version":3}"#,
+                ).await?;
+                match (method, path.as_str()) {
+                    ('G', "/health" | "/version") => assert!(response.starts_with("HTTP/1.1 200 ")),
+                    ('G', "/ready") => assert!(response.starts_with("HTTP/1.1 503 ")),
+                    ('P', "/v1/login") => {
+                        assert!(response.starts_with("HTTP/1.1 400 "));
+                        assert!(response.contains(match (enabled, v3) {
+                            (false, _) => "invalid_request",
+                            (true, false) => "NATIVE_LOGIN_UNSUPPORTED_VERSION",
+                            (true, true) => "NATIVE_LOGIN_REQUEST_MALFORMED",
+                        }));
+                    }
+                    ('P', "/v1/recover" | "/v1/recover/revoke") => {
+                        if !enabled {
+                            assert!(response.starts_with("HTTP/1.1 404 "));
+                        } else {
+                            assert!(response.contains(if v3 {
+                                "NATIVE_RECOVERY_REQUEST_MALFORMED"
+                            } else {
+                                "NATIVE_LOGIN_UNSUPPORTED_VERSION"
+                            }));
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            format!("unclassified gateway registration {method} {path}").into()
+                        );
+                    }
+                }
+            }
+            // Start with no peer, then move through disabled, older, current and rolled-back issuers.
+            for version in [0, 1, 2, 3, 2, 0, 3] {
+                let mut server = tokio::task::JoinSet::new();
+                if version > 0 {
+                    let mut routes = Router::new();
+                    if version >= 2 {
+                        routes = routes.route("/release/health", get(|| async { StatusCode::OK }));
+                    }
+                    if version >= 3 {
+                        routes = routes.route(
+                            "/release-protocol3/health",
+                            get(|| async { StatusCode::OK }),
+                        );
+                    }
+                    let app = authenticated_release(routes, Some(tokens.clone()))
+                        .route("/health", get(|| async { "ok" }));
+                    let listener = tokio::net::TcpListener::bind(peer).await?;
+                    server.spawn(async move { axum::serve(listener, app).await });
+                }
+                let works = version >= if v3 { 3 } else { 2 };
+                let state = if !enabled {
+                    "disabled"
+                } else if works {
+                    "ready"
+                } else {
+                    "failed"
+                };
+                let (release, ready) = tokio::try_join!(
+                    exchange(private, None, "GET", "/release/health"),
+                    exchange(public, None, "GET", "/ready")
+                )?;
+                assert!(release.contains(&format!("x-native-login: {state}\r\n")));
+                assert_eq!(crate::gateway::check_release().await?, !enabled || works);
+                let (status, body) = if version == 0 {
+                    (503, "{\"status\":\"not_ready\"}\n")
+                } else {
+                    (200, "{\"status\":\"ready\"}\n")
+                };
+                assert!(ready.starts_with(&format!("HTTP/1.1 {status} ")));
+                assert_eq!(ready.split_once("\r\n\r\n").map(|s| s.1), Some(body));
+                assert!(!ready.contains("x-native-login"));
+                server.shutdown().await;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            result = crate::gateway::run() => { result?; Err("gateway stopped".into()) }
+            result = exercise => result,
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_worker_profile_rollback() -> TestResult {
+        const SCHEMA: &str = "BOUNDARY_WORKER_SCHEMA";
+        if let Ok(schema) = std::env::var(SCHEMA) {
+            let options: sqlx::postgres::PgConnectOptions =
+                std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+            let pool = PgPoolOptions::new()
+                .connect_with(options.options([("search_path", schema)]))
+                .await?;
+            let registry = configured(pool.clone()).await?;
+            let retained = RETENTION.iter().map(|job| job.0).collect::<BTreeSet<_>>();
+            let registered = registry
+                .handlers
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            assert!(retained.is_subset(&registered));
+            let active = registered
+                .difference(&retained)
+                .copied()
+                .collect::<Vec<_>>();
+            let expected = std::env::var("BOUNDARY_JOB")?;
+            if !expected.is_empty() {
+                assert_eq!(active, [expected.as_str()]);
+                outbox::schedule(&pool, active[0], registry.schedules[&expected]).await?;
+                return Ok(());
+            }
+            assert!(active.is_empty());
+            // Exercise every paused kind the production claim filter knows, including
+            // delivery-only jobs that are absent from the periodic schedule.
+            let paused = registry.disabled.iter().collect::<BTreeSet<_>>();
+            let mut tx = pool.begin().await?;
+            for &kind in &paused {
+                assert!(!registry.handlers.contains_key(kind));
+                outbox::enqueue(
+                    &mut tx,
+                    kind,
+                    "{}",
+                    "paused",
+                    outbox::OffsetDateTime::now_utc(),
+                    3,
+                )
+                .await?;
+            }
+            outbox::enqueue(
+                &mut tx,
+                "identity.finalize-terminations",
+                "{}",
+                "drain",
+                outbox::OffsetDateTime::now_utc(),
+                3,
+            )
+            .await?;
+            tx.commit().await?;
+            let (one, two) = tokio::try_join!(registry.batch(&pool), registry.batch(&pool))?;
+            assert_eq!(one + two, 1);
+            assert_eq!(registry.batch(&pool).await?, 0);
+            let rows: Vec<(String, String, i32, bool)> =
+                sqlx::query_as("SELECT kind,state,attempts,leased_until IS NULL FROM outbox")
+                    .fetch_all(&pool)
+                    .await?;
+            assert_eq!(rows.len(), paused.len() + 3);
+            for (kind, state, attempts, free) in rows {
+                if kind == "identity.finalize-terminations" {
+                    assert_eq!((state.as_str(), attempts), ("done", 1));
+                } else {
+                    assert!(registry.disabled.contains(&kind));
+                    assert_eq!(
+                        (state.as_str(), attempts, free),
+                        ("pending", 0, true),
+                        "{kind}"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        let db = super::Database::new().await?.ok_or("PostgreSQL required")?;
+        let name = format!("{}::postgres_worker_profile_rollback", module_path!());
+        for (flag, job) in [
+            ("PORTAL_STATS_ENABLED", "stats.poll"),
+            ("OTERYN_LEAGUE_ENABLED", "league.ingest"),
+            ("", ""),
+        ] {
+            let mut process = Command::new(std::env::current_exe()?);
+            process
+                .env_clear()
+                .args(["--exact", name.split_once("::").ok_or("module")?.1])
+                .envs(FLAGS.iter().map(|flag| (*flag, "false")))
+                .env(SCHEMA, &db.schema)
+                .env(
+                    "PORTAL_TEST_DATABASE_URL",
+                    std::env::var("PORTAL_TEST_DATABASE_URL")?,
+                )
+                .env("OTERYN_ENV", "testing")
+                .env("BOUNDARY_JOB", job);
+            if !flag.is_empty() {
+                process.env(flag, "true");
+            }
+            let output = process.output()?;
+            let stdout = String::from_utf8(output.stdout)?;
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{flag}: {stdout}"
+            );
+        }
+        db.close().await
+    }
+
+    #[test]
+    fn postgres_paused_character_intake_drains_receipts() -> TestResult {
+        run_case("postgres_paused_character_intake_drains_receipts", false)
+    }
+
+    async fn exercise_receipt_drain(pool: &PgPool) -> TestResult {
+        use oteryn_characters::commands::services::{Action, Intent, enqueue_in};
+        let (account, _) = seed_browser_accounts(pool).await?;
+        let character = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let mut tx = pool.begin().await?;
+        let command = enqueue_in(
+            &mut tx,
+            request,
+            &request.to_string(),
+            &Intent {
+                account_id: account,
+                character_id: character,
+                expected_character_revision: 1,
+                action: Action::Schedule,
+            },
+        )
+        .await?;
+        sqlx::query("INSERT INTO character_service_orders
+            (operation_id,account_id,character_id,request_id,action_json,settlement_id,intent_digest,financial_state)
+            VALUES ($1,$2,$3,$4,'{}',uuidv7(),sha256(convert_to($5,'UTF8')),'FREE')")
+            .bind(command.operation_id).bind(account).bind(character).bind(request)
+            .bind(&command.intent_json).execute(&mut *tx).await?;
+        tx.commit().await?;
+        let public = std::env::var("OTERYN_BIND")?.parse()?;
+        let internal = std::env::var("OTERYN_INTERNAL_TLS_BIND")?.parse()?;
+        let serve = tokio::task::spawn_local(async { crate::run(crate::Role::Serve).await });
+        wait_for_serve(&serve, public).await?;
+        let tls = client_tls_for("character")?;
+        let dir = std::env::var("FLAG_BOUNDARY_ROUTE_DIR")?;
+        let routes = route_snapshot(Path::new(&dir))?;
+        let mut checked = 0;
+        for (listener, method, path) in routes {
+            let response = match listener {
+                Listener::Public if path.ends_with("/characters/{character}/services") => {
+                    let target = path
+                        .replace("{lang}", "en")
+                        .replace("{character}", &character.to_string());
+                    (
+                        exchange(public, None, http_method(method)?, &target).await?,
+                        404,
+                    )
+                }
+                Listener::Internal if path.starts_with("/internal/v2/game-auth/character-") => {
+                    let expected = if path.contains("/character-commands/") {
+                        400
+                    } else {
+                        503
+                    };
+                    (
+                        exchange(internal, Some(&tls), http_method(method)?, &path).await?,
+                        expected,
+                    )
+                }
+                _ => continue,
+            };
+            assert!(
+                response.0.starts_with(&format!("HTTP/1.1 {} ", response.1)),
+                "{method} {path}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 7);
+        let path = "/internal/v2/game-auth/character-commands/receipt";
+        let receipt = format!(
+            r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"oteryn:character-authority:primary","command":"ScheduleCharacterDeletion","operation_id":"{}","outcome":"REJECTED","result_code":"CHAR_CMD_INTENT_EXPIRED","recovery_generation":"3","decided_at":"1790000002"}}"#,
+            command.operation_id
+        );
+        let wrong = client_tls_for("agent")?;
+        assert!(
+            exchange_with_fields(internal, Some(&wrong), "POST", path, &receipt)
+                .await?
+                .starts_with("HTTP/1.1 401 ")
+        );
+        let send = || exchange_with_fields(internal, Some(&tls), "POST", path, &receipt);
+        let (first, replay) = tokio::try_join!(send(), send())?;
+        for response in [first, replay] {
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(response.ends_with(r#"{"contract_version":2,"result":"accepted"}"#));
+        }
+        let stored: Vec<String> =
+            sqlx::query_scalar("SELECT receipt_json FROM character_restore_receipts")
+                .fetch_all(pool)
+                .await?;
+        assert_eq!(stored, [receipt]);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
+                .fetch_one(pool)
+                .await?,
+            1
+        );
+        serve.abort();
+        let _ = serve.await;
+        Ok(())
+    }
+
     fn run_case(test: &str, referrals_enabled: bool) -> TestResult {
         if std::env::var_os(CHILD).is_some() {
             return tokio::runtime::Builder::new_current_thread()
@@ -499,6 +857,11 @@ mod flag_boundary {
             command.env("OTERYN_ACCOUNT_LOGIN", "true");
         }
 
+        if test == "postgres_paused_character_intake_drains_receipts" {
+            command.envs(crate::game_routes::CHARACTER_CREATION_TEST_EXCHANGE)
+                .env("PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED", "true")
+                .env("FLAG_BOUNDARY_ROUTE_DIR", route_profiles);
+        }
         if test.starts_with("turnstile::") {
             turnstile::configure_child(&mut command, route_profile);
             // This profile only contacts the public and Siteverify listeners.
@@ -800,9 +1163,11 @@ mod flag_boundary {
             ("bazaar", ExtendedKeyUsagePurpose::ClientAuth),
             ("league", ExtendedKeyUsagePurpose::ClientAuth),
             ("agent", ExtendedKeyUsagePurpose::ClientAuth),
+            ("character", ExtendedKeyUsagePurpose::ClientAuth),
         ] {
             let names = match name {
                 "server" | "client" => vec!["localhost".into()],
+                "character" => vec!["character-authority.example.invalid".into()],
                 "agent" => vec!["flag-boundary-agent".into()],
                 _ => Vec::new(),
             };
@@ -859,6 +1224,7 @@ mod flag_boundary {
                 return capture_enabled_routes(&pool, &profile).await;
             }
             match test {
+                "postgres_paused_character_intake_drains_receipts" => exercise_receipt_drain(&pool).await,
                 "staff_invite_returns_503_when_smtp_password_is_missing"
                 | "staff_invite_returns_503_when_smtp_password_is_empty"
                 | "staff_invite_returns_503_when_shared_smtp_sender_is_missing" => {
@@ -3225,7 +3591,8 @@ mod flag_boundary {
         }
 
         let has_body = matches!(method, "POST" | "PUT" | "DELETE" | "PATCH");
-        let json = path.starts_with("/internal/")
+        let json = path.starts_with("/v1/")
+            || path.starts_with("/internal/")
             || path.starts_with("/api/")
             || path.starts_with("/__test/");
         let staff =
@@ -3267,7 +3634,8 @@ mod flag_boundary {
         let (content_type, body) = if !has_body {
             ("text/plain", "")
         } else if json {
-            ("application/json", "{}")
+            let body = if extra_fields.is_empty() { "{}" } else { extra_fields };
+            ("application/json", body)
         } else {
             ("application/x-www-form-urlencoded", form.as_str())
         };

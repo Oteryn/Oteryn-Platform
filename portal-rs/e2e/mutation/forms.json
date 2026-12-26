@@ -2300,7 +2300,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/auction_payment.html:36",
+      "source": "templates/bazaar/auction_payment.html:41",
       "ordinal": 1,
       "action": "{% if payment.scoped %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/control{% endif %}",
       "actionVariants": [
@@ -2443,7 +2443,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:175",
+      "source": "templates/bazaar/history.html:178",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -2461,7 +2461,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:219",
+      "source": "templates/bazaar/history.html:222",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -2479,7 +2479,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:228",
+      "source": "templates/bazaar/history.html:231",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -4140,7 +4140,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/bazaar.rs:347",
+      "source": "crates/admin/src/bazaar.rs:405",
       "ordinal": 1,
       "action": "",
       "actionVariants": [
@@ -4170,7 +4170,46 @@
       ]
     },
     {
-      "source": "crates/admin/src/bazaar.rs:354",
+      "source": "crates/admin/src/bazaar.rs:414",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/admin/{lang}/bazaar"
+      ],
+      "fields": [
+        "_csrf",
+        "action",
+        "id",
+        "previous",
+        "world",
+        "revision",
+        "production_key",
+        "revision_ref",
+        "minimum_value",
+        "reason",
+        "mode"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "policy"
+        },
+        {
+          "name": "mode",
+          "value": "deny"
+        },
+        {
+          "name": "mode",
+          "value": "minimum"
+        },
+        {
+          "name": "mode",
+          "value": "restore"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/bazaar.rs:428",
       "ordinal": 1,
       "action": "",
       "actionVariants": [
@@ -5287,7 +5326,7 @@
       ]
     },
     {
-      "source": "crates/bazaar/src/game/runtime/browser.rs:164",
+      "source": "crates/bazaar/src/game/runtime/browser.rs:166",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/sell",
       "actionVariants": [],
@@ -5344,7 +5383,7 @@
       ]
     },
     {
-      "source": "crates/bazaar/src/game/runtime/browser.rs:164",
+      "source": "crates/bazaar/src/game/runtime/browser.rs:166",
       "ordinal": 2,
       "action": "/{{ lang }}/account/bazaar/{{ card.id }}/control",
       "actionVariants": [],
@@ -5365,7 +5404,7 @@
       ]
     },
     {
-      "source": "crates/bazaar/src/game/runtime/browser.rs:164",
+      "source": "crates/bazaar/src/game/runtime/browser.rs:166",
       "ordinal": 3,
       "action": "{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}",
       "actionVariants": [
@@ -7227,7 +7266,7 @@
       "route": "/admin/{lang}/bazaar",
       "sources": [
         {
-          "source": "crates/admin/src/bazaar.rs:239",
+          "source": "crates/admin/src/bazaar.rs:270",
           "handler": "store::"
         }
       ]
@@ -7875,7 +7914,7 @@
           "handler": "create::"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:439",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:445",
           "handler": "create"
         }
       ]
@@ -7889,7 +7928,7 @@
           "handler": "bid::"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:443",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:450",
           "handler": "bid"
         }
       ]
@@ -7899,7 +7938,7 @@
       "route": "/{lang}/account/bazaar/{listing}/control",
       "sources": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:444",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:451",
           "handler": "control"
         }
       ]
@@ -8507,7 +8546,7 @@
       "route": "/{lang}/admin/support/tickets/{id}/attachments",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:162",
+          "source": "crates/support/src/tickets/web.rs:176",
           "handler": "attachments::upload"
         }
       ]
@@ -8517,7 +8556,7 @@
       "route": "/{lang}/admin/support/tickets/{id}/reply",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:170",
+          "source": "crates/support/src/tickets/web.rs:184",
           "handler": "reply"
         }
       ]
@@ -8527,7 +8566,7 @@
       "route": "/{lang}/admin/support/tickets/{id}/status",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:174",
+          "source": "crates/support/src/tickets/web.rs:188",
           "handler": "status"
         }
       ]
@@ -8551,7 +8590,7 @@
       "route": "/{lang}/bazaar/discovery",
       "sources": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:434",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:440",
           "handler": "set_preference"
         }
       ]
@@ -9149,7 +9188,7 @@
       "route": "/{lang}/support/tickets",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:111",
+          "source": "crates/support/src/tickets/web.rs:122",
           "handler": "create"
         }
       ]
@@ -9159,7 +9198,7 @@
       "route": "/{lang}/support/tickets/{id}/attachments",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:114",
+          "source": "crates/support/src/tickets/web.rs:128",
           "handler": "attachments::upload"
         }
       ]
@@ -9169,7 +9208,7 @@
       "route": "/{lang}/support/tickets/{id}/read",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:122",
+          "source": "crates/support/src/tickets/web.rs:136",
           "handler": "mark_read"
         }
       ]
@@ -9179,7 +9218,7 @@
       "route": "/{lang}/support/tickets/{id}/reply",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:126",
+          "source": "crates/support/src/tickets/web.rs:140",
           "handler": "reply"
         }
       ]
@@ -9189,7 +9228,7 @@
       "route": "/{lang}/support/tickets/{id}/status",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:130",
+          "source": "crates/support/src/tickets/web.rs:144",
           "handler": "status"
         }
       ]
@@ -9335,7 +9374,7 @@
       "route": "/{lang}/admin/support/tickets/{id}/status",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:174",
+          "source": "crates/support/src/tickets/web.rs:188",
           "handler": "status"
         }
       ]
@@ -9355,7 +9394,7 @@
       "route": "/{lang}/support/tickets/{id}/status",
       "sources": [
         {
-          "source": "crates/support/src/tickets/web.rs:130",
+          "source": "crates/support/src/tickets/web.rs:144",
           "handler": "status"
         }
       ]

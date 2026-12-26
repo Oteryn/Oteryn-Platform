@@ -228,3 +228,8 @@ checkout-review-empty = No matching payments or checkout orders.
 refund-coins-provider-unavailable = The current payment provider cannot refund a selected number of coins.
 account-payment-history = Latest refund requests and reviews (up to 25)
 account-payment-reviewed = Review recorded
+
+exceptions-since = From date (UTC)
+exceptions-all = All
+exceptions-test = Test provider
+exceptions-events = Unmatched or refused payment events

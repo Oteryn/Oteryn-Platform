@@ -1710,6 +1710,20 @@ async fn check_release_recovery(
     ring.activate(kid, u64::try_from(db.now().await?)?, &snapshot)?;
     let active = routes(ring);
     assert_eq!(status(active.clone(), path).await?, StatusCode::OK);
+    let mut lock = db.pool.begin().await?;
+    sqlx::query("LOCK TABLE native_recovery_locators IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await?;
+    assert_eq!(
+        status(active.clone(), "/release/health").await?,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(active.clone(), path).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    lock.rollback().await?;
+    assert_eq!(status(active.clone(), path).await?, StatusCode::OK);
     registry.revoke(kid).await?;
     assert_eq!(status(active, path).await?, StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
