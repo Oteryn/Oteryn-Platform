@@ -852,7 +852,6 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
          FROM player_reports WHERE verified_target_account_id=$1 AND public_outcome IS NOT NULL",
     ),
     // Private request history excludes fingerprints, bearer values and private case text.
-    rows!("account_recovery_key_candidates", "created_at, expires_at"),
     rows!("atlas_removed_marker_receipts", "operation_id, marker_id"),
     rows!("editorial_media_upload_receipts", "upload_key"),
     rows!("pd_journal_goal_requests", "id"),
