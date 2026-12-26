@@ -415,6 +415,21 @@
       ]
     },
     {
+      "source": "templates/admin/analytics_overview.html:58",
+      "ordinal": 1,
+      "action": "/console/analytics/overview",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "world",
+        "item_type_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/audit_evidence.html:15",
       "ordinal": 1,
       "action": "/admin/audit-evidence",
@@ -7142,7 +7157,7 @@
       "route": "/console/agents",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:710",
+          "source": "crates/admin/src/console/mod.rs:729",
           "handler": "submit::"
         }
       ]
@@ -7152,7 +7167,17 @@
       "route": "/console/analytics-catalog",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:714",
+          "source": "crates/admin/src/console/mod.rs:733",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/analytics/overview",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/analytics_overview.rs:449",
           "handler": "submit::"
         }
       ]
@@ -7242,7 +7267,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:694",
+          "source": "crates/admin/src/console/mod.rs:713",
           "handler": "submit::"
         }
       ]
@@ -7252,7 +7277,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:706",
+          "source": "crates/admin/src/console/mod.rs:725",
           "handler": "submit::"
         }
       ]
@@ -7402,7 +7427,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:702",
+          "source": "crates/admin/src/console/mod.rs:721",
           "handler": "submit::"
         }
       ]
@@ -7422,7 +7447,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:698",
+          "source": "crates/admin/src/console/mod.rs:717",
           "handler": "submit::"
         }
       ]

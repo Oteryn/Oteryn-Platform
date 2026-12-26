@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 699 | 686 |
+| admin | 707 | 694 |
 | content | 153 | 153 |
 | identity | 140 | 140 |
 | web | 98 | 98 |
@@ -98,6 +98,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/analytics.html:5` · `GET /admin/analytics/levels` · `family`, `from`, `to`, `world`
 - `templates/admin/analytics_economy.html:5` · `GET /admin/analytics/economy` · `from`, `to`, `world`
 - `templates/admin/analytics_health.html:5` · `GET /admin/analytics/health` · `world`
+- `templates/admin/analytics_overview.html:26` · `GET /console/analytics/overview` · `from`, `item`, `lang`, `to`, `world`
+- `templates/admin/analytics_overview.html:58` · `POST /console/analytics/overview` · `item_type_id`, `lang`, `world`
 - `templates/admin/audit_evidence.html:15` · `POST /admin/audit-evidence` · `day`, `scope`
 - `templates/admin/character_actions.html:30` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `destination_kind`, `{{ input.name }}`
 - `templates/admin/character_cases.html:26` · `GET /admin/character-cases` · `operation`, `ticket`

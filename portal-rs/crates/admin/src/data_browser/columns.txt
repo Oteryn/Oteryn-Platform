@@ -27,6 +27,9 @@ achievement_feed_read_history [read-only]: source_authority character_id ownersh
 admin_approvals [read-only]: approval_id request_id approver approved_at decision created_at updated_at
 admin_control_admission [read-only]: environment admission_generation draining activation_confirmed
 admin_control_agents [read-only]: agent_id build advertised_operations served_worlds served_nodes owner_epoch last_seen_at created_at updated_at
+admin_control_analytics_buckets [read-only]: world_id query_id grain item_type bucket request_id completeness metric_revision watermark observed_at
+admin_control_analytics_refresh_items [read-only]: refresh_id query_id position state changed_at request_id code completeness metric_revision watermark observed_at
+admin_control_analytics_refreshes [read-only]: id actor world_id created_at expires_at closed_at
 admin_control_approvals [read-only]: id preview_id admin_id step_up_at approved_at created_at updated_at
 admin_control_bare_receipts [read-only]: environment dispatch_ref receipt_sha256 node_result recorded_at
 admin_control_command_intents [read-only]: id requester operation target params created_at reason requester_evidence approved_by dispatched

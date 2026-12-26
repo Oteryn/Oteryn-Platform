@@ -214,7 +214,10 @@ class AuthorizationInventory(unittest.TestCase):
             path: contents for path, contents in sources()
             if path in {
                 f"crates/admin/src/console/{name}.rs"
-                for name in ("alert_triage", "economy_query_charts", "log_search", "node_telemetry", "world_daily")
+                for name in (
+                    "alert_triage", "analytics_overview", "economy_query_charts", "log_search",
+                    "node_telemetry", "world_daily",
+                )
             }
         }
         rows = inventory(files, permissions)
@@ -225,6 +228,8 @@ class AuthorizationInventory(unittest.TestCase):
             ("/console/monitoring/logs.js", ["game.ops.logs.read"]),
             ("/console/monitoring/alerts", ["game.ops.read"]),
             ("/console/analytics/query-charts", ["game.analytics.read"]),
+            ("/console/analytics/overview", ["game.analytics.read"]),
+            ("/console/analytics/overview.css", ["game.analytics.read"]),
             ("/console/worlds/daily", ["game.world.read"]),
         ):
             for method in ("GET", "HEAD"):

@@ -2114,6 +2114,7 @@ mod flag_boundary {
         "PLAYERDATA_G10_ITEMS_ENABLED",
         "PORTAL_ACCOUNT_CLOSURE_ENABLED",
         "PORTAL_ACCOUNT_TERMINATION_ENABLED",
+        "PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED",
         "PORTAL_ADMIN_CONTROL_ENABLED",
         "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED",
         "PORTAL_ATLAS_DELIVERY_ENABLED",
@@ -2528,6 +2529,15 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_ADMIN_INTEGRITY_FLAGS"],
             paths: &["/console/integrity/flags"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED"],
+            paths: &[
+                "/console/analytics/overview",
+                "/console/analytics/overview.css",
+            ],
             registration_removed: true,
             disabled_status: None,
         },

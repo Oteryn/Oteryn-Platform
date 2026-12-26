@@ -663,6 +663,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
     if (/^\/console\/integrity(?:\/(?:accounts\/[^/]+|alerts|cases\/[^/]+|rules(?:\/[^/]+)?|watchlist))?$/u.test(route)) status = 403;
     // OTERYN_ADMIN_INTEGRITY_FLAGS is off in the harness, so the flags page is not routed.
     if (route === '/console/integrity/flags') status = 404;
+    // PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED is off in the harness, so the overview is not routed.
+    if (/^\/console\/analytics\/overview(?:\.css)?$/u.test(route)) status = 404;
   }
   // World operation planning needs a per-world grant the crawl actor does not hold.
   if (actor === 'staff' && route === '/admin/world-operations') status = 403;

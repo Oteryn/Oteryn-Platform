@@ -37,6 +37,9 @@ const adm2GetRoutes = [
   ['/console/integrity/watchlist', 403],
   // OTERYN_ADMIN_INTEGRITY_FLAGS is off in the harness, so the flags page is not routed.
   ['/console/integrity/flags', 404],
+  // PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED is off in the harness, so the overview is not routed.
+  ['/console/analytics/overview', 404],
+  ['/console/analytics/overview.css', 404],
   ['/console/reports/{report}', 403, '/console/reports/metrics'],
   ['/admin/console/capabilities', 403],
   ['/admin/console/world-ops.js', 200],

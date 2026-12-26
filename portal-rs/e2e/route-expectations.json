@@ -5442,5 +5442,29 @@
     "method": "POST",
     "status": 404,
     "reason": "The integrity review mutation is unmounted without OTERYN_ADMIN_INTEGRITY_FLAGS."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/analytics/overview",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The analytics overview is unmounted without PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED.",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "POST",
+        "status": 404,
+        "reason": "The analytics refresh is unmounted without PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED."
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/analytics/overview.css",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The analytics overview style is unmounted without PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED."
   }
 ]

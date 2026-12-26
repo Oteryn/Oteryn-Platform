@@ -211,6 +211,10 @@ impl Phase2Allowlist {
         self
     }
 
+    pub(crate) fn activity(&self) -> bool {
+        self.activity
+    }
+
     /// The wire versions that a signed phase-2 request may carry.
     fn versions(&self) -> Vec<i32> {
         let mut versions = vec![super::catalog::PHASE2_VERSION];

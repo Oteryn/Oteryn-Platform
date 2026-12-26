@@ -150,6 +150,21 @@ form is valid at its own version alone: `players_online`, `ccu_peak`, `dau`,
 `session_length` and `queue_drops` at version 2, every other form at version 1.
 `kills_by_creature` has a Game schema but no executor, so it is not pinned here.
 
+The same setting mounts the analytics overview at `/console/analytics/overview`.
+A staff member with `game.analytics.read` refreshes one World there. Each query
+runs through the normal console admission of that person: session, MFA, grant,
+60-second request, and at most three of the four live queries. One refresh per
+World can be open. It ends after 10 minutes. The person can continue it, but
+only that person. The worker job `analytics.history` reads the verified answers
+of open refreshes and applies retention. It has no way to issue a query,
+because Game policy knows no requester other than a staff member. Without a
+staff refresh no new data arrives.
+
+A verified answer replaces the stored buckets of its own range. An `UNKNOWN`
+answer without rows changes nothing. Hourly `players_online`, item supply and
+top wealth stay for 30 days, other daily forms for 400 days, and closed
+refreshes for 30 days. Retention runs only while the setting is on.
+
 Trusted callers configure a store with the same allowlist and use
 `Store::enqueue_phase2` with the existing signer. The store signs a 60-second
 request and records its admission in the existing audit log. The caller owns

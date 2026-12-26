@@ -61,6 +61,7 @@ ACTIONS = {
     ],
     "templates/admin/analytics_economy.html": [("/admin/analytics/economy",)],
     "templates/admin/analytics_health.html": [("/admin/analytics/health",)],
+    "templates/admin/analytics_overview.html": [("/console/analytics/overview",)] * 2,
     "templates/admin/commands.html": [("/console/commands", "/console/integrity/commands")],
     "templates/admin/data_browser/list.html": [("/admin/data/{table}",)],
     "templates/admin/data_browser/record.html": [

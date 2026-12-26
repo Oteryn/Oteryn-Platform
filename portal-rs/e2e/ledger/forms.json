@@ -2057,6 +2057,41 @@
     ]
   },
   {
+    "template": "templates/admin/analytics_overview.html",
+    "line": 26,
+    "action": "/console/analytics/overview",
+    "method": "GET",
+    "route_pattern": "/console/analytics/overview",
+    "crate": "admin",
+    "fields": [
+      "from",
+      "item",
+      "lang",
+      "to",
+      "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/analytics_overview.html",
+    "line": 58,
+    "action": "/console/analytics/overview",
+    "method": "POST",
+    "route_pattern": "/console/analytics/overview",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "item_type_id",
+      "lang",
+      "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/audit_evidence.html",
     "line": 15,
     "action": "/admin/audit-evidence",
