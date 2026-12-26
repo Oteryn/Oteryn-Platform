@@ -165,12 +165,12 @@ test('events draft, featured edit, schedule, publish and archive', async ({conte
   await title(anonymous.page, values[`${locale}_title`], locale);
   await expect(anonymous.page.locator('main')).toContainText(values[`${locale}_body`]);
  }
- await request(anonymous.page, '/events', 'GET', 303);
+ await request(anonymous.page, '/events', 'GET', 301);
  for (const [source, preferred] of [['pl', 'en'], ['en', 'pl']]) {
   const response = await anonymous.page.request.get(`/events/${values[`${source}_slug`]}`, {
    headers: { 'Accept-Language': preferred }, maxRedirects: 0,
   });
-  expect(response.status()).toBe(303);
+  expect(response.status()).toBe(301);
   expect(response.headers().location).toBe(`/${preferred}/events/${values[`${preferred}_slug`]}`);
   await visit(anonymous.page, response.headers().location);
  }
