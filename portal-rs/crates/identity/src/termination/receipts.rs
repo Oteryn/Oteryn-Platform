@@ -102,21 +102,33 @@ pub(super) async fn event(tx: &mut Transaction<'_, Postgres>, id: Uuid, kind: &s
     Ok(())
 }
 
+/// One slow mail server must not hold the shared cleanup job.
+const DISPATCH_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A failed address waits an hour between attempts and is given up after a week.
 pub(super) async fn dispatch(pool: &PgPool, sender: &dyn EmailSender, origin: &str) -> Result<()> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT m.id FROM email_outbox m JOIN account_termination_events e ON e.id=m.id
          WHERE m.delivered_at IS NULL AND m.category='security'
-         ORDER BY m.updated_at,m.id LIMIT 100",
+           AND m.created_at>clock_timestamp()-interval '7 days'
+           AND (m.updated_at=m.created_at OR m.updated_at<=clock_timestamp()-interval '1 hour')
+         ORDER BY m.updated_at,m.id LIMIT 20",
     )
     .fetch_all(pool)
     .await?;
+    let started = std::time::Instant::now();
     let mut failed = false;
     for id in ids {
+        if started.elapsed() >= DISPATCH_TIME {
+            break;
+        }
         let mut tx = pool.begin().await?;
         let row: Option<(String, String, String, String, String)> = sqlx::query_as(
             "SELECT m.recipient,m.subject,m.text_body,m.html_body,coalesce(a.mail_locale,a.locale)
              FROM email_outbox m JOIN accounts a ON a.id=m.account_id
-             WHERE m.id=$1 AND m.delivered_at IS NULL FOR UPDATE OF m SKIP LOCKED",
+             WHERE m.id=$1 AND m.delivered_at IS NULL
+               AND (m.updated_at=m.created_at OR m.updated_at<=clock_timestamp()-interval '1 hour')
+             FOR UPDATE OF m SKIP LOCKED",
         )
         .bind(id)
         .fetch_optional(&mut *tx)

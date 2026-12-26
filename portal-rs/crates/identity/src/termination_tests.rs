@@ -3410,3 +3410,38 @@ async fn postgres_closure_receipts_follow_commits_and_disposal() -> TestResult {
     assert_eq!(count, 0);
     db.close().await
 }
+
+#[derive(Debug, Default)]
+struct RefusingSender(std::sync::atomic::AtomicUsize);
+impl oteryn_notify::EmailSender for RefusingSender {
+    fn send<'a>(&'a self, _: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err("refused address".into()) })
+    }
+}
+
+#[tokio::test]
+async fn postgres_refused_closure_mail_waits_and_is_given_up() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    request(&service, account).await?;
+    let refusing = RefusingSender::default();
+    let attempts = || refusing.0.load(std::sync::atomic::Ordering::SeqCst);
+    let send = || receipts::dispatch(&db.pool, &refusing, "https://portal.example.test");
+    assert!(send().await.is_err());
+    // The address rests, so the shared cleanup job succeeds again.
+    send().await?;
+    assert_eq!(attempts(), 1);
+    sqlx::query("UPDATE email_outbox SET created_at=created_at-interval '2 hours',updated_at=now()-interval '61 minutes'")
+        .execute(&db.pool)
+        .await?;
+    assert!(send().await.is_err());
+    assert_eq!(attempts(), 2);
+    sqlx::query("UPDATE email_outbox SET created_at=now()-interval '8 days',updated_at=now()-interval '2 hours'")
+        .execute(&db.pool)
+        .await?;
+    send().await?;
+    assert_eq!(attempts(), 2);
+    db.close().await
+}
