@@ -7,6 +7,7 @@
 pub mod game_closure;
 pub mod receipts;
 pub mod retention;
+pub mod retention_archive;
 pub mod status;
 
 use crate::{AccountId, accounts::Account, password};

@@ -257,6 +257,8 @@ Game nodes report their scope status automatically to `POST /internal/v1/game-au
 - evidence state is `fresh` only while `platform_now - observed_at + clock_uncertainty <= F` (F proposed 15 s, heartbeat proposed 5 s; U5); otherwise `stale`; never converted to `offline`;
 - Platform acknowledges with the result class only; it stores `scope_ownership_generation` and `decision_identity` and never logs them or exposes them outside the grant (FND-04 §15).
 
+Active event instances are a separate default-off profile, defined by Game `docs/contracts/admin-control/v1/gpo-11.md` §10.1. A node sends them to `POST /internal/v1/game-auth/native-event-instances` with the same runtime-status identity, scopes and budget. Platform accepts an observation only for the current assignment and the ready runtime status revision it names. The staff view expires 15 seconds after `observed_at_ms`, or sooner when the assignment or readiness is withdrawn. It never routes a login.
+
 ### 7.3 Registry route record (Decision D3)
 
 For each Registry-issued `(WorldId, ChannelId)` the Registry holds one current route record: `host`, `port`, `tls_server_name`, `alpn = oteryn-game/1`, `protocol_major = 1`, `transport_profile = 1`, and `route_revision`, where

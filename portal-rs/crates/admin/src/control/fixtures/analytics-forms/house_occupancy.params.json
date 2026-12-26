@@ -1,0 +1,7 @@
+{
+  "query_id": "house_occupancy",
+  "params": {},
+  "from": "2026-11-05T00:00:00Z",
+  "to": "2026-11-06T00:00:00Z",
+  "grain": "day"
+}

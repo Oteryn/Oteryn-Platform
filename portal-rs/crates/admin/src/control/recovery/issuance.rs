@@ -107,7 +107,8 @@ pub(in crate::control) async fn lookup_bare_with_route(
         };
         if *actor != Some(work.actor)
             || *target != id.to_string()
-            || work.operation_version != super::super::catalog::PHASE2_VERSION
+            || work.operation_version
+                != super::super::result_schema::request_version(&work.operation, &work.params)
             || !super::super::result_schema::has_phase2_schemas(&work.operation)
         {
             return Err(Error::Missing);

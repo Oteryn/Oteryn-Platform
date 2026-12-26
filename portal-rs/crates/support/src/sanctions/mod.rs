@@ -182,7 +182,9 @@ pub struct EffectiveState {
 pub mod enforcement;
 pub mod enforcement_maintenance;
 pub mod export;
+pub mod ip_bans;
 pub mod issuance;
+pub mod name_locks;
 
 #[cfg(test)]
 mod last_wait_tests;

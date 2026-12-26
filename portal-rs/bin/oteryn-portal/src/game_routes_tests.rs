@@ -1631,6 +1631,134 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
     Ok(())
 }
 
+const IP_BAN_APPLY: &str = include_str!(
+    "../../../../docs/contracts/fixtures/game-enforcement-wire-v2/command-apply-ipv4.json"
+);
+const IP_BAN_RESULT: &str = include_str!(
+    "../../../../docs/contracts/fixtures/game-enforcement-wire-v2/result-applied.json"
+);
+const IP_BAN_READER: &str = "ip-ban-reader.game.example.invalid";
+const IP_BAN_RESULTS: &str = "ip-ban-results.game.example.invalid";
+
+#[tokio::test]
+async fn a_restore_notice_waits_for_reopened_ip_bans() -> TestResult {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIP IP ban restore: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (admin, pool, schema, _) = enforcement_restore_fixture(&url, None).await?;
+    let command: serde_json::Value = serde_json::from_str(IP_BAN_APPLY)?;
+    let member = |name: &str| command[name].as_str().unwrap_or_default().to_owned();
+    sqlx::query(
+        "WITH staff AS (
+             INSERT INTO accounts(email,email_verified_at,password_hash,status,locale)
+             VALUES ('ip-ban-restore@example.test',now(),'fixture','active','en') RETURNING id
+         )
+         INSERT INTO ip_bans
+             (sanction_stream_id,source_address,state,decision_revision,policy_revision,
+              effective_at_ms,expires_at_ms,reason_code,note,decided_by,decided_at_ms,audit_ref)
+         SELECT $1::uuid,$2,'ACTIVE',1,1,1,2,1,'fixture',id,1,$3::uuid FROM staff",
+    )
+    .bind(member("sanction_stream_id"))
+    .bind(member("source_address"))
+    .bind(member("audit_ref"))
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO ip_ban_commands
+             (position,operation_id,sanction_stream_id,decision_revision,intent,command,command_digest)
+         VALUES(1,$1::uuid,$2::uuid,1,'APPLY',$3,$4)",
+    )
+    .bind(member("operation_id"))
+    .bind(member("sanction_stream_id"))
+    .bind(IP_BAN_APPLY.as_bytes())
+    .bind(enforcement::digest(IP_BAN_APPLY.as_bytes()))
+    .execute(&pool)
+    .await?;
+
+    // The IP ban routes are on; the v1 enforcement routes stay off.
+    let mut values = enforcement_on(true);
+    for key in [
+        "PORTAL_GAME_ENFORCEMENT_ENABLED",
+        "PORTAL_GAME_ENFORCEMENT_PROFILES",
+        enforcement::READER_IDENTITY,
+        enforcement::RESULTS_IDENTITY,
+    ] {
+        values.remove(key);
+    }
+    let off = values.clone();
+    for (key, value) in [
+        ("OTERYN_IP_BANS_ENABLED", "true"),
+        ("OTERYN_IP_BANS_POLICY_REVISION", "1"),
+        (ip_bans::READER_IDENTITY, IP_BAN_READER),
+        (ip_bans::RESULTS_IDENTITY, IP_BAN_RESULTS),
+    ] {
+        values.insert(key.into(), value.into());
+    }
+    let mount = async |values: &Values| {
+        Routes::configured(pool.clone(), values, environment(values))
+            .await
+            .mount(Router::new())
+    };
+    let (app, off) = (mount(&values).await, mount(&off).await);
+    let report = async |body: &str| -> Result<StatusCode, Box<dyn std::error::Error>> {
+        Ok(call(&app, IP_BAN_RESULTS, ip_bans::RESULTS_PATH, body)
+            .await?
+            .0)
+    };
+    assert_eq!(report(IP_BAN_RESULT).await?, StatusCode::OK);
+
+    let notice = ENFORCEMENT_RESTORE
+        .replace("oteryn-game-eu1", AUTHORITY)
+        .replace(
+            "\"restored_generation\":\"3\"",
+            "\"restored_generation\":\"1\"",
+        );
+    // Nothing could settle the ban while its routes are off.
+    assert_eq!(
+        call(&off, RESTORE, RESTORE_PATH, &notice).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM character_restore_notices")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(notices, 0);
+
+    let answer = async |expected: &str| -> TestResult {
+        let expected = expected.replace("\"reopened\":2", "\"reopened\":1");
+        for _ in 0..2 {
+            assert_eq!(
+                call(&app, RESTORE, RESTORE_PATH, &notice).await?,
+                (StatusCode::OK, expected.clone())
+            );
+        }
+        Ok(())
+    };
+    let reconciling =
+        include_str!("../../../crates/characters/src/restore/fixtures/reconciling.json");
+    answer(reconciling).await?;
+    let mut tx = pool.begin().await?;
+    assert!(!enforcement::lock_expiry_publication(&mut tx).await?);
+    tx.rollback().await?;
+    // The lost generation cannot settle it, the new one can.
+    assert_eq!(report(IP_BAN_RESULT).await?, StatusCode::CONFLICT);
+    answer(reconciling).await?;
+    let again = IP_BAN_RESULT.replace("\"recovery_generation\":1", "\"recovery_generation\":4");
+    assert_eq!(report(&again).await?, StatusCode::OK);
+    answer(include_str!(
+        "../../../crates/characters/src/restore/fixtures/acknowledged.json"
+    ))
+    .await?;
+    let mut tx = pool.begin().await?;
+    assert!(enforcement::lock_expiry_publication(&mut tx).await?);
+    tx.rollback().await?;
+
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
+    Ok(())
+}
+
 async fn enforcement_restore_fixture(
     url: &str,
     through: Option<i64>,

@@ -61,6 +61,7 @@ impl Diagnostics {
             "OTERYN_PAYMENTS_ENABLED",
             "OTERYN_WALLET_ENABLED",
             "OTERYN_REFUNDS_ENABLED",
+            "OTERYN_RETENTION_ARCHIVE_ENABLED",
         ]);
         self.require(
             oteryn_bazaar::game::runtime::Config::from_env()
@@ -76,14 +77,26 @@ impl Diagnostics {
                 "OTERYN_SMTP_HOST OTERYN_SMTP_PORT OTERYN_SMTP_TLS_MODE OTERYN_SMTP_USERNAME OTERYN_SMTP_PASSWORD OTERYN_SMTP_FROM OTERYN_MAIL_FROM OTERYN_PUBLIC_ORIGIN");
         }
         if role == "worker" {
+            use oteryn_identity::termination::retention_archive::{
+                ArchiveKey, ENABLED_ENV, KEY_ENV,
+            };
+            self.require(
+                !enabled(ENABLED_ENV)
+                    || std::env::var(KEY_ENV).is_ok_and(|key| ArchiveKey::parse(&key).is_some()),
+                "OTERYN_RETENTION_ARCHIVE_ENABLED OTERYN_RETENTION_ARCHIVE_KEY",
+            );
             return;
         }
         self.flags(&[
             "OTERYN_TURNSTILE_ENABLED",
             "PORTAL_ADMIN_CONTROL_ENABLED",
             "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED",
+            oteryn_gameauth::event_instances::ENABLED,
             "GAME_AUTH_NATIVE_EVIDENCE_ENABLED",
+            oteryn_admin::ip_bans::FLAG,
             "OTERYN_LCFA_ENABLED",
+            oteryn_admin::name_locks::FLAG,
+            oteryn_store::premium::scroll_grants::FLAG,
             "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED",
             "PORTAL_NATIVE_ADMISSIONS_ENABLED",
             admission::GRANTS_ENABLED,
@@ -127,6 +140,42 @@ impl Diagnostics {
             let runtime = oteryn_gameauth::runtime::configured_settings(|k| std::env::var(k).ok());
             self.require(runtime.enabled && !runtime.peers.is_empty(),
                 "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES GAME_AUTH_NATIVE_RUNTIME_STATUS_FRESHNESS_SECONDS GAME_AUTH_NATIVE_RUNTIME_STATUS_CLOCK_UNCERTAINTY_SECONDS GAME_AUTH_NATIVE_RUNTIME_STATUS_REQUESTS_PER_MINUTE");
+        }
+        if enabled(oteryn_gameauth::event_instances::ENABLED) {
+            // Observations are accepted only against the runtime status they name.
+            self.require(
+                enabled("GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED"),
+                "GAME_AUTH_NATIVE_EVENT_INSTANCES_ENABLED GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED",
+            );
+        }
+        if enabled(oteryn_admin::ip_bans::FLAG) {
+            let set = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+            self.require(
+                oteryn_admin::ip_bans::Settings::from_lookup(&|key| std::env::var(key).ok())
+                    .is_ok()
+                    && enabled("OTERYN_ADMIN_PANEL")
+                    && enabled("OTERYN_ADMIN_CONSOLE")
+                    && set(oteryn_support::sanctions::ip_bans::READER_IDENTITY)
+                    && set(oteryn_support::sanctions::ip_bans::RESULTS_IDENTITY),
+                "OTERYN_IP_BANS_ENABLED OTERYN_IP_BANS_POLICY_REVISION OTERYN_IP_BANS_READER_IDENTITY OTERYN_IP_BANS_RESULTS_IDENTITY OTERYN_ADMIN_PANEL OTERYN_ADMIN_CONSOLE",
+            );
+        }
+        if enabled(oteryn_admin::name_locks::FLAG) {
+            self.require(
+                enabled("OTERYN_ADMIN_PANEL")
+                    && enabled("OTERYN_ADMIN_CONSOLE")
+                    && std::env::var(oteryn_admin::name_locks::IDENTITY)
+                        .is_ok_and(|value| !value.is_empty()),
+                "OTERYN_NAME_LOCK_STREAM_ENABLED OTERYN_NAME_LOCK_STREAM_IDENTITY OTERYN_ADMIN_PANEL OTERYN_ADMIN_CONSOLE",
+            );
+        }
+        if enabled(oteryn_store::premium::scroll_grants::FLAG) {
+            self.require(
+                enabled("OTERYN_PREMIUM_ENABLED")
+                    && std::env::var(oteryn_store::premium::scroll_grants::IDENTITY)
+                        .is_ok_and(|value| !value.is_empty()),
+                "OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED OTERYN_PREMIUM_SCROLL_GRANTS_IDENTITY OTERYN_PREMIUM_ENABLED",
+            );
         }
         if let Some(db) = db {
             self.issuer(&db);

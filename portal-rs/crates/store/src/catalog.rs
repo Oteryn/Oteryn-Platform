@@ -147,6 +147,14 @@ fn service_key(key: &str) -> bool {
             | "charm-expansion"
             | "store:character-name-change"
             | "store:character-sex-change"
+            | "store:blessings:all-regular-1"
+            | "store:blessings:all-regular-5"
+            | "store:blessings:twist-of-fate-5"
+            | "store:death-redemption"
+            | "store:temple-teleport"
+            | "store:permanent-weekly-task-expansion"
+            | "store:instant-reward-access-30"
+            | "store:main-character-change"
     ) || key.starts_with("store:blessing:")
         || key.starts_with("store-blessing:")
         || key

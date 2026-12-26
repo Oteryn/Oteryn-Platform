@@ -1,0 +1,23 @@
+{
+  "query_id": "house_occupancy",
+  "filters": {
+    "query_id": "house_occupancy",
+    "params": {},
+    "from": "2026-11-05T00:00:00Z",
+    "to": "2026-11-06T00:00:00Z",
+    "grain": "day"
+  },
+  "metric_revision": "adm-g14-current-nonretired-property-ownership-v1",
+  "watermark": "2026-11-05T12:00:00.000000Z",
+  "completeness": "PARTIAL",
+  "context": {
+    "world_id": "019a5620-0000-7000-8000-000000000011",
+    "world_age_days": 1,
+    "active_characters": null,
+    "ruleset_revision": "test-rules",
+    "content_revision": "test-content"
+  },
+  "rows": [
+    {"bucket_start": "2026-11-05T00:00:00Z", "occupied": "1", "total": "2"}
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "accepted": {
+    "contract_version": 1,
+    "result": "accepted"
+  },
+  "refreshed": {
+    "contract_version": 1,
+    "result": "refreshed"
+  },
+  "superseded": {
+    "contract_version": 1,
+    "result": "superseded"
+  },
+  "400": "",
+  "401": "",
+  "409": "",
+  "429": "",
+  "503": ""
+}

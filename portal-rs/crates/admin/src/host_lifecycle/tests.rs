@@ -26,6 +26,8 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod transitions;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const OPS_SEED: u8 = 31;
@@ -189,7 +191,7 @@ fn a_direct_command_has_no_approver_and_start_needs_its_controls() -> TestResult
     let mut wrong_node = envelope.clone();
     wrong_node.controls.target_confirmation = Some("node-other".into());
     assert!(!wire::is_direct(&wrong_node));
-    // Verbs outside this slice do not decode.
+    // A transition without its drain receipt, and verbs outside this slice, do not decode.
     let mut other = serde_json::to_value(&envelope)?;
     other["action"]["verb"] = "stop".into();
     assert!(serde_json::from_value::<Envelope>(other).is_err());
@@ -561,7 +563,7 @@ fn receipt_at(
             safe_point: wire::SafePoint::Reconciled,
             error,
             audit_id: "audit-test".into(),
-            impact: (),
+            impact: None,
             last_consumed_seq: None,
             recorded_at,
             signer_key_id: "test-supervisor".into(),

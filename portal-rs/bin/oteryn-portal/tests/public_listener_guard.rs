@@ -203,6 +203,11 @@ fn public_internal_routes() -> Vec<Route> {
         401,
     ));
     routes.push(post(
+        "/internal/v1/game-auth/native-event-instances",
+        RUNTIME_SAN,
+        401,
+    ));
+    routes.push(post(
         "/internal/v1/game-auth/native-evidence",
         EVIDENCE_SAN,
         401,
@@ -320,6 +325,10 @@ fn environment(port: u16, evidence_dir: &std::path::Path) -> Vec<(&'static str, 
         ),
         // Gameauth runtime status, scopes and evidence.
         ("GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED", "true".to_owned()),
+        (
+            "GAME_AUTH_NATIVE_EVENT_INSTANCES_ENABLED",
+            "true".to_owned(),
+        ),
         (
             "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES",
             format!("{{\"{RUNTIME_SAN}\":{scope}}}"),

@@ -18,6 +18,7 @@ const adm3Reads = [
   ['GET', '/console/monitoring/logs.js'],
   ['GET', '/console/monitoring/nodes'],
   ['GET', '/console/worlds/daily'],
+  ['GET', '/console/worlds/events'],
 ];
 const missingTarget = 'local-authz-no-game-agent';
 const missingReceipt = '019a541b-a000-7000-8000-000000000001';

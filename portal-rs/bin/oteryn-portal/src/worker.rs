@@ -971,6 +971,18 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             pool.clone(),
         )),
     )?;
+    if let Some(archive) =
+        oteryn_identity::termination::retention_archive::RetentionArchive::configured(
+            pool.clone(),
+            lookup,
+        )
+    {
+        registry.cleanup(
+            oteryn_identity::termination::retention_archive::JOB_KIND,
+            3600,
+            Arc::new(archive),
+        )?;
+    }
     register_security_notifications(&mut registry, pool.clone())?;
     if std::env::var(money_events::ENABLED_ENV).as_deref() == Ok("true") {
         registry.cleanup(
@@ -1017,6 +1029,15 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             "integrity.evaluate",
             300,
             Arc::new(oteryn_admin::console::IntegrityEvaluation { pool: pool.clone() }),
+        )?;
+    }
+    if oteryn_admin::console::AnalyticsHistory::enabled() {
+        registry.cleanup(
+            "analytics.history",
+            60,
+            Arc::new(oteryn_admin::console::AnalyticsHistory::configured(
+                pool.clone(),
+            )),
         )?;
     }
     registry.cleanup(
@@ -1075,6 +1096,14 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
                 profiles,
                 character_expiry,
             }),
+        )?;
+    }
+    let ip_bans = oteryn_admin::ip_bans::Settings::from_lookup(&|key| std::env::var(key).ok())?;
+    if ip_bans.is_some() {
+        registry.cleanup(
+            "support.ip-bans.expire",
+            10,
+            Arc::new(oteryn_admin::ip_bans::ExpiryJob { pool: pool.clone() }),
         )?;
     }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
@@ -1140,6 +1169,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "stats.poll",
         STATS_WATCHES_JOB,
         ENFORCEMENT_OVERDUE_JOB,
+        "analytics.history",
+        "support.ip-bans.expire",
+        oteryn_identity::termination::retention_archive::JOB_KIND,
     ] {
         if !registry.handlers.contains_key(kind) {
             registry.disabled.push(kind.into());
@@ -1476,6 +1508,47 @@ pub(crate) mod tests {
                 output.status.success()
                     && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
                 "admin control {enabled}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn analytics_history_registration_follows_the_overview_flag() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_ANALYTICS_HISTORY_CHILD";
+        const JOB: &str = "analytics.history";
+        let test = "worker::tests::analytics_history_registration_follows_the_overview_flag";
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        if let Ok(expected) = std::env::var(CHILD) {
+            let expected = expected == "true";
+            let pool = outbox::PgPoolOptions::new().connect_lazy(&url)?;
+            let registry = configured(pool).await?;
+            assert_eq!(registry.handlers.contains_key(JOB), expected);
+            assert_eq!(registry.schedules.get(JOB), expected.then_some(&60));
+            return Ok(());
+        }
+
+        for (console, overview, expected) in [
+            ("true", "true", "true"),
+            ("true", "false", "false"),
+            ("false", "true", "false"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", test, "--nocapture"])
+                .env_clear()
+                .env(CHILD, expected)
+                .env("OTERYN_ENV", "testing")
+                .env("PORTAL_TEST_DATABASE_URL", &url)
+                .env("OTERYN_ADMIN_CONSOLE", console)
+                .env("PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED", overview)
+                .env("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED", "false")
+                .output()?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "console {console}, overview {overview}: {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );

@@ -253,6 +253,7 @@ public S /static/{*__private__axum_nest_tail_param}
 shared-internal P /internal/v1/admin-control/delivery-dispositions
 shared-internal P /internal/v1/admin-control/delivery-evidence
 shared-internal P /internal/v1/admin-control/{endpoint}
+shared-internal P /internal/v1/game-auth/native-event-instances
 shared-internal P /internal/v1/game-auth/native-evidence
 shared-internal P /internal/v1/game-auth/native-recovery-locators
 shared-internal P /internal/v1/game-auth/native-runtime-status

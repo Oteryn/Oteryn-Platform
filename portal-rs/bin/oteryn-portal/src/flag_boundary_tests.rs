@@ -327,6 +327,7 @@ mod flag_boundary {
     ];
     const DISABLED_JOBS: &[&str] = &[
         "admin.control.expire",
+        "analytics.history",
         "bazaar.authority",
         "commerce.refund",
         "email.account_exists",
@@ -334,12 +335,14 @@ mod flag_boundary {
         "email.staff_invitation",
         "email.verify",
         "identity.email-change",
+        "identity.retention-archive",
         "league.ingest",
         "operations.refresh-statistics",
         "referrals.process",
         "stats.poll",
         "support.enforcement.expire",
         "support.enforcement.result-overdue",
+        "support.ip-bans.expire",
         "wallet.top_up",
     ];
 
@@ -1058,6 +1061,7 @@ mod flag_boundary {
         command
             .env("OTERYN_ATLAS_DIRECTORY", tls)
             .env("OTERYN_RESET_DELIVERY_KEY", "02".repeat(32))
+            .env("OTERYN_RETENTION_ARCHIVE_KEY", "03".repeat(32))
             .env("PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX", key_hex)
             .env("PORTAL_ACCOUNT_CLOSURE_KEY_ID", "boundary")
             .env("PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION", "1")
@@ -2375,6 +2379,7 @@ mod flag_boundary {
         "GATEWAY_NATIVE_LOGIN_ENABLED",
         "GATEWAY_NATIVE_PROTOCOL3_ENABLED",
         "GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_ENABLED",
+        "GAME_AUTH_NATIVE_EVENT_INSTANCES_ENABLED",
         "GAME_AUTH_NATIVE_EVIDENCE_ACTIVATED",
         "GAME_AUTH_NATIVE_EVIDENCE_ENABLED",
         "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED",
@@ -2402,6 +2407,7 @@ mod flag_boundary {
         "OTERYN_ADMIN_CONTROL",
         "OTERYN_ADMIN_DATA_BROWSER",
         "OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED",
+        "OTERYN_ADMIN_HOST_LIFECYCLE_TRANSITIONS_ENABLED",
         "OTERYN_ADMIN_INTEGRITY_FLAGS",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_ADMIN_PLAYERS",
@@ -2439,9 +2445,11 @@ mod flag_boundary {
         "OTERYN_COLLECTION_SETS_ENABLED",
         "OTERYN_DAILY_PUZZLES_ENABLED",
         "OTERYN_DOWNLOADS_ENABLED",
+        "OTERYN_IP_BANS_ENABLED",
         "OTERYN_JOURNAL_REPORTS_ENABLED",
         "OTERYN_LCFA_ENABLED",
         "OTERYN_LEAGUE_ENABLED",
+        "OTERYN_NAME_LOCK_STREAM_ENABLED",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED",
         "OTERYN_NOTIFY_MONEY_EVENTS",
         "OTERYN_PANEL_PAYMENTS_ENABLED",
@@ -2456,8 +2464,10 @@ mod flag_boundary {
         "OTERYN_PLAYERDATA_PLACES_AGGREGATE",
         "OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED",
         "OTERYN_PREMIUM_ENABLED",
+        "OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED",
         "OTERYN_REFUNDS_ENABLED",
         "OTERYN_REPORTS_ENABLED",
+        "OTERYN_RETENTION_ARCHIVE_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
         "OTERYN_SEASON_PASS_REWARDS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED",
@@ -2480,6 +2490,7 @@ mod flag_boundary {
         "PLAYERDATA_G10_ITEMS_ENABLED",
         "PORTAL_ACCOUNT_CLOSURE_ENABLED",
         "PORTAL_ACCOUNT_TERMINATION_ENABLED",
+        "PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED",
         "PORTAL_ADMIN_CONTROL_ENABLED",
         "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED",
         "PORTAL_ATLAS_DELIVERY_ENABLED",
@@ -2894,6 +2905,15 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_ADMIN_INTEGRITY_FLAGS"],
             paths: &["/console/integrity/flags"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED"],
+            paths: &[
+                "/console/analytics/overview",
+                "/console/analytics/overview.css",
+            ],
             registration_removed: true,
             disabled_status: None,
         },

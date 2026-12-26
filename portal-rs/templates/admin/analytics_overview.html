@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/console/analytics/overview.css">
+</head>
+<body class="op-theme op-stack">
+<a class="op-button op-button--secondary" href="#content">{{ self.tr("skip") }}</a>
+<header class="op-panel op-stack">
+  {% let panel_links = nav %}
+  {% let panel_label = self.tr("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+</header>
+<main id="content" tabindex="-1" class="staff-charts op-stack">
+  <header class="op-stack">
+    <h1>{{ title }}</h1>
+    <p>{{ self.tr("ana-intro") }}</p>
+  </header>
+  {% if let Some(key) = notice %}<p role="status" class="op-panel">{{ self.tr(key) }}</p>{% endif %}
+  {% if let Some(selected) = world %}
+  <form method="get" action="/console/analytics/overview" class="op-panel op-stack">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    <div class="staff-charts__filters">
+      <label>{{ self.tr("report-world") }}
+        <select class="op-input" name="world">
+          {% for id in worlds %}<option value="{{ id }}"{% if id == selected %} selected{% endif %}>{{ id }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>{{ self.tr("ana-from") }}
+        <input class="op-input" type="date" name="from" value="{{ from }}" max="{{ today }}" aria-describedby="range-hint">
+      </label>
+      <label>{{ self.tr("ana-to") }}
+        <input class="op-input" type="date" name="to" value="{{ to }}" max="{{ today }}" aria-describedby="range-hint">
+      </label>
+      <label>{{ self.tr("ana-item") }}
+        <input class="op-input" type="number" name="item" min="0" max="4294967295" value="{{ item }}" list="price-items">
+      </label>
+      <datalist id="price-items">{% for id in items %}<option value="{{ id }}"></option>{% endfor %}</datalist>
+      <button class="op-button" type="submit">{{ self.tr("ana-show") }}</button>
+    </div>
+    <p id="range-hint">{{ self.tr("ana-range-hint") }}</p>
+  </form>
+
+  <section class="op-panel op-stack">
+    <h2>{{ self.tr("ana-refresh-title") }}</h2>
+    <p class="staff-charts__muted">{{ self.tr("ana-refresh-note") }}</p>
+    {% if let Some((own, done, all)) = running %}
+      <p role="status">{{ self.tr("ana-running") }} {{ done }} / {{ all }}{% if !own %} · {{ self.tr("ana-running-other") }}{% endif %}</p>
+    {% endif %}
+    {% if !offered %}
+      <p>{{ self.tr("ana-not-connected") }}</p>
+    {% else if let Some(token) = csrf %}
+    <form method="post" action="/console/analytics/overview" class="staff-charts__filters">
+      <input type="hidden" name="_csrf" value="{{ token }}">
+      <input type="hidden" name="lang" value="{{ lang }}">
+      <input type="hidden" name="world" value="{{ selected }}">
+      <label>{{ self.tr("ana-item-refresh") }}
+        <input class="op-input" type="number" name="item_type_id" min="0" max="4294967295" value="{{ item }}">
+      </label>
+      <button class="op-button" type="submit">{% if running.is_some() %}{{ self.tr("ana-continue") }}{% else %}{{ self.tr("ana-refresh") }}{% endif %}</button>
+    </form>
+    {% endif %}
+  </section>
+
+  <div class="staff-charts__grid">
+  {% for card in cards %}
+    <section class="op-panel op-stack staff-charts__card{% if card.charts.len() > 1 %} staff-charts__card--wide{% endif %}" data-form="{{ card.form.id() }}">
+      <header class="staff-charts__card-heading">
+        <h2 id="{{ card.form.id() }}">{{ self.name(card.form) }}{% if let Some(item) = card.item %} · {{ item }}{% endif %}</h2>
+        {% if let Some(link) = card.link %}<a href="{{ link }}">{{ self.tr("ana-query-link") }}</a>{% endif %}
+      </header>
+      <p class="staff-charts__muted">{{ self.note(card.form) }}</p>
+      <dl>
+        <dt>{{ self.tr("ana-coverage") }}</dt>
+        <dd data-coverage>{% if let Some(coverage) = card.coverage %}{{ coverage }}{% else %}{{ self.tr("ana-no-data") }}{% endif %}</dd>
+        <dt>{{ self.tr("ana-frontier") }}</dt>
+        <dd data-frontier>{% if let Some((at, age)) = card.frontier %}<time>{{ at }}</time> ({{ self.tr("ana-age") }} {{ age }}){% else %}{{ self.tr("ana-no-data") }}{% endif %}</dd>
+        {% if let Some((at, age)) = card.fetched %}
+        <dt>{{ self.tr("ana-fetched") }}</dt><dd><time>{{ at }}</time> ({{ self.tr("ana-age") }} {{ age }})</dd>
+        {% endif %}
+        {% if let Some(attempt) = card.attempt %}
+        <dt>{{ self.tr("ana-last-refresh") }}</dt>
+        <dd data-state="{{ attempt.state }}"><time>{{ attempt.at }}</time> · {% if attempt.empty %}{{ self.tr("ana-answer-unknown") }}{% else %}{{ self.attempt(attempt.state) }}{% endif %}{% if let Some(code) = attempt.code %} <code>{{ code }}</code>{% endif %}{% if let Some(at) = attempt.watermark %} · {{ self.tr("ana-frontier") }} <time>{{ at }}</time>{% endif %}</dd>
+        {% endif %}
+      </dl>
+      {% if card.partial %}<p class="staff-charts__muted">{{ self.tr("ana-partial-note") }}</p>{% endif %}
+      {% if card.known == 0 %}
+        <p>{{ self.tr("ana-empty") }}</p>
+      {% endif %}
+      {% if !card.charts.is_empty() %}
+      <p class="staff-charts__muted">{{ self.tr("ana-buckets") }} {{ card.known }} / {{ card.slots }}. {{ self.tr("ana-gap-note") }}</p>
+      <div class="staff-charts__series-grid">
+      {% for chart in card.charts %}
+        <div class="op-stack staff-charts__series">
+          {% if card.charts.len() > 1 %}<h3>{{ self.metric(card.form, chart.metric) }}</h3>{% endif %}
+          {% if let Some((value, at)) = chart.newest %}
+          <p class="staff-charts__value">{{ value }}</p>
+          <p class="staff-charts__muted"><time>{{ at }}</time></p>
+          {% else %}
+          <p>{{ self.tr("ana-no-data") }}</p>
+          {% endif %}
+          {% if !chart.marks.is_empty() %}
+          <figure>
+            <svg viewBox="0 0 600 151" role="img" aria-labelledby="{{ card.form.id() }}-title-{{ loop.index }}" aria-describedby="{{ card.form.id() }}-desc-{{ loop.index }}">
+              <title id="{{ card.form.id() }}-title-{{ loop.index }}">{{ self.metric(card.form, chart.metric) }}</title>
+              <desc id="{{ card.form.id() }}-desc-{{ loop.index }}">{{ self.tr("ana-chart-description") }}</desc>
+              <line x1="24" y1="133" x2="576" y2="133" class="staff-charts__axis"/>
+              <text x="24" y="19" class="staff-charts__scale">{{ chart.maximum }}</text>
+              {% for mark in chart.marks %}
+                {% if mark.zero %}
+                <circle cx="{{ mark.x }}" cy="133" r="2"/>
+                {% else %}
+                <rect x="{{ mark.x }}" y="{{ mark.y }}" width="{{ mark.width }}" height="{{ mark.height }}"/>
+                {% endif %}
+              {% endfor %}
+            </svg>
+            <figcaption><time>{{ card.first }}</time><time>{{ card.last }}</time></figcaption>
+          </figure>
+          {% endif %}
+        </div>
+      {% endfor %}
+      </div>
+      {% endif %}
+      {% if !card.ranked.is_empty() %}
+      <ol>
+        {% for row in card.ranked %}
+        <li><span>{{ row.label }}</span> <meter value="{{ row.share }}" min="0" max="1" aria-hidden="true"></meter> <span>{{ row.amount }}</span></li>
+        {% endfor %}
+      </ol>
+      {% if let Some(at) = card.ranked_at %}<p class="staff-charts__muted">{{ self.tr("ana-ranked-at") }} <time>{{ at }}</time></p>{% endif %}
+      {% endif %}
+      {% if !card.lines.is_empty() %}
+      <details>
+        <summary>{{ self.tr("ana-values") }}</summary>
+        {% if card.truncated %}<p>{{ self.tr("ana-truncated") }}</p>{% endif %}
+        <div class="op-table-wrap" role="region" tabindex="0" aria-labelledby="{{ card.form.id() }}">
+        <table>
+          <caption>{{ self.name(card.form) }}</caption>
+          <thead><tr>
+            <th scope="col">{{ self.tr("ana-bucket") }}</th>
+            {% for column in self.columns(card.form) %}<th scope="col">{{ column }}</th>{% endfor %}
+            <th scope="col">{{ self.tr("ana-coverage") }}</th>
+            <th scope="col">{{ self.tr("ana-frontier") }}</th>
+            <th scope="col">{{ self.tr("ana-fetched") }}</th>
+            <th scope="col">{{ self.tr("report-field-metric-revision") }}</th>
+          </tr></thead>
+          <tbody>
+          {% for line in card.lines %}
+            {% match line %}
+            {% when Line::Data(row) %}
+            <tr>
+              <th scope="row"><time>{{ row.bucket }}</time></th>
+              {% for value in row.cells %}<td>{{ value }}</td>{% endfor %}
+              <td>{{ row.coverage }}</td>
+              <td>{% if let Some(at) = row.watermark %}{{ at }}{% else %}{{ self.tr("ana-no-data") }}{% endif %}</td>
+              <td>{{ row.observed }}</td>
+              <td>{{ row.revision }}</td>
+            </tr>
+            {% when Line::Gap { from, to } %}
+            <tr data-gap>
+              <th scope="row"><time>{{ from }}</time>{% if from != to %} – <time>{{ to }}</time>{% endif %}</th>
+              <td colspan="{{ self.columns(card.form).len() + 4 }}">{{ self.tr("ana-gap") }}</td>
+            </tr>
+            {% endmatch %}
+          {% endfor %}
+          </tbody>
+        </table>
+        </div>
+      </details>
+      {% endif %}
+    </section>
+  {% endfor %}
+    <section class="op-panel op-stack staff-charts__card" data-form="kills_by_creature">
+      <h2>{{ self.tr("ana-form-kills-by-creature") }}</h2>
+      <p>{{ self.tr("ana-note-kills-by-creature") }}</p>
+    </section>
+  </div>
+  {% else %}
+  <p class="op-panel">{{ self.tr("ana-no-worlds") }}</p>
+  {% endif %}
+</main>
+</body>
+</html>

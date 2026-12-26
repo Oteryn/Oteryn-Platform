@@ -64,6 +64,41 @@
     </form>
     {% endif %}
   </section>
+  {% if transitions %}
+  <section class="op-card op-stack">
+    <h2>{{ self.t("host-transition-title") }}</h2>
+    <p>{{ self.t("host-transition-note") }}</p>
+    {% if let Some(shown) = preview %}
+    <dl>
+      <dt>{{ self.t("host-history-action") }}</dt><dd>{{ shown.verb }}</dd>
+      <dt>{{ self.t("host-preview-world") }}</dt>
+      <dd>{% if let Some(world) = shown.world %}<code>{{ world }}</code>{% else %}{{ self.t("host-preview-no-world") }}{% endif %}</dd>
+      <dt>{{ self.t("host-preview-sessions") }}</dt><dd>{{ shown.sessions }}</dd>
+      <dt>{{ self.t("host-preview-revision") }}</dt><dd><code>{{ shown.revision }}</code></dd>
+      <dt>{{ self.t("host-preview-digest") }}</dt><dd><code>{{ shown.digest }}</code></dd>
+      <dt>{{ self.t("host-preview-ends") }}</dt><dd>{{ shown.ends }}</dd>
+      <dt>{{ self.t("host-history-requester") }}</dt><dd>{{ shown.requester }}</dd>
+      <dt>{{ self.t("host-reason") }}</dt><dd>{{ shown.reason }}</dd>
+    </dl>
+    {% if !stepped_up %}
+    <p>{{ self.t("host-step-up-required") }}</p>
+    {% else if shown.own %}
+    <form method="post" action="/{{ lang }}/admin/console/host" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="verb" value="execute">
+      <input type="hidden" name="preview_id" value="{{ shown.id }}">
+      <input type="hidden" name="preview_digest" value="{{ shown.digest }}">
+      <label>{{ self.t("host-confirmation") }} <code>{{ node_id }}</code>
+        <input class="op-input" name="confirmation" autocomplete="off" required>
+      </label>
+      <button class="op-button"{% if open || unresolved %} disabled{% endif %}>{{ shown.verb }}</button>
+    </form>
+    {% endif %}
+    {% else %}
+    <p role="status">{{ self.t("host-transition-no-receipt") }}</p>
+    {% endif %}
+  </section>
+  {% endif %}
   <section class="op-card op-stack">
     <h2>{{ self.t("host-history") }}</h2>
     {% if history.is_empty() %}

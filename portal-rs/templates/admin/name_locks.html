@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.t("name-lock-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav><a href="/admin?lang={{ lang }}">{{ self.t("commands-staff") }}</a></nav>
+  <h1>{{ self.t("name-lock-title") }}</h1>
+  <p role="note"><strong>{{ self.t("name-lock-not-enforced") }}</strong></p>
+  {% if may_change %}
+  <section class="op-card op-stack">
+    <h2>{{ self.t("name-lock-new") }}</h2>
+    {% if stepped_up %}
+    <form method="post" action="/{{ lang }}/admin/console/name-locks" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="action" value="issue">
+      <label>{{ self.t("name-lock-character") }}
+        <input class="op-input" name="character" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="name-lock-character-help" required>
+      </label>
+      <p id="name-lock-character-help">{{ self.t("name-lock-character-help") }}</p>
+      <label>{{ self.t("name-lock-days") }}
+        <input class="op-input" type="number" name="days" min="1" max="{{ max_days }}">
+      </label>
+      <label>{{ self.t("name-lock-reason") }}
+        <select class="op-input" name="reason" required>
+          {% for (code, label) in lock_reasons %}<option value="{{ code }}">{{ label }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>{{ self.t("name-lock-note") }}
+        <input class="op-input" name="note" maxlength="{{ max_note }}" required>
+      </label>
+      <button class="op-button">{{ self.t("name-lock-issue") }}</button>
+    </form>
+    {% else %}
+    <p>{{ self.t("name-lock-step-up-required") }}</p>
+    <form method="post" action="/{{ lang }}/admin/console/name-locks/step-up" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label>{{ self.t("name-lock-step-up-code") }}
+        <input class="op-input" name="code" inputmode="numeric" autocomplete="one-time-code" required>
+      </label>
+      <button class="op-button">{{ self.t("name-lock-step-up-confirm") }}</button>
+    </form>
+    {% endif %}
+  </section>
+  {% endif %}
+  <section class="op-stack">
+    <h2>{{ self.t("name-lock-list") }}</h2>
+    {% if rows.is_empty() %}<p>{{ self.t("name-lock-empty") }}</p>{% endif %}
+    {% for row in rows %}
+    <article class="op-card op-stack">
+      <h3>{{ row.name }}</h3>
+      <dl>
+        <dt>{{ self.t("name-lock-state") }}</dt><dd>{{ row.state }}</dd>
+        <dt>{{ self.t("name-lock-until") }}</dt><dd>{{ row.until }}</dd>
+        <dt>{{ self.t("name-lock-decided") }}</dt><dd>{{ row.decided }}</dd>
+        <dt>{{ self.t("name-lock-reason") }}</dt><dd>{{ row.reason }}</dd>
+        {% if !row.note.is_empty() %}<dt>{{ self.t("name-lock-note") }}</dt><dd>{{ row.note }}</dd>{% endif %}
+        <dt>{{ self.t("name-lock-staff") }}</dt><dd>{{ row.staff }}</dd>
+        <dt>{{ self.t("name-lock-character-id") }}</dt><dd><code>{{ row.character }}</code></dd>
+        <dt>{{ self.t("name-lock-id") }}</dt><dd><code>{{ row.id }}</code> · {{ row.revision }}</dd>
+      </dl>
+      {% if may_change && stepped_up && row.running %}
+      <details>
+        <summary>{{ self.t("name-lock-lift") }}</summary>
+        <form method="post" action="/{{ lang }}/admin/console/name-locks" class="op-stack">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <input type="hidden" name="action" value="lift">
+          <input type="hidden" name="lock" value="{{ row.id }}">
+          <input type="hidden" name="revision" value="{{ row.revision }}">
+          <label>{{ self.t("name-lock-reason") }}
+            <select class="op-input" name="reason" required>
+              {% for (code, label) in lift_reasons %}<option value="{{ code }}">{{ label }}</option>{% endfor %}
+            </select>
+          </label>
+          <label>{{ self.t("name-lock-note") }}
+            <input class="op-input" name="note" maxlength="{{ max_note }}" required>
+          </label>
+          <button class="op-button">{{ self.t("name-lock-lift") }}</button>
+        </form>
+      </details>
+      {% endif %}
+    </article>
+    {% endfor %}
+    {% if let Some(before) = next %}
+    <a href="/{{ lang }}/admin/console/name-locks?before={{ before }}">{{ self.t("name-lock-older") }}</a>
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

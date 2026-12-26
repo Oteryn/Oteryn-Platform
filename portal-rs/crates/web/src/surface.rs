@@ -445,6 +445,7 @@ async fn policy(mut request: Request, next: Next) -> Response {
         && !matches!(
             path.as_str(),
             oteryn_gameauth::locator::PATH
+                | oteryn_gameauth::event_instances::PATH
                 | "/internal/v1/game-auth/native-runtime-status"
                 | "/internal/v1/game-auth/native-scope-assignments"
                 | "/internal/v1/game-auth/native-scope-revocations"
@@ -748,6 +749,7 @@ mod tests {
         let config = |key: &str| {
             Some(match key {
                 "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED"
+                | oteryn_gameauth::event_instances::ENABLED
                 | "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED" => "true",
                 "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => {
                     r#"{"node":["01934f10-7c02-7001-805b-3b1122334401/01934f10-7c02-7001-805b-3b1122334402"]}"#
@@ -766,6 +768,7 @@ mod tests {
 
         for (path, peer) in [
             ("/internal/v1/game-auth/native-runtime-status", "node"),
+            (oteryn_gameauth::event_instances::PATH, "node"),
             (
                 "/internal/v1/game-auth/native-scope-assignments",
                 "authority",

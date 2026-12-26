@@ -8,6 +8,8 @@ use oteryn_internal_api::{guard::Identity, identity_config};
 use std::{io::Read, path::Path, sync::Arc};
 
 pub const ENABLED: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED";
+/// Also allows `stop` and `restart`; off unless exactly `true`.
+pub const TRANSITIONS_ENABLED: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_TRANSITIONS_ENABLED";
 pub const HOST_ID: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_HOST_ID";
 pub const NODE_ID: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_NODE_ID";
 pub const RELAY_SAN: &str = "OTERYN_ADMIN_HOST_LIFECYCLE_RELAY_SAN";
@@ -25,6 +27,7 @@ const ADMIN_SIGNER_KEY_FILE: &str = "PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE";
 
 /// Validated settings. The ops key is used for host commands only.
 pub struct Settings {
+    pub transitions: bool,
     pub host_id: String,
     pub node_id: String,
     pub relay: Identity,
@@ -38,6 +41,7 @@ pub struct Settings {
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
+            .field("transitions", &self.transitions)
             .field("host_id", &self.host_id)
             .field("node_id", &self.node_id)
             .finish_non_exhaustive()
@@ -128,6 +132,7 @@ impl Settings {
             .filter(|key| !key.is_weak() && *key != ops_key.verifying_key())
             .ok_or("receipt_key")?;
         Ok(Self {
+            transitions: lookup(TRANSITIONS_ENABLED).as_deref() == Some("true"),
             host_id: id(HOST_ID, "host_id")?,
             node_id: id(NODE_ID, "node_id")?,
             relay,

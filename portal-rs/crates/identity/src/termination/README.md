@@ -127,3 +127,43 @@ as the function owner before disposal. Pass one to 100 IDs. The function
 returns the number of unaccepted invites that predate finalization and match a
 disposal address digest. After disposal, use the existing
 `platform_erase_legacy_staff_invites` function with independently verified IDs.
+
+Retention archive
+-----------------
+
+The worker removes three kinds of old data and stores an encrypted copy of each
+row first, in the same transaction:
+
+| Data | Removed | When |
+| --- | --- | --- |
+| `account_email_change_mail` | the row | 90 days after the address change was cancelled, reverted or could no longer be rolled back |
+| `account_email_changes` | old, new and previous backup address | the same, and no referral invitation refers to the addresses |
+| `player_reports` linked to a sanction or sanction review | evidence text and staff notes | 12 months after the case closed or its appeal was decided, with no active sanction or open appeal |
+
+A sanction without an end date counts as active until it is revoked, so its
+evidence stays. Rows linked to an already disposed account also stay.
+
+Settings, read by the worker:
+
+- `OTERYN_RETENTION_ARCHIVE_ENABLED=true` registers the hourly job. The default is off.
+- `OTERYN_RETENTION_ARCHIVE_KEY` is 32 random bytes as 64 hexadecimal digits.
+  Without a valid key nothing is removed and the job reports an error. Keep the
+  key as long as copies exist. A copy can only be read with the key that wrote it.
+
+Copies are purged after 90 days (`ARCHIVE_DAYS`) while the job is enabled, even
+if the key is missing. Turning the flag off also stops this purge. Account
+disposal always removes every copy that concerns the account.
+
+An operator can list the copies for an account and restore one. The commands
+need the database address and, for a restore, the key. The actor needs
+`admin.access` and `audit.view`, plus `admin.roles.manage` to restore.
+
+    oteryn-portal retention-archive list --actor <uuid> <account-id>
+    oteryn-portal retention-archive restore --actor <uuid> <archive-id>
+
+Listing never shows content. A restore is refused if the source data exists,
+and it is recorded in the audit log. The copy then stays for another 90 days,
+and the cleanup leaves the restored row alone during that time.
+
+Payment, wallet and ledger records are not covered. They are kept for five
+years, pending confirmation by an accountant.

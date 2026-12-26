@@ -2,6 +2,7 @@
 
 pub mod admission;
 pub mod devices;
+pub mod event_instances;
 pub mod evidence;
 pub mod locator;
 pub mod refusal_log;

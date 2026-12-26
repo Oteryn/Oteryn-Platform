@@ -7269,6 +7269,179 @@ async fn postgres_namelock_commit_and_reopen_preserve_newer_decision() {
     db.close().await;
 }
 
+type Revision = (Uuid, i64, String, i32, Option<i64>, bool);
+
+/// The Platform revisions in stream order; the last member says whether staff decided.
+async fn revisions(pool: &PgPool) -> Vec<Revision> {
+    sqlx::query_as(
+        "SELECT stream_id,decision_revision,state,reason_code,expires_at_ms,decided_by IS NOT NULL
+         FROM character_name_lock_revisions ORDER BY position",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn platform_lock(owner: &LockedOwner, name: &str, days: Option<i32>) -> Result<Uuid, Error> {
+    let mut tx = owner.services.pool.begin().await?;
+    let by = namelock::DecidedBy {
+        account: owner.actor,
+        note: "case 41",
+    };
+    let stream =
+        namelock::issue(&mut tx, (owner.character, name), "OFFENSIVE_NAME", days, by).await?;
+    tx.commit().await?;
+    Ok(stream)
+}
+
+async fn platform_lift(owner: &LockedOwner, stream: Uuid, revision: i64) -> Result<Uuid, Error> {
+    let mut tx = owner.services.pool.begin().await?;
+    let by = namelock::DecidedBy {
+        account: owner.actor,
+        note: "case 42",
+    };
+    let character = namelock::lift(&mut tx, (stream, revision), "DECIDED_BY_MISTAKE", by).await?;
+    tx.commit().await?;
+    Ok(character)
+}
+
+#[tokio::test]
+async fn postgres_platform_name_lock_is_issued_and_lifted_once() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    // The lock another system decided is neither published nor in the way.
+    let owner = LockedOwner::new(&db).await;
+    assert!(revisions(&db.pool).await.is_empty());
+    let (a, b) = tokio::join!(
+        platform_lock(&owner, "Aldric", Some(7)),
+        platform_lock(&owner, "Aldric", None)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let stream = a.or(b).unwrap();
+    assert!(matches!(
+        platform_lift(&owner, owner.stream, 1).await,
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        platform_lift(&owner, stream, 2).await,
+        Err(Error::Conflict)
+    ));
+    let (a, b) = tokio::join!(
+        platform_lift(&owner, stream, 1),
+        platform_lift(&owner, stream, 1)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(a.or(b).unwrap(), owner.character);
+    let rows = revisions(&db.pool).await;
+    let [issued, lifted] = rows.as_slice() else {
+        panic!("two revisions expected: {rows:?}");
+    };
+    assert_eq!(
+        (issued.0, issued.1, issued.2.as_str(), issued.3),
+        (stream, 1, "ACTIVE", 1)
+    );
+    assert_eq!(
+        (lifted.0, lifted.1, lifted.2.as_str(), lifted.3),
+        (stream, 2, "LIFTED", 5)
+    );
+    assert_eq!(issued.4, lifted.4, "a lift keeps the end of the lock");
+    // A lifted stream is closed, and a new decision is a new stream.
+    assert!(platform_lift(&owner, stream, 2).await.is_err());
+    assert_ne!(platform_lock(&owner, "Aldric", None).await.unwrap(), stream);
+    assert!(
+        sqlx::query("DELETE FROM character_name_lock_revisions")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_platform_name_lock_refuses_an_unknown_reason_and_rolls_back() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let owner = LockedOwner::new(&db).await;
+    let by = namelock::DecidedBy {
+        account: owner.actor,
+        note: "case 41",
+    };
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(matches!(
+        namelock::issue(&mut tx, (owner.character, "Aldric"), "OTHER", None, by).await,
+        Err(Error::BadInput)
+    ));
+    namelock::issue(&mut tx, (owner.character, "Aldric"), "NAME_RULE", None, by)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(revisions(&db.pool).await.is_empty());
+    let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM character_namelocks")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(locks, 1);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_committed_rename_publishes_lifted_platform_locks() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let owner = LockedOwner::new(&db).await;
+    let command = owner.issue("Aldric Vale").await.unwrap();
+    let old = platform_lock(&owner, "Aldric", Some(7)).await.unwrap();
+    owner
+        .services
+        .receive(receipt(&command, true, 3).as_bytes())
+        .await
+        .unwrap();
+    let rows = revisions(&db.pool).await;
+    let [issued, lifted] = rows.as_slice() else {
+        panic!("two revisions expected: {rows:?}");
+    };
+    assert_eq!(
+        *lifted,
+        (old, 2, "LIFTED".into(), 6, issued.4, false),
+        "the rename itself is the decision"
+    );
+    // The same receipt again publishes nothing.
+    owner
+        .services
+        .receive(receipt(&command, true, 3).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(revisions(&db.pool).await.len(), 2);
+
+    // A lock already decided for the new name survives that rename.
+    let new = platform_lock(&owner, "Aldric Vale", None).await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    namelock::renamed(&mut tx, owner.character, "ALDRIC VALE")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let rows = revisions(&db.pool).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2], (new, 1, "ACTIVE".into(), 1, None, true));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_rejected_rename_keeps_the_platform_lock() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let owner = LockedOwner::new(&db).await;
+    let command = owner.issue("Aldric Vale").await.unwrap();
+    platform_lock(&owner, "Aldric", None).await.unwrap();
+    owner
+        .services
+        .receive(receipt(&command, false, 3).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(revisions(&db.pool).await.len(), 1);
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_namelock_owner_pages_and_stale_quote() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

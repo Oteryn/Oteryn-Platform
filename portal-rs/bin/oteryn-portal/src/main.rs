@@ -173,6 +173,9 @@ async fn main() -> ExitCode {
     if arg.as_deref() == Some("closure-reconcile") {
         return closure_reconcile_cli::main().await;
     }
+    if arg.as_deref() == Some("retention-archive") {
+        return retention_archive_cli::main().await;
+    }
     if std::env::args().nth(1).as_deref() == Some("commerce-refunds-reconcile") {
         return refund_reconcile_cli::main().await;
     }
@@ -451,6 +454,8 @@ async fn run_configured(
                     .merge(analytics)
                     .merge(oteryn_admin::control_http::configured_router(db.clone())?)
                     .merge(oteryn_admin::host_lifecycle::configured_router(db.clone())?)
+                    .merge(oteryn_admin::ip_bans::configured_router(db.clone())?)
+                    .merge(oteryn_admin::name_locks::configured_router(db.clone())?)
                     .merge(oteryn_admin::operations::configured_router(db.clone())?)
                     .merge(oteryn_admin::console::access::configured_router(
                         db.clone(),
@@ -1511,6 +1516,7 @@ mod code_routes;
 mod game_route_cli;
 mod puzzles_cli;
 mod refund_reconcile_cli;
+mod retention_archive_cli;
 
 #[cfg(test)]
 mod browser_configuration_tests {

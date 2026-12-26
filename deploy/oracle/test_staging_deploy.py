@@ -1808,7 +1808,7 @@ class StagingDeploy(unittest.TestCase):
             staging.HOST_OPS_NOT_AFTER: '4102444800',
             staging.HOST_RECEIPT_KEY: self.control_agent()['result_key']['public_key'],
             staging.HOST_RECEIPT_KEY_ID: 'host-receipt-1', staging.HOST_RECEIPT_NOT_BEFORE: '1',
-            staging.HOST_RECEIPT_NOT_AFTER: '4102444800',
+            staging.HOST_RECEIPT_NOT_AFTER: '4102444800', staging.HOST_TRANSITIONS: 'true',
         }
 
     def test_host_lifecycle_reaches_only_the_staff_portal(self):
@@ -1829,6 +1829,16 @@ class StagingDeploy(unittest.TestCase):
                 self.assertNotIn('HOST_LIFECYCLE', json.dumps(service), name)
                 self.assertNotIn(target, [m['target'] for m in service.get('volumes', [])], name)
 
+    def test_host_lifecycle_transitions_are_optional(self):
+        staging = self.staging
+        values = self.host_lifecycle_values()
+        del values[staging.HOST_TRANSITIONS]
+        self.configure_control(values)
+        services = json.loads((self.root / staging.CHARACTER_COMPOSE).read_text())['services']
+        environment = services['portal-public']['environment']
+        self.assertEqual(environment[staging.HOST_ENABLED], 'true')
+        self.assertNotIn(staging.HOST_TRANSITIONS, environment)
+
     def test_host_lifecycle_is_off_by_default(self):
         staging = self.staging
         values = self.host_lifecycle_values()
@@ -1843,9 +1853,10 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         base = self.host_lifecycle_values()
         cases = [({key: None}, 'missing') for key in (*staging.HOST_LIFECYCLE_KEYS, staging.CHARACTER_TLS_BIND)
-                 if key != staging.HOST_ENABLED]
+                 if key not in (staging.HOST_ENABLED, staging.HOST_TRANSITIONS)]
         cases += [
             ({staging.HOST_ENABLED: 'TRUE'}, 'must be true or false'),
+            ({staging.HOST_TRANSITIONS: 'yes'}, 'TRANSITIONS_ENABLED must be true or false'),
             ({staging.HOST_RELAY: '*.fixture.invalid'}, 'one DNS name'),
             ({staging.HOST_RELAY: 'LCFA.fixture.invalid'}, 'repeats an identity'),
             ({staging.HOST_RELAY: json.loads(base[staging.ADMIN_AGENTS])[0]['identity']['san']},

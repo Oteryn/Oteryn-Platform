@@ -1,0 +1,44 @@
+{
+  "envelope": {
+    "action": {
+      "arguments": {
+        "drain_receipt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "verb": "stop"
+    },
+    "command_id": "test-stop",
+    "contract": "oteryn.admin-host-lifecycle.v1",
+    "controls": {
+      "approvals": [
+        {
+          "admin_id": "admin-a",
+          "approval_id": "one",
+          "approved_at": 1699999999
+        },
+        {
+          "admin_id": "admin-a",
+          "approval_id": "two",
+          "approved_at": 1699999999
+        }
+      ],
+      "preview_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "test-only fixture",
+      "requester": "admin-a",
+      "step_up_at": 1699999999,
+      "target_confirmation": "node-test"
+    },
+    "delegation": null,
+    "dry_run": false,
+    "environment": "production",
+    "expires_at": 1700000120,
+    "host_id": "host-test",
+    "node_id": "node-test",
+    "not_before": 1700000000,
+    "seq": 8,
+    "signature": "4CQ6nY9hMskgtemXDlAcXKuHNznbdhfQUMTEQUmsEfKozA6cw2ynHbhy86CHp5RQqGo9weGylCyvaxFY9CaeDA",
+    "signer_key_id": "test-ops"
+  },
+  "expected": "control-missing",
+  "last_seq": 7,
+  "now": 1700000000
+}

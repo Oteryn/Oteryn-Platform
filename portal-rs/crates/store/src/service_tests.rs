@@ -1550,6 +1550,29 @@ async fn orders_and_intents_keep_the_kind_they_were_sold_under() {
         item("store:slot", "permanent-prey-slot"),
         item(HIRELING, HIRELING),
         item("store:hireling:25438", "store:hireling:25438"),
+        item(
+            "store:blessings:all-regular-1",
+            "store:blessings:all-regular-1",
+        ),
+        item(
+            "store:blessings:all-regular-5",
+            "store:blessings:all-regular-5",
+        ),
+        item(
+            "store:blessings:twist-of-fate-5",
+            "store:blessings:twist-of-fate-5",
+        ),
+        item("store:death-redemption", "store:death-redemption"),
+        item("store:temple-teleport", "store:temple-teleport"),
+        item(
+            "store:permanent-weekly-task-expansion",
+            "store:permanent-weekly-task-expansion",
+        ),
+        item(
+            "store:instant-reward-access-30",
+            "store:instant-reward-access-30",
+        ),
+        item("store:main-character-change", "store:main-character-change"),
         offer(
             BLESSING,
             "blessing",

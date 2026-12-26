@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HouseOccupancyParams",
+  "type": "object",
+  "properties": {
+    "from": {
+      "type": "string"
+    },
+    "grain": {
+      "$ref": "#/$defs/HouseGrain"
+    },
+    "params": {
+      "$ref": "#/$defs/HouseOccupancyFilters"
+    },
+    "query_id": {
+      "$ref": "#/$defs/HouseOccupancyId"
+    },
+    "to": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "query_id",
+    "params",
+    "from",
+    "to",
+    "grain"
+  ],
+  "$defs": {
+    "HouseGrain": {
+      "type": "string",
+      "enum": [
+        "day"
+      ]
+    },
+    "HouseOccupancyFilters": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "HouseOccupancyId": {
+      "type": "string",
+      "enum": [
+        "house_occupancy"
+      ]
+    }
+  }
+}

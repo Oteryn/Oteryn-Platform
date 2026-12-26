@@ -5442,5 +5442,43 @@
     "method": "POST",
     "status": 404,
     "reason": "The integrity review mutation is unmounted without OTERYN_ADMIN_INTEGRITY_FLAGS."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/analytics/overview",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "Authorized Game console view",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      },
+      {
+        "actor": "staff",
+        "method": "POST",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/analytics/overview.css",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "Authorized Game console view",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
   }
 ]

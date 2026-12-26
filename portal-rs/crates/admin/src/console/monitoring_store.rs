@@ -28,18 +28,27 @@ impl StoredChannel {
         self
     }
 
-    pub(super) fn phase2_agent_ready(&self, agent: &control::Agent, operation: &str) -> bool {
+    pub(super) fn phase2_agent_ready(
+        &self,
+        agent: &control::Agent,
+        operation: &str,
+        version: i32,
+    ) -> bool {
         agent.connected
             && agent.advertised_operations.iter().any(|entry| {
                 entry.operation == operation
-                    && entry.operation_version == 1
+                    && entry.operation_version == version
                     && entry.kind == control::Kind::Query
             })
             && self.has_result_authority(agent)
     }
 
-    async fn phase2_agents(&self, operation: &str) -> Result<Vec<control::Agent>, Error> {
-        if !self.phase2_enabled(operation) || self.signer.is_none() {
+    async fn phase2_agents(
+        &self,
+        operation: &str,
+        version: i32,
+    ) -> Result<Vec<control::Agent>, Error> {
+        if self.store.phase2_query(operation, version).is_none() || self.signer.is_none() {
             return Ok(vec![]);
         }
         self.store
@@ -52,17 +61,26 @@ impl StoredChannel {
         &self,
         operation: &str,
     ) -> Result<Vec<control::Target>, Error> {
-        let agents = self.phase2_agents(operation).await?;
+        self.phase2_targets_at(operation, control::catalog::PHASE2_VERSION)
+            .await
+    }
+
+    pub(in crate::console) async fn phase2_targets_at(
+        &self,
+        operation: &str,
+        version: i32,
+    ) -> Result<Vec<control::Target>, Error> {
+        let agents = self.phase2_agents(operation, version).await?;
         let mut targets = Vec::new();
         if operation == "ops.alerts.list"
             && control::catalog::global_alerts_owner(&agents, operation, control::Kind::Query)
-                .is_some_and(|owner| self.phase2_agent_ready(owner, operation))
+                .is_some_and(|owner| self.phase2_agent_ready(owner, operation, version))
         {
             targets.push(control::Target::default());
         }
         for agent in agents
             .into_iter()
-            .filter(|agent| self.phase2_agent_ready(agent, operation))
+            .filter(|agent| self.phase2_agent_ready(agent, operation, version))
         {
             targets.extend(agent.served_worlds.into_iter().map(|id| control::Target {
                 world_id: Some(id),
@@ -79,12 +97,13 @@ impl StoredChannel {
     async fn phase2_owner(
         &self,
         operation: &str,
+        version: i32,
         target: &control::Target,
     ) -> Result<control::Agent, Error> {
         if control::catalog::global_alerts(operation, target) {
-            let agents = self.phase2_agents(operation).await?;
+            let agents = self.phase2_agents(operation, version).await?;
             return control::catalog::global_alerts_owner(&agents, operation, control::Kind::Query)
-                .filter(|owner| self.phase2_agent_ready(owner, operation))
+                .filter(|owner| self.phase2_agent_ready(owner, operation, version))
                 .cloned()
                 .ok_or(Error::Unavailable);
         }
@@ -100,10 +119,10 @@ impl StoredChannel {
             return Err(Error::Invalid);
         }
         let mut owners = self
-            .phase2_agents(operation)
+            .phase2_agents(operation, version)
             .await?
             .into_iter()
-            .filter(|agent| self.phase2_agent_ready(agent, operation))
+            .filter(|agent| self.phase2_agent_ready(agent, operation, version))
             .filter(|agent| agent.serves(target));
         let owner = owners.next().ok_or(Error::Unavailable)?;
         if owners.next().is_some() {
@@ -136,17 +155,18 @@ impl StoredChannel {
         if !control::commands::panel_operation_supported(operation) {
             return Err(Error::Unavailable);
         }
+        let version = control::result_schema::request_version(operation, &params);
         let definition = self
             .store
-            .phase2_query(operation, 1)
+            .phase2_query(operation, version)
             .ok_or(Error::Unavailable)?;
-        if !self.store.valid_phase2_query(operation, 1, &params) {
+        if !self.store.valid_phase2_query(operation, version, &params) {
             return Err(Error::Invalid);
         }
         let risk = if operation == "analytics.query" {
-            control::catalog::ECONOMY_QUERIES
-                .iter()
-                .find(|query| params["query_id"].as_str() == Some(query.id))
+            params["query_id"]
+                .as_str()
+                .and_then(control::catalog::analytics_query)
                 .ok_or(Error::Invalid)?
                 .minimum
         } else {
@@ -157,7 +177,7 @@ impl StoredChannel {
             signer::RiskClass::R1 => control::RiskClass::R1,
             _ => return Err(Error::Denied),
         };
-        let owner = self.phase2_owner(operation, &target).await?;
+        let owner = self.phase2_owner(operation, version, &target).await?;
         self.submit_query(
             actor,
             session,
@@ -201,7 +221,9 @@ impl StoredChannel {
         else {
             return Ok(None);
         };
-        let owner = self.phase2_owner(operation, &request.target.0).await?;
+        let owner = self
+            .phase2_owner(operation, request.operation_version, &request.target.0)
+            .await?;
         let request = self
             .authorized_request(
                 actor,
@@ -239,7 +261,9 @@ impl StoredChannel {
         else {
             return Ok(Phase2Result::Unavailable);
         };
-        let owner = self.phase2_owner(operation, &request.target.0).await?;
+        let owner = self
+            .phase2_owner(operation, request.operation_version, &request.target.0)
+            .await?;
         let Some(request) = self
             .authorized_request(
                 actor,

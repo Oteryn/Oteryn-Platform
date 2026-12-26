@@ -7,6 +7,7 @@ pub mod http;
 #[path = "premium_profile_b.rs"]
 pub mod profile_b;
 pub mod repository;
+pub mod scroll_grants;
 #[path = "premium_wire.rs"]
 pub mod wire;
 

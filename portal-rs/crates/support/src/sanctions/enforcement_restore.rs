@@ -20,6 +20,20 @@ pub(crate) async fn lock_restore(
 /// means that a restore notice is still being reconciled.
 pub async fn lock_expiry_publication(tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
     lock_restore(tx, false).await?;
+    let ip_bans: bool = sqlx::query_scalar(
+        "SELECT to_regclass('ip_ban_outstanding_restore_operations') IS NOT NULL",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if ip_bans
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM ip_ban_outstanding_restore_operations)",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    {
+        return Ok(false);
+    }
     // Character receipt reconciliation can set acknowledged_at while other
     // restore participants still have open work.
     Ok(sqlx::query_scalar(

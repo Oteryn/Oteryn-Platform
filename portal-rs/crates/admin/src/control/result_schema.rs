@@ -1,6 +1,7 @@
 //! ADM-01 receipts selected by the stored operation and version.
 use super::catalog::{
-    ECONOMY_QUERIES, GAME_OPERATIONS, GPO_OPERATIONS, GameOperation, STAFF_OPERATIONS,
+    GAME_OPERATIONS, GPO_OPERATIONS, GameOperation, PHASE2_VERSION, STAFF_OPERATIONS,
+    analytics_queries, analytics_query,
 };
 use super::{signer, store};
 use serde_json::{Value, json};
@@ -52,8 +53,7 @@ fn operation_schemas(
         .chain(GPO_OPERATIONS)
         .map(|op| ((op.name, None), operation_schema(op), ""))
         .chain(
-            ECONOMY_QUERIES
-                .iter()
+            analytics_queries()
                 .map(|query| (("analytics.query", Some(query.id)), named_schema(query), "")),
         )
         .chain(
@@ -82,7 +82,7 @@ pub(super) fn has_phase2_schemas(operation: &str) -> bool {
     };
     has_pair(None)
         && (operation != "analytics.query"
-            || ECONOMY_QUERIES.iter().all(|query| has_pair(Some(query.id))))
+            || analytics_queries().all(|query| has_pair(Some(query.id))))
 }
 
 pub(super) fn query_form<'a>(operation: &str, params: &'a Value) -> Option<&'a str> {
@@ -91,17 +91,34 @@ pub(super) fn query_form<'a>(operation: &str, params: &'a Value) -> Option<&'a s
         .flatten()
 }
 
+/// The wire version of a request: a named analytics form fixes its own.
+pub(crate) fn request_version(operation: &str, params: &Value) -> i32 {
+    query_form(operation, params)
+        .and_then(analytics_query)
+        .map_or(PHASE2_VERSION, |query| query.version)
+}
+
 pub(crate) fn valid_phase2_params(operation: &str, params: &Value) -> bool {
+    valid_versioned_params(operation, PHASE2_VERSION, params)
+}
+
+/// A named form is valid at its own version alone, in both directions.
+pub(crate) fn valid_versioned_params(operation: &str, version: i32, params: &Value) -> bool {
     let form = query_form(operation, params);
+    if form.is_some() && request_version(operation, params) != version {
+        return false;
+    }
     (operation != "analytics.query" || form.is_some())
         && (operation != "player.kick"
             || params["expected_session_generation"]
                 .as_str()
                 .is_some_and(|generation| generation.parse::<u64>().is_ok()))
         && PARAMS.as_ref().is_some_and(|schemas| {
-            schemas
-                .get(&(operation, None))
-                .is_some_and(|schema| schema.is_valid(params))
+            // The unnamed schema lists version 1. A later version has only its named form.
+            (form.is_some() && version != PHASE2_VERSION
+                || schemas
+                    .get(&(operation, None))
+                    .is_some_and(|schema| schema.is_valid(params)))
                 && schemas
                     .get(&(operation, form))
                     .is_some_and(|schema| schema.is_valid(params))
@@ -145,7 +162,10 @@ pub(super) fn valid_payload(
     query_id: Option<&str>,
     payload: &Value,
 ) -> bool {
-    version == 1
+    let served = query_id
+        .and_then(analytics_query)
+        .map_or(PHASE2_VERSION, |query| query.version);
+    version == served
         && V1
             .as_ref()
             .and_then(|schemas| schemas.get(&(operation, query_id)))
@@ -886,3 +906,7 @@ fn adm2_analytics_filter_instants_accept_equivalent_offsets() -> Result<(), serd
     assert!(!analytics_filters_match(params, &result));
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "analytics_forms_tests.rs"]
+mod analytics_forms_tests;

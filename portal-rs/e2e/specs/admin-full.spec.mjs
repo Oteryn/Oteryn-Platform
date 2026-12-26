@@ -219,6 +219,8 @@ for (const key of [...platformRoles, ...gameRoles]) {
       [`/admin/roles?lang=${lang}`, managesRoles],
       ['/admin/players', has('support.tickets.manage')],
       [`/${lang}/admin/console/host`, has('admin.host.lifecycle')],
+      [`/${lang}/admin/console/ip-bans`, has('game.sanction.read')],
+      [`/${lang}/admin/console/name-locks`, has('game.sanction.read')],
       [`/admin/${lang}/bazaar`, has('marketplace.manage')],
       [`/admin/store-catalog?lang=${lang}`, has('store.catalog.import')],
       [`/admin/store-activation?lang=${lang}`, has('store.catalog.activate')],
@@ -253,6 +255,8 @@ for (const key of [...platformRoles, ...gameRoles]) {
       [`/admin/control/step-up?request_id=${stepUpRequest}`, true],
       ['/admin/players', ['platform_admin', 'support'].includes(key)],
       [`/${lang}/admin/console/host`, has('admin.host.lifecycle')],
+      [`/${lang}/admin/console/ip-bans`, has('game.sanction.read')],
+      [`/${lang}/admin/console/name-locks`, has('game.sanction.read')],
       ['/admin/support/tickets', has('support.tickets.manage')],
       ['/admin/moderation/reports', has('support.reports.manage') || has('support.reports.review')],
       ['/admin/moderation/enforcement', has('support.enforcement.manage')],
@@ -287,10 +291,12 @@ for (const key of [...platformRoles, ...gameRoles]) {
           if (has('game.ops.logs.read')) tabs.push(`/console/monitoring/logs?lang=${lang}`);
           if (has('game.ops.read')) tabs.push(`/console/monitoring/alerts?lang=${lang}`);
           if (has('game.analytics.read')) tabs.push(`/console/analytics/query-charts?lang=${lang}`);
+          if (has('game.analytics.read')) tabs.push(`/console/analytics/overview?lang=${lang}`);
           const report = has('game.analytics.read') ? 'gold_supply' : has('game.ops.read') ? 'metrics'
             : has('game.ops.logs.read') ? 'logs' : null;
           if (report) tabs.push(`/console/reports/${report}?lang=${lang}`);
           if (has('game.world.read')) tabs.push(`/console/worlds/daily?lang=${lang}`);
+          if (has('game.world.read')) tabs.push(`/console/worlds/events?lang=${lang}`);
           if (has('game.world.read') || has('game.node.read')) tabs.push(`/${lang}/admin/console/worlds`);
           if (has('admin.integrity.manage')) tabs.push(`/console/integrity?lang=${lang}`);
           if (has('game.analytics.player')) tabs.push(`/console/integrity/rules?lang=${lang}`);
@@ -515,8 +521,8 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
   const titles = polish ? ['Pulpit', 'Światy', 'Węzły i hosty', 'Baza danych'] : ['Dashboard', 'Worlds', 'Nodes and hosts', 'Database'];
   const reportsLabel = polish ? 'Analityka i monitoring' : 'Analytics and monitoring';
   const navLabels = polish
-    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', reportsLabel, 'Dane dzienne świata', 'Światy i węzły', 'Stan katalogów światów']
-    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', reportsLabel, 'World daily', 'Worlds and nodes', 'World directory status'];
+    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', reportsLabel, 'Dane dzienne świata', 'Aktywne wydarzenia', 'Światy i węzły', 'Stan katalogów światów']
+    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', reportsLabel, 'World daily', 'Active events', 'Worlds and nodes', 'World directory status'];
   const key = `console_${manager.id.replaceAll('-', '')}`;
   await staff.goto('/admin/roles');
   await roleAction(staff, 'create', {

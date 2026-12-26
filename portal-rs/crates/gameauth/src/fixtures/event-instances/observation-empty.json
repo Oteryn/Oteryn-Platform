@@ -1,0 +1,13 @@
+{
+  "contract_version": 1,
+  "operation": "ReportEventInstancesV1",
+  "world_id": "2a020304-0506-7008-800a-0b0c0d0e0f2a",
+  "channel_id": "2b020304-0506-7008-800a-0b0c0d0e0f2b",
+  "node_id": "01020304-0506-7008-800a-0b0c0d0e0f01",
+  "assignment_epoch": "1",
+  "scope_ownership_generation": "2",
+  "readiness_source_revision": "3",
+  "reset_epoch": "4",
+  "observed_at_ms": "1790000001000",
+  "active_instances": []
+}

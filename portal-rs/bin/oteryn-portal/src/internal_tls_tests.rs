@@ -988,3 +988,108 @@ async fn internal_drain_finishes_accepted_work_and_stops_listening() -> TestResu
     fixture.server.await?;
     Ok(())
 }
+
+/// The Game analytics wire over a real handshake: an accepted page, bad input and a
+/// peer of another purpose. It needs its own database, as its schema name is fixed.
+#[tokio::test]
+async fn postgres_analytics_ingest_answers_over_the_internal_listener() -> TestResult {
+    const SAN: &str = "game-admin-analytics";
+    const PATH: &str = "/internal/v1/admin-analytics/page";
+    const DAY: i64 = 86_400;
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    };
+    let root = sqlx::PgPool::connect(&url).await?;
+    let name = format!("analytics_tls_{}", oteryn_core::new_id().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.database(&name))
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+    sqlx::query(
+        "INSERT INTO admin_analytics.fence(authority,epoch,privacy_floor)
+         VALUES('test-game',1,'policy-1')",
+    )
+    .execute(&pool)
+    .await?;
+    let fixture = listener_with(
+        oteryn_admin::analytics::router(
+            pool.clone(),
+            oteryn_admin::analytics::Config {
+                ingest: true,
+                present: false,
+                authority: "test-game".into(),
+                privacy: "policy-1".into(),
+                requests_per_minute: 1200,
+                max_staging_bytes: 268_435_456,
+            },
+            Arc::new(IdentityMap::new(vec![Binding {
+                identity: Identity::san(SAN)?,
+                group: SAN.into(),
+            }])?),
+        ),
+        None,
+    )
+    .await?;
+    // The pinned page, moved to a finished day that is still retained. The wire
+    // form fixes the member order, so only the values change.
+    let today = i64::try_from(oteryn_admin::analytics::now())? / DAY * DAY;
+    let mut page = include_str!(
+        "../../../crates/admin/tests/fixtures/admin_analytics/valid/page-creature_kills_daily.json"
+    )
+    .trim_end()
+    .to_owned();
+    for (pinned, moved) in [
+        (
+            r#""bucket_start":"1793664000""#,
+            format!(r#""bucket_start":"{}""#, today - 2 * DAY),
+        ),
+        (
+            r#""bucket_end":"1793750400""#,
+            format!(r#""bucket_end":"{}""#, today - DAY),
+        ),
+        (
+            r#""source_observed_at":"1793836800""#,
+            format!(r#""source_observed_at":"{today}""#),
+        ),
+    ] {
+        assert!(page.contains(pinned), "{pinned}");
+        page = page.replace(pinned, &moved);
+    }
+    let (cert, key) = fixture
+        .ca
+        .issue(&[SAN], ExtendedKeyUsagePurpose::ClientAuth)?;
+    let (other, other_key) = fixture
+        .ca
+        .issue(&[PEER], ExtendedKeyUsagePurpose::ClientAuth)?;
+    let stored = "SELECT count(*) FROM admin_analytics.pages";
+    for (client, body, expected, pages) in [
+        ((&other, &other_key), page.as_str(), "401", 0_i64),
+        ((&cert, &key), "{}", "400", 0),
+        ((&cert, &key), page.as_str(), "200", 1),
+    ] {
+        let response = call(
+            &fixture,
+            Some((client.0, client.1)),
+            &post_request(PATH, body),
+        )
+        .await?;
+        assert_eq!(status(&response), Some(expected));
+        let count: i64 = sqlx::query_scalar(stored).fetch_one(&pool).await?;
+        assert_eq!(count, pages, "after {expected}");
+    }
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&root)
+    .await?;
+    root.close().await;
+    Ok(())
+}

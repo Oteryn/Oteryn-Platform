@@ -334,6 +334,15 @@
   },
   {
     "method": "POST",
+    "path": "/internal/v1/game-auth/native-event-instances",
+    "peer": "bootstrap-intents",
+    "status": 401,
+    "source": "crates/gameauth/src/event_instances.rs:441",
+    "authorizedPeer": "runtime-status",
+    "authorizedInvalidBodyStatus": 400
+  },
+  {
+    "method": "POST",
     "path": "/internal/v1/game-auth/native-runtime-status",
     "peer": "bootstrap-intents",
     "status": 401,
@@ -709,6 +718,60 @@
     "status": 503,
     "localLimit": "The standard private harness leaves the v2 coin wire disabled.",
     "limitSource": "crates/wallet/src/ledger.rs:3373"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v1/support/character-name-locks/stream/read",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/name_locks.rs:170",
+    "localLimit": "The standard private profile does not configure the name lock stream identity.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:738"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v1/products-entitlements/premium-scroll-grants",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/store/src/premium/scroll_grants.rs:248",
+    "localLimit": "The standard private profile does not configure the Premium scroll grant identity.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:645"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v2/support/enforcement-commands/commands/read",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/ip_bans.rs:537",
+    "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:733"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v2/support/enforcement-commands/reconcile/read",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/ip_bans.rs:538",
+    "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:733"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v2/support/enforcement-commands/results",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/ip_bans.rs:543",
+    "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:733"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v2/support/enforcement-commands/stream/read",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/ip_bans.rs:536",
+    "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:733"
   },
   {
     "method": "POST",

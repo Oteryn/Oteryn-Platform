@@ -238,8 +238,20 @@ impl Restore {
             {
                 return self.reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE).await;
             }
+            // The participant registered the notice above; that alone reopens IP bans.
+            // Their results cannot carry a generation beyond the signed range.
+            let ip_ban_count = ip_ban_reopened(&mut tx, notice.id).await?;
+            if ip_ban_count > 0
+                && (i64::try_from(generation).is_err()
+                    || self.enforcement.as_ref().is_some_and(|exchange| !exchange.ip_bans_available))
+            {
+                return self.reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE).await;
+            }
             sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING',updated_at=clock_timestamp() WHERE state='TERMINAL' AND id IN (SELECT operation_id FROM character_restore_reopens WHERE restore_event_id=$1)").bind(notice.id).execute(&mut *tx).await?;
-            let reopened = add_count(add_count(count, store_count)?, enforcement_count)?;
+            let reopened = add_count(
+                add_count(add_count(count, store_count)?, enforcement_count)?,
+                ip_ban_count,
+            )?;
             sqlx::query(
                 "UPDATE character_restore_notices SET reopened_count=$2 WHERE restore_event_id=$1",
             )
@@ -299,7 +311,13 @@ impl Restore {
                     .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
                     .await;
             }
-            outstanding = add_count(outstanding, pending)?;
+            let ip_bans = ip_ban_outstanding(&mut tx, Some(notice.id)).await?;
+            if ip_bans > 0 && !exchange.ip_bans_available {
+                return self
+                    .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                    .await;
+            }
+            outstanding = add_count(add_count(outstanding, pending)?, ip_bans)?;
         } else {
             // Replays keep the original set of reopened operations.
             let needs_exchange = if new_notice {
@@ -395,6 +413,17 @@ async fn enforcement_needs_exchange(
     if enforcement_outstanding(tx, None).await? {
         return Ok(true);
     }
+    if ip_bans_installed(tx).await?
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM ip_ban_current_results
+              WHERE recovery_generation >= $1::text::numeric)",
+        )
+        .bind(restored)
+        .fetch_one(&mut **tx)
+        .await?
+    {
+        return Ok(true);
+    }
     // Match Support's reopen selection. Only the highest current revision
     // defines the operation's state, including results from replacement epochs.
     Ok(sqlx::query_scalar(
@@ -412,6 +441,44 @@ async fn enforcement_needs_exchange(
     .await?)
 }
 
+async fn ip_bans_installed(tx: &mut Transaction<'_, Postgres>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT to_regclass('ip_ban_outstanding_restore_operations') IS NOT NULL")
+        .fetch_one(&mut **tx)
+        .await
+}
+
+/// IP ban operations that this notice reopened.
+async fn ip_ban_reopened(tx: &mut Transaction<'_, Postgres>, event: Uuid) -> Result<u64, Error> {
+    if !ip_bans_installed(tx).await? {
+        return Ok(0);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ip_ban_restore_operations WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .fetch_one(&mut **tx)
+    .await?;
+    u64::try_from(count).map_err(|_| Error::Unavailable)
+}
+
+/// Reopened IP ban operations without a final result yet, of one notice or of all.
+async fn ip_ban_outstanding(
+    tx: &mut Transaction<'_, Postgres>,
+    event: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    if !ip_bans_installed(tx).await? {
+        return Ok(0);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT operation_id) FROM ip_ban_outstanding_restore_operations
+         WHERE $1::uuid IS NULL OR restore_event_id=$1",
+    )
+    .bind(event)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count.unsigned_abs())
+}
+
 pub(crate) async fn enforcement_outstanding(
     tx: &mut Transaction<'_, Postgres>,
     event: Option<Uuid>,
@@ -422,6 +489,9 @@ pub(crate) async fn enforcement_outstanding(
             .await?;
     if !installed {
         return Ok(false);
+    }
+    if ip_ban_outstanding(tx, event).await? > 0 {
+        return Ok(true);
     }
     // Match Support's terminal replacement rule, including replacement from a
     // later generation that also settles this earlier reopen.

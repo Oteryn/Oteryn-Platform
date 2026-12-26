@@ -589,6 +589,7 @@ const resources = new Map([
   ['/admin/analytics/health/data', 'application/json'],
   ['/admin/analytics/economy/data', 'application/json'],
   ['/console/monitoring/logs.js', 'text/javascript'],
+  ['/console/analytics/overview.css', 'text/css'],
   ['/admin/console/world-ops.js', 'text/javascript'],
   ['/api/v1/account/summary', ''],
   ['/api/v1/feed', ''],

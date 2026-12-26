@@ -133,8 +133,8 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
       expect((await page.goto(`/console/dashboard?lang=${lang}`)).status()).toBe(200);
       const nav = page.locator('nav.op-tabs[data-panel="gm"]');
       await expect(nav.locator('a')).toHaveText(lang === 'pl'
-        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Dzienniki diagnostyczne', 'Obsługa alertów', 'Wykresy zapytań ekonomicznych', 'Analityka i monitoring', 'Dane dzienne świata', 'Światy i węzły', 'Polecenia gry', 'Stan katalogów światów']
-        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Diagnostic logs', 'Alert triage', 'Economy query charts', 'Analytics and monitoring', 'World daily', 'Worlds and nodes', 'Game commands', 'World directory status']);
+        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Dzienniki diagnostyczne', 'Obsługa alertów', 'Wykresy zapytań ekonomicznych', 'Przegląd analityki gry', 'Analityka i monitoring', 'Dane dzienne świata', 'Aktywne wydarzenia', 'Światy i węzły', 'Polecenia gry', 'Stan katalogów światów']
+        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Diagnostic logs', 'Alert triage', 'Economy query charts', 'Game analytics overview', 'Analytics and monitoring', 'World daily', 'Active events', 'Worlds and nodes', 'Game commands', 'World directory status']);
       for (const [name, href] of [
         [lang === 'pl' ? 'Światy i węzły' : 'Worlds and nodes', `/${lang}/admin/console/worlds`],
         [lang === 'pl' ? 'Polecenia gry' : 'Game commands', `/console/commands?lang=${lang}`],

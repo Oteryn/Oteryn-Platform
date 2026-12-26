@@ -258,6 +258,41 @@ impl Ledger {
             .await?;
         Ok((request, entitlement))
     }
+    /// A Premium scroll used in the game: its receipt is the request identity. The
+    /// receipt lock and the stored decision belong to [`super::scroll_grants`].
+    /// `Horizon` means that too many days are left; it and `UnknownAccount` leave
+    /// the ledger unchanged.
+    pub(super) async fn grant_scroll_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        account: Uuid,
+        receipt: Uuid,
+        days: u16,
+    ) -> Result<(), Error> {
+        self.lock(tx, account).await?;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut **tx)
+            .await?;
+        let now = now.unix_timestamp();
+        if current(tx, account).await?.is_some_and(|value| {
+            value.classify(now) == "ACTIVE"
+                && (value.until - now) / 86400 > scroll_grants::DAYS_LEFT_MAX
+        }) {
+            return Err(Error::Horizon);
+        }
+        self.authorized_in(
+            tx,
+            account,
+            &Mutation {
+                account,
+                request: receipt,
+                change: Change::Grant(days),
+                reason: format!("premium-scroll:{receipt}"),
+            },
+        )
+        .await
+        .map(|_| ())
+    }
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }

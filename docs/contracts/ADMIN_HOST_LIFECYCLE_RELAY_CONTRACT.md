@@ -51,8 +51,10 @@ recently. Every envelope in the turn is
 expired, so it can never execute; it only lets the supervisor return its stored
 receipt. The response shape and limits do not change.
 
-Only `status` and `start` are issued, without delegation, approvals, preview or
-dry run. `start` carries the requester's step-up time and the node confirmation.
+`status` and `start` are issued without delegation, approvals, preview or dry
+run. `start` carries the requester's step-up time and the node confirmation.
+`stop` and `restart` are issued as described under [Stop and restart](#stop-and-restart),
+also without delegation. No other verb is issued.
 
 ## Authority at signing
 
@@ -61,13 +63,13 @@ still be active and verified and hold the panel and host permissions, and the
 configured node must be unchanged. Otherwise the command is withdrawn, audited,
 and nothing is signed. The step-up is not checked again: it is at most 300
 seconds old when `start` is requested, and may therefore be up to 420 seconds
-old at signing.
+old at signing. `stop` and `restart` are stricter, see below.
 
 ## `POST /internal/v1/host-commands/receipts`
 
 Request: the signed `HostReceipt` unchanged, at most 65536 bytes. Every member
-of the ADM-03 schema is present; `impact` is `null`. `last_consumed_seq` is
-present on every `rejected` receipt and on no other.
+of the ADM-03 schema is present. `impact` is `null` except on a `succeeded` receipt
+of a dry run, where it is required. `last_consumed_seq` is present on every `rejected` receipt and on no other.
 
 A `rejected` receipt answers a command that the supervisor authenticated but
 refused before admission. Its state is `unknown`, its safe point is
@@ -83,6 +85,7 @@ Only final statuses are accepted: `succeeded`, `failed`, `rejected`,
 | A different body for a command that has a receipt | 409 |
 | Unknown or unverifiable signer, expired receipt key, bad signature, malformed document | 400 |
 | Not final, or no signed command with this id, node, sequence and request digest | 422 |
+| An `impact` that is missing, not expected, or not that of the dry run it answers | 422 |
 
 A receipt that arrives after `expires_at`, or after the command was withdrawn,
 is still recorded. If it shows that the host executed the command, another one
@@ -109,11 +112,44 @@ staff may withdraw an unanswered command only from `expires_at` plus 330
 seconds. A withdrawal does not consume the sequence: a command the host never
 admitted is refused after expiry, and the next command reuses the number. A
 withdrawn command the host did execute is reconciled as described under
-`pending`. After a signed `start` is withdrawn without a receipt, the Platform refuses another
-`start` until a later command returns a receipt that is not `rejected`.
+`pending`. After a signed `start`, `stop` or
+`restart` that is not a dry run is withdrawn without a receipt, the Platform refuses
+another one until a later command returns a receipt that is not `rejected`.
+
+## Stop and restart
+
+Both are R4 in ADM-03 and have a separate switch,
+`OTERYN_ADMIN_HOST_LIFECYCLE_TRANSITIONS_ENABLED`, off by default. The relay sees two
+ordinary envelopes, each with its own command id and sequence:
+
+1. **Preview.** `dry_run` is `true`; the action carries `drain_receipt`. The envelope has
+   the requester's step-up and no approval, preview digest or node confirmation. The
+   `succeeded` receipt carries the signed `impact`. The Platform recalculates its `digest`
+   and requires the same command, host, node, action and environment, no delegation and an
+   end at most 120 seconds after `recorded_at`. It stops using the preview at that end, or
+   120 seconds after the receipt arrived if that is earlier.
+2. **Real run.** `dry_run` is `false`, with the same action and reason. The envelope names
+   the requester with a step-up, an empty `approvals` list, the preview's digest and the
+   node confirmation. `expires_at` is never after the end of the preview, so the lifetime can be
+   shorter than 120 seconds.
+
+One administrator decides (owner decision 2026-12-26, which replaces the two-person rule):
+the requester confirms the newest preview. One preview allows one real run. A non-empty
+`approvals` list is never signed, and the supervisor refuses it.
+
+When a command is signed, the Platform checks again the account, the node, the switch, the end
+of the preview and a step-up of at most 300 seconds before `not_before`. If one fails, the command is withdrawn, audited, and nothing is
+signed.
 
 ## Open points
 
+- Nothing brings a drain receipt to the Platform. ADM-03 requires its digest in every
+  `stop` and `restart`, but the pinned `world.save_now` result has only `save_receipt_id`
+  and `saved_at`. Until a Game contract carries the digest, the page shows both actions as
+  unavailable, and the Platform refuses to request them. A digest is never taken from a
+  form.
+- A preview lives for at most 120 seconds, and the confirmation and the
+  collection by the relay have to fit in that time.
 - The supervisor sends no receipt for a refusal that is not final or not
   provable: a retryable error, a command that is not valid yet, an idempotency
   conflict, a refusal before or at the signature check or by policy, local trust
