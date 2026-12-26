@@ -118,6 +118,7 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
             password_reset: true,
             worlds: true,
             login: true,
+            ..PublicActions::default()
         },
     ))
     .layer(axum::middleware::from_fn_with_state(
