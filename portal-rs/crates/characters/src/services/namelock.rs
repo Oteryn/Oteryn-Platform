@@ -209,6 +209,14 @@ pub async fn renamed(
     character: Uuid,
     new_name: &str,
 ) -> Result<(), Error> {
+    // A receipt can arrive while the schema still precedes this stream.
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('character_name_lock_revisions') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !installed {
+        return Ok(());
+    }
     lock_publication(tx).await?;
     let ended: Vec<(Uuid, i64, Option<String>, String)> = sqlx::query_as(
         "SELECT n.stream_id,n.decision_revision,n.expires_at::text,r.locked_name

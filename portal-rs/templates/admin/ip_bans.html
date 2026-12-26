@@ -53,15 +53,17 @@
     {% if rows.is_empty() %}<p>{{ self.t("ip-ban-empty") }}</p>{% endif %}
     {% for row in rows %}
     <article class="op-card op-stack">
-      <h3><code>{{ row.address }}</code></h3>
+      <h3>{% if let Some(private) = row.private %}<code>{{ private.address }}</code>{% else %}{{ self.t("ip-ban-address-hidden") }}{% endif %}</h3>
       <dl>
         <dt>{{ self.t("ip-ban-state") }}</dt><dd>{{ row.state }}</dd>
         <dt>{{ self.t("ip-ban-server") }}</dt><dd>{{ row.server }}</dd>
         <dt>{{ self.t("ip-ban-from") }}</dt><dd>{{ row.from }}</dd>
         <dt>{{ self.t("ip-ban-until") }}</dt><dd>{{ row.until }}</dd>
         <dt>{{ self.t("ip-ban-reason") }}</dt><dd>{{ row.reason }}</dd>
-        <dt>{{ self.t("ip-ban-note") }}</dt><dd>{{ row.note }}</dd>
-        <dt>{{ self.t("ip-ban-staff") }}</dt><dd>{{ row.staff }}</dd>
+        {% if let Some(private) = row.private %}
+        <dt>{{ self.t("ip-ban-note") }}</dt><dd>{{ private.note }}</dd>
+        <dt>{{ self.t("ip-ban-staff") }}</dt><dd>{{ private.staff }}</dd>
+        {% endif %}
         <dt>{{ self.t("ip-ban-id") }}</dt><dd><code>{{ row.id }}</code> · {{ row.revision }}</dd>
       </dl>
       {% if may_change && stepped_up && (row.replaceable || row.revocable) %}

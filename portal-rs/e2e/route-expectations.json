@@ -5446,25 +5446,39 @@
   {
     "crate": "admin",
     "route": "/console/analytics/overview",
-    "actor": "staff",
+    "actor": "game_master_senior",
     "method": "GET",
-    "status": 404,
-    "reason": "The analytics overview is unmounted without PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED.",
+    "status": 200,
+    "reason": "Authorized Game console view",
     "additionalChecks": [
       {
         "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      },
+      {
+        "actor": "staff",
         "method": "POST",
-        "status": 404,
-        "reason": "The analytics refresh is unmounted without PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED."
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
       }
     ]
   },
   {
     "crate": "admin",
     "route": "/console/analytics/overview.css",
-    "actor": "staff",
+    "actor": "game_master_senior",
     "method": "GET",
-    "status": 404,
-    "reason": "The analytics overview style is unmounted without PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED."
+    "status": 200,
+    "reason": "Authorized Game console view",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
   }
 ]

@@ -118,7 +118,10 @@ pub trait EnforcementReconciliation: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct EnforcementExchange {
     pub participant: Arc<dyn EnforcementReconciliation>,
+    /// Whether the v1 enforcement routes can settle reopened work.
     pub available: bool,
+    /// Whether the IP ban routes can settle reopened IP ban work.
+    pub ip_bans_available: bool,
 }
 
 impl Restore {
@@ -151,6 +154,7 @@ impl Restore {
         self.with_enforcement_exchange(enforcement.map(|participant| EnforcementExchange {
             participant,
             available: true,
+            ip_bans_available: true,
         }))
     }
     pub fn with_enforcement_exchange(mut self, enforcement: Option<EnforcementExchange>) -> Self {

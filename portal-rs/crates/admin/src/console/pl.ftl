@@ -761,6 +761,7 @@ ip-ban-title = Bany IP
 ip-ban-not-enforced = Ban zapisany tutaj nikogo nie blokuje, dopóki serwer gry go nie potwierdzi. Sprawdź wiersz „Serwer gry” przy każdym banie. Gracze, którzy już są w grze, nie zostaną wyrzuceni.
 ip-ban-new = Nowy ban
 ip-ban-address = Adres IP
+ip-ban-address-hidden = Adres ukryty
 ip-ban-address-help = Jeden dokładny adres, IPv4 albo IPv6. Zakresy i porty nie są przyjmowane. Z jednego adresu może korzystać cały dom, szkoła albo sieć komórkowa.
 ip-ban-address-invalid = Podaj jeden dokładny adres IPv4 albo IPv6, bez zakresu i portu.
 ip-ban-days = Długość w dniach

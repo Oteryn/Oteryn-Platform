@@ -153,7 +153,9 @@ async fn authorize(
 }
 
 /// The character with this ID or this exact current name, in any letter case. Two
-/// characters with one name are refused; the ID tells them apart.
+/// characters with one name are refused; the ID tells them apart. Only snapshots of
+/// the feed's current epoch and source count: an older one can carry a former name.
+/// A feed that is merely late still counts.
 async fn character(
     tx: &mut Transaction<'_, Postgres>,
     typed: &str,
@@ -162,6 +164,8 @@ async fn character(
     let mut found: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT DISTINCT c.character_id,c.name
            FROM account_characters c JOIN account_character_snapshots s USING (account_id)
+           JOIN account_character_feed f ON f.id=1 AND f.highest_epoch=s.projection_epoch
+            AND f.source_authority=s.source_authority
           WHERE NOT s.invalid AND (c.character_id=$1 OR ($1 IS NULL AND lower(c.name)=lower($2)))
           LIMIT 2",
     )

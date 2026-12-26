@@ -149,6 +149,13 @@ impl Db {
     /// A character the Platform knows, with a snapshot of its own account.
     async fn character(&self, name: &str) -> TestResult<Uuid> {
         let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+        // A feed that is long out of date does not stop staff.
+        sqlx::query(
+            "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+                    source_authority='lcfa',complete_through=1,observed_at=1",
+        )
+        .execute(&self.pool)
+        .await?;
         sqlx::query(
             "INSERT INTO account_character_snapshots
                (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
@@ -347,6 +354,32 @@ async fn bad_input_and_missing_authority_write_nothing() -> TestResult {
         let (outsider, _) = db.staff(role).await?;
         db.step_up(outsider).await?;
         assert_eq!(db.issue(outsider, "Aldric", LOCK).await, Err(Error::Denied));
+    }
+    assert_eq!(db.written().await?, (0, 0));
+    db.close().await
+}
+
+#[tokio::test]
+async fn a_name_from_an_older_projection_is_not_locked() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let staff = db.ready().await?;
+    let character = db.character("Aldric").await?.to_string();
+    for stale in [
+        "UPDATE account_character_feed SET highest_epoch='2',watermark_epoch='2'",
+        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='other'",
+        "UPDATE account_character_feed SET watermark_epoch=NULL,source_authority=NULL,
+                complete_through=NULL,observed_at=NULL",
+    ] {
+        sqlx::query(stale).execute(&db.pool).await?;
+        for typed in ["Aldric", character.as_str()] {
+            assert_eq!(
+                db.issue(staff, typed, LOCK).await,
+                Err(Error::Character),
+                "{stale}"
+            );
+        }
     }
     assert_eq!(db.written().await?, (0, 0));
     db.close().await

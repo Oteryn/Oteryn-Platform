@@ -1842,6 +1842,70 @@
   {
     "actor": "platform_admin",
     "method": "GET",
+    "path": "/console/analytics/overview",
+    "status": 403,
+    "expectation": "route-expectations.json#/613",
+    "source": "crates/admin/src/console/analytics_overview.rs:449"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/console/analytics/overview",
+    "status": 200,
+    "expectation": "route-expectations.json#/613",
+    "source": "crates/admin/src/console/analytics_overview.rs:449"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/console/analytics/overview",
+    "status": 403,
+    "expectation": "route-expectations.json#/613",
+    "source": "crates/admin/src/console/analytics_overview.rs:449"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/console/analytics/overview",
+    "status": 200,
+    "expectation": "route-expectations.json#/613",
+    "source": "crates/admin/src/console/analytics_overview.rs:449"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/console/analytics/overview.css",
+    "status": 403,
+    "expectation": "route-expectations.json#/614",
+    "source": "crates/admin/src/console/analytics_overview.rs:453"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/console/analytics/overview.css",
+    "status": 200,
+    "expectation": "route-expectations.json#/614",
+    "source": "crates/admin/src/console/analytics_overview.rs:453"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/console/analytics/overview.css",
+    "status": 403,
+    "expectation": "route-expectations.json#/614",
+    "source": "crates/admin/src/console/analytics_overview.rs:453"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/console/analytics/overview.css",
+    "status": 200,
+    "expectation": "route-expectations.json#/614",
+    "source": "crates/admin/src/console/analytics_overview.rs:453"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
     "expectation": "route-expectations.json#/479",

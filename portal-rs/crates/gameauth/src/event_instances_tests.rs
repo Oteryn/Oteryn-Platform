@@ -252,7 +252,7 @@ async fn event_instances_route_is_off_by_default_and_refuses_with_empty_bodies()
         assert_refused(response, StatusCode::SERVICE_UNAVAILABLE).await?;
     }
 
-    let app: Router = router(pool.clone(), settings()?, identities()?);
+    let app: Router = router(pool.clone(), settings()?, identities()?, Arc::default());
     for peer in [None, Some("evidence"), Some("unknown")] {
         let response = app
             .clone()
@@ -286,7 +286,7 @@ async fn event_instances_route_is_off_by_default_and_refuses_with_empty_bodies()
 
     let mut limited = settings()?;
     limited.requests_per_minute = 1;
-    let app: Router = router(pool, limited, identities()?);
+    let app: Router = router(pool, limited, identities()?, Arc::default());
     for status in [StatusCode::BAD_REQUEST, StatusCode::TOO_MANY_REQUESTS] {
         let response = app
             .clone()
@@ -298,13 +298,40 @@ async fn event_instances_route_is_off_by_default_and_refuses_with_empty_bodies()
 }
 
 #[tokio::test]
+async fn both_observation_routes_spend_one_budget() -> TestResult {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://portal@127.0.0.1:1/unreachable")?;
+    let app = runtime::configured_routes::<()>(pool, |key: &str| {
+        Some(match key {
+            "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED" | ENABLED => "true".to_owned(),
+            "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => {
+                format!(r#"{{"node":["{WORLD}/{CHANNEL}"]}}"#)
+            }
+            "GAME_AUTH_NATIVE_RUNTIME_STATUS_REQUESTS_PER_MINUTE" => "1".to_owned(),
+            _ => return None,
+        })
+    });
+    let status = "/internal/v1/game-auth/native-runtime-status";
+    for (path, expected) in [
+        (status, StatusCode::BAD_REQUEST),
+        (PATH, StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(path, Some("node"), b"{}".to_vec())?)
+            .await?;
+        assert_eq!(response.status(), expected, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn db_event_instances_acknowledge_order_and_conflicts() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
     let at = clock_ms(&db).await?;
     seed(&db, at).await?;
-    let app: Router = router(db.pool.clone(), settings()?, identities()?);
+    let app: Router = router(db.pool.clone(), settings()?, identities()?, Arc::default());
     let replies = canonical::decode(REPLIES.as_bytes(), 4096, 3)?;
     for (raw, at_ms, outcome) in [
         (ACTIVE, at - 500, "accepted"),

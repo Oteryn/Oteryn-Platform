@@ -3359,7 +3359,7 @@
   },
   {
     "template": "templates/admin/ip_bans.html",
-    "line": 70,
+    "line": 72,
     "action": "/{lang}/admin/console/ip-bans",
     "method": "POST",
     "route_pattern": "/{lang}/admin/console/ip-bans",

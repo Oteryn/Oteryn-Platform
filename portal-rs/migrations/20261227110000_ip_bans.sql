@@ -78,6 +78,7 @@ CREATE TABLE ip_ban_results (
 );
 CREATE UNIQUE INDEX ip_ban_results_terminal
     ON ip_ban_results(operation_id, recovery_generation) WHERE terminal;
+CREATE INDEX ip_ban_results_generation ON ip_ban_results(recovery_generation);
 
 CREATE FUNCTION ip_ban_journal_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -103,3 +104,34 @@ WHERE NOT EXISTS (
       AND e.new_generation > r.recovery_generation
 )
 ORDER BY r.operation_id, r.recovery_generation DESC, r.receipt_revision DESC;
+
+-- The operations a restore notice reopened: a result was lost to that notice or an
+-- earlier one, and no final result older than the notice survived it. Derived from
+-- append-only rows, so the set of a notice does not change afterwards.
+CREATE VIEW ip_ban_restore_operations AS
+SELECT DISTINCT e.restore_event_id, e.new_generation, lost.operation_id
+FROM support_enforcement_restore_events e
+JOIN support_enforcement_restore_events cause ON cause.new_generation <= e.new_generation
+JOIN ip_ban_results lost ON lost.recovery_generation >= cause.restored_generation
+    AND lost.recovery_generation < cause.new_generation
+WHERE NOT EXISTS (
+    SELECT 1 FROM ip_ban_results kept
+    WHERE kept.operation_id = lost.operation_id AND kept.terminal
+      AND kept.recovery_generation < e.new_generation
+      AND NOT EXISTS (
+          SELECT 1 FROM support_enforcement_restore_events other
+          WHERE other.new_generation <= e.new_generation
+            AND other.restored_generation <= kept.recovery_generation
+            AND other.new_generation > kept.recovery_generation
+      )
+);
+
+-- Those still waiting for a final result of the notice's generation or a later one.
+CREATE VIEW ip_ban_outstanding_restore_operations AS
+SELECT o.restore_event_id, o.operation_id
+FROM ip_ban_restore_operations o
+WHERE NOT EXISTS (
+    SELECT 1 FROM ip_ban_results r
+    WHERE r.operation_id = o.operation_id AND r.terminal
+      AND r.recovery_generation >= o.new_generation
+);

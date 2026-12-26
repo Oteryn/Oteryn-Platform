@@ -164,7 +164,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/integrity_watchlist.html:30` · `POST /console/integrity/watchlist/{id}` · `action`, `reason`, `submission`
 - `templates/admin/ip_bans.html:19` · `POST /{lang}/admin/console/ip-bans` · `action`, `address`, `days`, `note`, `reason_code`
 - `templates/admin/ip_bans.html:41` · `POST /{lang}/admin/console/ip-bans/step-up` · `code`
-- `templates/admin/ip_bans.html:70` · `POST /{lang}/admin/console/ip-bans` · `action`, `ban`, `days`, `note`, `reason_code`, `revision`
+- `templates/admin/ip_bans.html:72` · `POST /{lang}/admin/console/ip-bans` · `action`, `ban`, `days`, `note`, `reason_code`, `revision`
 - `templates/admin/live_worlds.html:22` · `GET /{lang}/admin/console/worlds` · `agent`, `world`
 - `templates/admin/live_worlds.html:46` · `POST /{lang}/admin/console/worlds` · `next`, `operation`
 - `templates/admin/live_worlds.html:66` · `POST /{lang}/admin/console/worlds/drain` · `{{ field.name }}`

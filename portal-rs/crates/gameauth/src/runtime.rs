@@ -541,20 +541,30 @@ pub fn router<S: Clone + Send + Sync + 'static>(
     settings: Settings,
     identities: Arc<IdentityMap>,
 ) -> Router<S> {
+    budgeted_router(pool, settings, identities, Arc::default())
+}
+
+fn budgeted_router<S: Clone + Send + Sync + 'static>(
+    pool: PgPool,
+    settings: Settings,
+    identities: Arc<IdentityMap>,
+    throttle: Arc<Throttle>,
+) -> Router<S> {
     let routes = Router::new().route("/internal/v1/game-auth/native-runtime-status", post(handle));
-    guarded(routes, pool, settings, identities, 2048, 2)
+    guarded(routes, pool, settings, identities, throttle, (2048, 2))
 }
 
 /// Mounts a publication route behind the runtime-status peer identity, its
-/// per-peer budget and the native HTTP envelope rules. The handler reads
+/// per-peer budget and the native HTTP envelope rules. Routes given one `throttle`
+/// share that budget. `max_json` is the body limit and depth. The handler reads
 /// `Runtime`, the admitted `Peer` and the decoded `Value` from extensions.
 pub(crate) fn guarded<S: Clone + Send + Sync + 'static>(
     routes: Router<S>,
     pool: PgPool,
     settings: Settings,
     identities: Arc<IdentityMap>,
-    max_body_bytes: usize,
-    max_json_depth: usize,
+    throttle: Arc<Throttle>,
+    (max_body_bytes, max_json_depth): (usize, usize),
 ) -> Router<S> {
     let peer_maps = settings
         .peers
@@ -583,7 +593,7 @@ pub(crate) fn guarded<S: Clone + Send + Sync + 'static>(
         pool,
         settings,
         peer_maps,
-        throttle: Arc::default(),
+        throttle,
         group_guard: authorization_probe(identities.clone(), "native-runtime-status"),
     };
     guard::protect(
@@ -668,6 +678,8 @@ pub fn configured_routes<S: Clone + Send + Sync + 'static>(
     let events_enabled = crate::event_instances::enabled(&lookup);
     let (runtime, evidence, locator, identities) = configuration(lookup).unwrap_or_default();
     let identities = Arc::new(identities);
+    // The contract gives a peer one budget for both observation routes.
+    let throttle = Arc::<Throttle>::default();
     let events = crate::event_instances::router(
         pool.clone(),
         Settings {
@@ -675,8 +687,9 @@ pub fn configured_routes<S: Clone + Send + Sync + 'static>(
             ..runtime.clone()
         },
         identities.clone(),
+        throttle.clone(),
     );
-    router(pool.clone(), runtime, identities.clone())
+    budgeted_router(pool.clone(), runtime, identities.clone(), throttle)
         .merge(events)
         .merge(crate::evidence::router(
             pool.clone(),

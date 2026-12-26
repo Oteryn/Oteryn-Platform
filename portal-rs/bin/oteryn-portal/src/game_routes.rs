@@ -129,9 +129,16 @@ fn restore_settings(values: &Values, enabled: bool, qualified: bool) -> restore:
 fn enforcement_exchange_configured(settings: enforcement::Settings, bindings: &[Binding]) -> bool {
     settings.reader_enabled
         && settings.results_enabled
-        && [enforcement::READER_GROUP, enforcement::RESULTS_GROUP]
-            .into_iter()
-            .all(|group| bindings.iter().any(|binding| binding.group == group))
+        && has_groups(
+            bindings,
+            [enforcement::READER_GROUP, enforcement::RESULTS_GROUP],
+        )
+}
+
+fn has_groups(bindings: &[Binding], groups: [&str; 2]) -> bool {
+    groups
+        .into_iter()
+        .all(|group| bindings.iter().any(|binding| binding.group == group))
 }
 
 fn restore_notice_qualified(settings: &restore::Settings, bindings: &[Binding]) -> bool {
@@ -587,11 +594,14 @@ impl Routes {
         // Restore fences against every committed notice, including when the
         // wire routes are disabled. Only reopened work needs a live exchange.
         let enforcement_exchange = enforcement_participant.map(|participant| {
-            let available = enforcement_exchange_configured(enforcement_settings, &bindings)
-                && restore_notice_qualified(&restore_settings, &bindings);
+            let notice = restore_notice_qualified(&restore_settings, &bindings);
             restore::EnforcementExchange {
                 participant,
-                available,
+                available: notice
+                    && enforcement_exchange_configured(enforcement_settings, &bindings),
+                ip_bans_available: notice
+                    && ip_bans::enabled(get)
+                    && has_groups(&bindings, [ip_bans::READER_GROUP, ip_bans::RESULTS_GROUP]),
             }
         });
         if restore_enabled {

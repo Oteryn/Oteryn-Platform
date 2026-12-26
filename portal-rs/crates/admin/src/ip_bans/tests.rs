@@ -908,6 +908,15 @@ async fn staff_use_the_page_from_step_up_to_the_list() -> TestResult {
     let (status, html) = send(&app, get(PAGE, &viewer_cookie)?).await?;
     assert_eq!(status, StatusCode::OK);
     assert!(!html.contains("name=\"address\""));
+    // Nor the right to read the address, the note or who decided.
+    assert!(html.contains(&stream.to_string()) && html.contains("Address hidden"));
+    for private in [V4, "case 4", &staff.account.to_string()] {
+        assert!(!html.contains(private));
+    }
+    let (_, html) = send(&app, get(PAGE, &cookie)?).await?;
+    for private in [V4, "case 42", &staff.account.to_string()] {
+        assert!(html.contains(private));
+    }
     let (_, outsider) = db.staff(None).await?;
     let (status, _) = send(&app, get(PAGE, &outsider)?).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);

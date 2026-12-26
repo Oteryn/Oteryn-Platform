@@ -1335,7 +1335,7 @@
       ]
     },
     {
-      "source": "templates/admin/ip_bans.html:70",
+      "source": "templates/admin/ip_bans.html:72",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/ip-bans",
       "actionVariants": [],
@@ -8406,7 +8406,7 @@
       "route": "/{lang}/admin/console/ip-bans",
       "sources": [
         {
-          "source": "crates/admin/src/console/ip_bans.rs:69",
+          "source": "crates/admin/src/console/ip_bans.rs:70",
           "handler": "submit"
         }
       ]
@@ -8416,7 +8416,7 @@
       "route": "/{lang}/admin/console/ip-bans/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/console/ip_bans.rs:70",
+          "source": "crates/admin/src/console/ip_bans.rs:71",
           "handler": "step_up"
         }
       ]

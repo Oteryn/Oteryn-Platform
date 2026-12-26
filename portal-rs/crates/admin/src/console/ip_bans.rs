@@ -1,5 +1,6 @@
 //! Staff page for IP bans: the list with what the game confirmed, and the forms to
-//! issue, change and lift one. The address is shown only here.
+//! issue, change and lift one. The address, the note and the deciding staff member
+//! are shown only here, and only to staff who may change a ban.
 use super::{commands, locale, text};
 use crate::{
     control::controls::{Refusal, http::enforcement_step_up},
@@ -112,16 +113,20 @@ impl Panel {
     }
 }
 
+struct Private {
+    address: String,
+    note: String,
+    staff: Uuid,
+}
+
 struct Row {
     id: Uuid,
-    address: String,
+    private: Option<Private>,
     state: String,
     server: String,
     from: String,
     until: String,
     reason: String,
-    note: String,
-    staff: Uuid,
     revision: i64,
     replaceable: bool,
     revocable: bool,
@@ -155,7 +160,7 @@ fn moment(lang: &str, at_ms: i64) -> String {
         .unwrap_or_default()
 }
 
-fn row(lang: &str, ban: Listed) -> Row {
+fn row(lang: &str, ban: Listed, may_change: bool) -> Row {
     let state = match ban.state.as_str() {
         "ACTIVE" if ban.running => "ip-ban-state-active",
         "REVOKED" => "ip-ban-state-revoked",
@@ -183,12 +188,14 @@ fn row(lang: &str, ban: Listed) -> Row {
             .iter()
             .find(|(code, _)| i32::from(*code) == ban.reason_code)
             .map_or_else(|| ban.reason_code.to_string(), |(_, key)| text(lang, key)),
-        note: ban.note,
-        staff: ban.decided_by,
         revision: ban.decision_revision,
         replaceable: ban.running,
         revocable: ban.state == "ACTIVE" || ban.end_refused,
-        address: ban.source_address,
+        private: may_change.then_some(Private {
+            address: ban.source_address,
+            note: ban.note,
+            staff: ban.decided_by,
+        }),
     }
 }
 
@@ -225,7 +232,10 @@ async fn load(
         .map(|last| last.sanction_stream_id);
     Ok(Page {
         lang,
-        rows: bans.into_iter().map(|ban| row(lang, ban)).collect(),
+        rows: bans
+            .into_iter()
+            .map(|ban| row(lang, ban, may_change))
+            .collect(),
         reasons: REASONS
             .iter()
             .map(|(code, key)| (*code, text(lang, key)))

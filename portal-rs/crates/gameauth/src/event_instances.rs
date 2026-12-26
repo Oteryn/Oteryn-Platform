@@ -4,8 +4,8 @@
 //! observation counts only inside the current scope assignment and the ready
 //! runtime status revision it names; every reader repeats that check.
 use crate::runtime::{
-    self, EvidenceState, Failure, Peer, Runtime, Settings, bad, bounded_text, decimal, json,
-    number, object, string, text, unavailable, uuid,
+    self, EvidenceState, Failure, Peer, Runtime, Settings, Throttle, bad, bounded_text, decimal,
+    json, number, object, string, text, unavailable, uuid,
 };
 use axum::{
     Extension, Router,
@@ -437,6 +437,7 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(
     pool: PgPool,
     settings: Settings,
     identities: Arc<IdentityMap>,
+    throttle: Arc<Throttle>,
 ) -> Router<S> {
     let routes = Router::new().route(PATH, post(handle));
     runtime::guarded(
@@ -444,8 +445,8 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(
         pool,
         settings,
         identities,
-        MAX_BODY_BYTES,
-        MAX_JSON_DEPTH,
+        throttle,
+        (MAX_BODY_BYTES, MAX_JSON_DEPTH),
     )
     .route_layer(middleware::from_fn(closed_refusals))
 }
