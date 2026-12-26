@@ -664,7 +664,7 @@ async fn page(
     };
     let lang = if en { "en" } else { "pl" };
     let base = format!("/{lang}/houses");
-    let back = houses_url(lang, world.as_deref(), None);
+    let back = houses_url(lang, picker.selected(), None);
     let unavailable = result.is_err();
     let Listing {
         houses,
@@ -674,8 +674,8 @@ async fn page(
     if !unavailable && key.is_some() && houses.is_empty() {
         return not_found(&request, |other| houses_url(other, picker.selected(), key));
     }
-    let world_query = world
-        .as_deref()
+    let world_query = picker
+        .selected()
         .map_or_else(String::new, |id| format!("&world={id}"));
     let link = |p, anchor: Option<&House>| {
         let mut url = format!("{}?page={p}{world_query}", uri.path());
@@ -756,9 +756,13 @@ async fn page(
     };
     // Keep the selected world and listing page when switching language.
     let other = if en { "pl" } else { "en" };
-    let mut alternate = houses_url(other, world.as_deref(), key);
+    let mut alternate = houses_url(other, page.picker.selected(), key);
     if key.is_none() && index > 1 {
-        let separator = if world.is_some() { '&' } else { '?' };
+        let separator = if page.picker.selected().is_some() {
+            '&'
+        } else {
+            '?'
+        };
         alternate = format!("{alternate}{separator}page={index}");
     }
     page.filters.append(&mut alternate);

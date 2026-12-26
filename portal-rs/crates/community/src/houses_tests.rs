@@ -1253,13 +1253,13 @@ async fn postgres_house_world_outage_links() -> TestResult {
     for (path, alternate, link) in [
         (
             detail,
-            format!("/pl/houses/{key}?world={WORLD}"),
-            format!("/en/houses?world={WORLD}"),
+            "/pl/houses".to_owned(),
+            r#"href="/en/houses""#.to_owned(),
         ),
         (
             format!("/pl/houses?page=3&world={WORLD}"),
-            format!("/en/houses?world={WORLD}&page=3"),
-            format!("/pl/houses?page=2&world={WORLD}"),
+            "/en/houses?page=3".to_owned(),
+            r#"href="/pl/houses?page=2""#.to_owned(),
         ),
     ] {
         let r = get(a.clone(), &path).await;
