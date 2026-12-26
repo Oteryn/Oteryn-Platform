@@ -132,6 +132,10 @@ impl Diagnostics {
         }
         self.require(crate::internal_tls::Config::from_env().is_ok_and(|c| c.is_none_or(|v| v.server_config().is_ok())), "OTERYN_INTERNAL_TLS_BIND OTERYN_INTERNAL_TLS_CERT_FILE OTERYN_INTERNAL_TLS_KEY_FILE OTERYN_INTERNAL_TLS_CLIENT_CA_FILE");
         self.require(native_tls().is_ok(),"OTERYN_NATIVE_TLS_BIND OTERYN_NATIVE_TLS_CERT_FILE OTERYN_NATIVE_TLS_KEY_FILE OTERYN_NATIVE_TLS_MAX_CONNECTIONS");
+        self.require(
+            crate::native_host::NativeHost::from_env().is_ok(),
+            "OTERYN_NATIVE_TLS_HOST",
+        );
         if enabled("GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED") {
             let runtime = oteryn_gameauth::runtime::configured_settings(|k| std::env::var(k).ok());
             self.require(runtime.enabled && !runtime.peers.is_empty(),

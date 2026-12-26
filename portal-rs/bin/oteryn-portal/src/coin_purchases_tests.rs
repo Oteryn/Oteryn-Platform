@@ -4376,6 +4376,34 @@ async fn coin_purchase_delivery_matches_game_contract() -> TestResult {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replayed, created);
+    // On the native listener the hosted page is on the origin the client calls.
+    const NATIVE: &str = "https://login.example.test";
+    let native = || {
+        db.app(&service)
+            .layer(axum::Extension(oteryn_web::staff_host::NativeOrigin(
+                NATIVE.into(),
+            )))
+    };
+    let mut on_native = json(&created);
+    on_native["checkout_url"] =
+        format!("{NATIVE}{}", checkout.replace("{order_id}", &order_id)).into();
+    let (status, replayed) = post(native(), &token, order_body(request_id, &quoted, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&replayed), on_native);
+    let (status, body) = get(native(), &format!("{API}/requests/{request_id}"), &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body), on_native);
+    let (status, body) = get(native(), &format!("{API}/orders"), &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)[0], on_native);
+    let (status, body) = get(
+        db.app(&service),
+        &format!("{API}/requests/{request_id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body), order);
     let changed = quote(db.app(&service), &token).await;
     let (status, _) = post(
         db.app(&service),

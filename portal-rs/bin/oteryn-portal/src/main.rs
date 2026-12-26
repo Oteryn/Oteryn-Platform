@@ -961,8 +961,9 @@ async fn run_configured(
                     oteryn_admin::operations::InternalRoutingAccepted(internal_routing_accepted),
                 ));
             let native = drain::Native::default();
+            let native_host = native_host::NativeHost::from_env()?;
             let native_listener = {
-                let app = native.track(app.clone());
+                let app = native_host::apply(native.track(app.clone()), native_host);
                 oteryn_gameauth::devices::tls::start(app.clone()).await?
             };
             let native_accept = native_listener.as_ref().map(|task| task.abort_handle());
@@ -1460,6 +1461,7 @@ mod game_login;
 mod game_routes;
 mod gateway;
 mod internal_tls;
+mod native_host;
 mod operator_routes;
 mod oracle_migrations;
 mod owner_surfaces;

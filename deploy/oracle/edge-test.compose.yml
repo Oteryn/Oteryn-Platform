@@ -23,6 +23,8 @@ services:
       OTERYN_EDGE_LOGIN_HOST: ${OTERYN_EDGE_LOGIN_HOST:?set the login host name}
       OTERYN_EDGE_GATEWAY_HOST: ${OTERYN_EDGE_GATEWAY_HOST:?set the gateway host name}
       OTERYN_EDGE_GAME_HOST: ${OTERYN_EDGE_GAME_HOST:?set the Game host name}
+      # Optional: the login host name again, to relay it raw to the portal's listener.
+      OTERYN_EDGE_NATIVE_HOST: ${OTERYN_EDGE_NATIVE_HOST:-native.invalid}
       # Optional, separated by commas: names answered with a redirect to the portal.
       OTERYN_EDGE_REDIRECT_HOSTS: ${OTERYN_EDGE_REDIRECT_HOSTS:-}
     entrypoint: [sh, -ec]
@@ -46,6 +48,7 @@ services:
           case "$$used" in *" $$name "*) refuse ;; esac
           used="$$used$$name "
         done
+        case "$$OTERYN_EDGE_NATIVE_HOST" in native.invalid|"$$OTERYN_EDGE_LOGIN_HOST") ;; *) refuse ;; esac
         config=edge-test.Caddyfile
         if [ -n "$$OTERYN_EDGE_REDIRECT_HOSTS" ]; then
           case ",$$OTERYN_EDGE_REDIRECT_HOSTS," in *,,*) refuse ;; esac

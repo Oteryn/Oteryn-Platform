@@ -191,6 +191,7 @@ CHARACTER_TLS_FILES = (
 )
 NATIVE_TLS_FILES = ('OTERYN_NATIVE_TLS_CERT_FILE', 'OTERYN_NATIVE_TLS_KEY_FILE')
 NATIVE_TLS_BIND = 'OTERYN_NATIVE_TLS_BIND'
+NATIVE_TLS_HOST = 'OTERYN_NATIVE_TLS_HOST'
 GATEWAY_BIND = 'GATEWAY_LISTEN_ADDR'
 GATEWAY_TOKEN = 'OTERYN_PLATFORM_SERVICE_TOKEN_FILE'
 GATEWAY_HASH = 'PORTAL_GATEWAY_TOKEN_SHA256_FILE'
@@ -242,7 +243,7 @@ CHARACTER_KEYS = frozenset((
     'OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED',
     'OTERYN_PREMIUM_SCROLL_GRANTS_IDENTITY',
     CUSTODY, WRAPPING_KEY, WITNESS, NATIVE_TLS_BIND, *NATIVE_TLS_FILES,
-    'OTERYN_NATIVE_TLS_MAX_CONNECTIONS',
+    NATIVE_TLS_HOST, 'OTERYN_NATIVE_TLS_MAX_CONNECTIONS',
     *STORE_GAME_KEYS, STORE_KINDS,
 ))
 # Real data from Game over mTLS (host.json "sample_data": false). Every key is
@@ -1013,6 +1014,7 @@ def character_compose(values):
         services.setdefault('portal', {})['environment'] = {
             'PORTAL_NATIVE_ADMISSIONS_ENABLED': 'false',
             'OTERYN_NATIVE_TLS_BIND': '', 'OTERYN_NATIVE_TLS_CERT_FILE': '', 'OTERYN_NATIVE_TLS_KEY_FILE': '',
+            NATIVE_TLS_HOST: '',
         }
     if ports:
         services['character-services'] = {
@@ -1039,6 +1041,9 @@ def edge_attachment(values, listener):
     require_character_keys(values, (GATEWAY_BIND, *CHARACTER_TLS_FILES))
     if 'staging-gateway' not in listener['services'] or values[GATEWAY_BIND] != EDGE_GATEWAY_BIND:
         raise Refusal(f'character-services.env: edge needs the gateway login on {GATEWAY_BIND}={EDGE_GATEWAY_BIND}')
+    # The edge can relay this listener, so it must answer its own name only.
+    if NATIVE_TLS_BIND in values:
+        require_character_keys(values, (NATIVE_TLS_HOST,))
     # Compose would report a missing network only after the teardown.
     network = run(['docker', 'network', 'inspect', '--format',
                    '{{range .IPAM.Config}}{{.Subnet}} {{end}}', EDGE_NETWORK], output=True, check=False)

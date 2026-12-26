@@ -14,13 +14,15 @@ use axum::{
 };
 use oteryn_ui::Chrome;
 use oteryn_web::session::{BrowserSession, SessionKey, SessionLayer};
+use oteryn_web::staff_host::NativeOrigin;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::account::Locale;
 use crate::coin::{
-    CHECKOUT_PATH, CoinOrderRequest, MAX_REQUEST_BYTES, OrderState, canonical_id, checkout_path,
+    CHECKOUT_PATH, CoinOrder, CoinOrderRequest, MAX_REQUEST_BYTES, OrderState, canonical_id,
+    checkout_path,
 };
 use crate::coin_store::{CheckoutStatus, CoinError, CoinPurchases};
 
@@ -30,6 +32,7 @@ const API: &str = "/api/v1/native-account/coin-purchases";
 /// The session's post-login return target, shared with the OAuth authorize flow.
 const RETURN_KEY: SessionKey<Option<String>> = SessionKey::new("oauth_return");
 type Service = Option<Arc<CoinPurchases>>;
+type Native = Option<Extension<NativeOrigin>>;
 
 pub fn router(pool: PgPool, service: Service) -> Router {
     router_with_login(
@@ -146,6 +149,18 @@ fn refusal(error: CoinError) -> Response {
     };
     status.into_response()
 }
+/// Native clients accept a hosted checkout link only on the origin they call.
+/// Provider links and stored orders stay as they are.
+fn on_native_origin(mut order: CoinOrder, native: &Native) -> CoinOrder {
+    if let (Some(Extension(NativeOrigin(origin))), Some(url)) = (native, &mut order.checkout_url) {
+        let path = checkout_path(order.order_id);
+        if url.ends_with(&path) {
+            *url = format!("{origin}{path}");
+        }
+    }
+    order
+}
+
 fn reply<T: Serialize>(result: Result<T, CoinError>) -> Response {
     match result {
         Ok(value) => Json(value).into_response(),
@@ -219,6 +234,7 @@ async fn balance(
 
 async fn orders(
     State(service): State<Service>,
+    native: Native,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
@@ -231,6 +247,10 @@ async fn orders(
     .await;
     match history {
         Ok((orders, next)) => {
+            let orders: Vec<_> = orders
+                .into_iter()
+                .map(|order| on_native_origin(order, &native))
+                .collect();
             let mut response = Json(orders).into_response();
             if let Some(next) = next
                 && let Ok(link) =
@@ -256,7 +276,12 @@ fn history_cursor(query: Option<&str>) -> Result<Option<Uuid>, CoinError> {
     }
 }
 
-async fn create(State(service): State<Service>, headers: HeaderMap, body: Body) -> Response {
+async fn create(
+    State(service): State<Service>,
+    native: Native,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     reply(
         async {
             let (service, payer) = payer(&service, &headers).await?;
@@ -266,12 +291,14 @@ async fn create(State(service): State<Service>, headers: HeaderMap, body: Body) 
             let request = CoinOrderRequest::decode(&body).ok_or(CoinError::Invalid)?;
             service.create_order(payer, &request).await
         }
-        .await,
+        .await
+        .map(|order| on_native_origin(order, &native)),
     )
 }
 
 async fn status(
     State(service): State<Service>,
+    native: Native,
     headers: HeaderMap,
     Path(request_id): Path<String>,
 ) -> Response {
@@ -281,12 +308,14 @@ async fn status(
             let request = canonical_id(&request_id).ok_or(CoinError::Invalid)?;
             service.order(payer, request).await
         }
-        .await,
+        .await
+        .map(|order| on_native_origin(order, &native)),
     )
 }
 
 async fn reconcile(
     State(service): State<Service>,
+    native: Native,
     headers: HeaderMap,
     Path(request_id): Path<String>,
 ) -> Response {
@@ -296,7 +325,8 @@ async fn reconcile(
             let request = canonical_id(&request_id).ok_or(CoinError::Invalid)?;
             service.reconcile(payer, request).await
         }
-        .await,
+        .await
+        .map(|order| on_native_origin(order, &native)),
     )
 }
 

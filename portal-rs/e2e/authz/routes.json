@@ -10441,7 +10441,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:52",
+          "source": "crates/payments/src/coin_http.rs:55",
           "guard": {
             "kind": "bearer"
           }
@@ -10454,7 +10454,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:52",
+          "source": "crates/payments/src/coin_http.rs:55",
           "guard": {
             "kind": "bearer"
           },
@@ -10468,7 +10468,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:47",
+          "source": "crates/payments/src/coin_http.rs:50",
           "guard": {
             "kind": "bearer"
           }
@@ -10481,7 +10481,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:47",
+          "source": "crates/payments/src/coin_http.rs:50",
           "guard": {
             "kind": "bearer"
           }
@@ -10494,7 +10494,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:53",
+          "source": "crates/payments/src/coin_http.rs:56",
           "guard": {
             "kind": "bearer"
           }
@@ -10507,7 +10507,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:53",
+          "source": "crates/payments/src/coin_http.rs:56",
           "guard": {
             "kind": "bearer"
           },
@@ -10521,7 +10521,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:53",
+          "source": "crates/payments/src/coin_http.rs:56",
           "guard": {
             "kind": "bearer"
           }
@@ -10534,7 +10534,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:54",
+          "source": "crates/payments/src/coin_http.rs:57",
           "guard": {
             "kind": "bearer"
           }
@@ -10547,7 +10547,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:54",
+          "source": "crates/payments/src/coin_http.rs:57",
           "guard": {
             "kind": "bearer"
           },
@@ -10561,7 +10561,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:55",
+          "source": "crates/payments/src/coin_http.rs:58",
           "guard": {
             "kind": "bearer"
           }
@@ -17231,7 +17231,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -17245,7 +17245,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -17259,14 +17259,14 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:63",
+          "source": "crates/payments/src/coin_http.rs:66",
           "guard": {
             "kind": "logged-in"
           },
           "profile": "configured"
         },
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -17280,7 +17280,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:63",
+          "source": "crates/payments/src/coin_http.rs:66",
           "guard": {
             "kind": "logged-in"
           },
@@ -17288,7 +17288,7 @@
           "profile": "configured"
         },
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -17302,7 +17302,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -17316,7 +17316,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -17330,14 +17330,14 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:63",
+          "source": "crates/payments/src/coin_http.rs:66",
           "guard": {
             "kind": "logged-in"
           },
           "profile": "configured"
         },
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -17351,7 +17351,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -17365,7 +17365,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:79",
+          "source": "crates/payments/src/coin_http.rs:82",
           "guard": {
             "kind": "anonymous"
           },
@@ -25808,13 +25808,13 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:64",
+          "source": "crates/payments/src/coin_http.rs:67",
           "guard": {
             "kind": "logged-in"
           }
         },
         {
-          "source": "crates/payments/src/coin_http.rs:80",
+          "source": "crates/payments/src/coin_http.rs:83",
           "guard": {
             "kind": "logged-in"
           }
@@ -25827,14 +25827,14 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:64",
+          "source": "crates/payments/src/coin_http.rs:67",
           "guard": {
             "kind": "logged-in"
           },
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/payments/src/coin_http.rs:80",
+          "source": "crates/payments/src/coin_http.rs:83",
           "guard": {
             "kind": "logged-in"
           },
@@ -25848,13 +25848,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/payments/src/coin_http.rs:64",
+          "source": "crates/payments/src/coin_http.rs:67",
           "guard": {
             "kind": "logged-in"
           }
         },
         {
-          "source": "crates/payments/src/coin_http.rs:80",
+          "source": "crates/payments/src/coin_http.rs:83",
           "guard": {
             "kind": "logged-in"
           }
