@@ -49,7 +49,7 @@
 | [ADMIN-45](#admin-45) | Flag boundary documentation lags mounted support and console routes | important | S | Game no. Owner no. | `portal-rs/docs/FLAG_BOUNDARY.md:61`<br>`portal-rs/docs/FLAG_BOUNDARY.md:64` |
 | [ADMIN-46](#admin-46) | Character sanction form has no configured command handler | blocker-for-launch | M | Game yes for execution proof. Owner no for wiring. | `portal-rs/docs/FLAG_BOUNDARY.md:143`<br>`portal-rs/crates/admin/src/support_web.rs:618` |
 | [ADMIN-47](#admin-47) | Game sanction issuer and staff receipt view retain default adapters | blocker-for-launch | M | Game yes for mTLS execution/receipt qualification. Owner no for wiring. | `portal-rs/crates/admin/src/support.rs:378`<br>`portal-rs/crates/admin/src/support.rs:409` |
-| [ADMIN-48](#admin-48) | Closed · Agent hello operation versions | important | S | Game no for Platform fix. Owner no. | See section |
+| [ADMIN-48](#admin-48) | Ratified hello silently accepts unknown versions on phase-two names | important | S | Game no for Platform fix. Owner no. | `docs/contracts/ADMIN_CONTROL_AGENT_WIRE_RATIFICATION.md:20`<br>`portal-rs/crates/admin/src/control/http.rs:330` |
 | [ADMIN-49](#admin-49) | Historical · Fresh PostgreSQL migration fails before admin/support cases initialize | blocker-for-launch | M | Game no. Owner or integration maintainer must authorize migration remediation. | [portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql:8](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130060000_wallet_reversal_recovery_constraint.sql#L8)<br>[portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql:25](https://github.com/Oteryn/Oteryn-Platform/blob/c55771ec0968cb8965cdd9b7716745838993a65f/portal-rs/migrations/20261130070000_bazaar_reversal_routing.sql#L25)  · [Current folded migration](../../migrations/20261129190000_integration_wallet_maturity_fixes.sql#L9) |
 | [ADMIN-50](#admin-50) | Staff appeal inbox excludes typed enforcement cases | important | M | Game no for queue. Owner no. | `portal-rs/crates/admin/src/support_web.rs:354`<br>`portal-rs/crates/admin/src/support_web.rs:364` |
 | [ADMIN-51](#admin-51) | Staff cannot work a live enforcement exception queue | important | M | Game yes for peer reconciliation. Owner no for Platform display. | `portal-rs/bin/oteryn-portal/src/worker.rs:62`<br>`portal-rs/bin/oteryn-portal/src/worker.rs:222` |
@@ -461,9 +461,15 @@ The configured StaffSupport backend only implements the ordinary load/apply path
 Own portal-rs/crates/support/src/tickets/staff.rs, portal-rs/crates/support/src/sanctions/issuance.rs and portal-rs/crates/admin/src/support_web.rs. Install one concrete issuer and snapshot-consistent reader, share the lifecycle with the character form, and return only current digest-matched result evidence. Test configured issuance, profile-off and validation refusals, and transitions from pending to terminal receipts.
 
 <a id="admin-48"></a>
-### ADMIN-48 · Agent hello operation versions
+### ADMIN-48 · Ratified hello silently accepts unknown versions on phase-two names
 
-**Closed.** The HTTP adapter checks each deferred operation against its catalog wire version before consulting the allowlist. Unknown pairs refuse the whole hello with `ADM_UNKNOWN_OPERATION`. See `game_wire_bad_input_is_refused_before_storage` and `postgres_game_hello_registers_catalogue_kinds`.
+**Evidence.** `docs/contracts/ADMIN_CONTROL_AGENT_WIRE_RATIFICATION.md:20`, `portal-rs/crates/admin/src/control/http.rs:330`, `portal-rs/crates/admin/src/control/http.rs:338`, `portal-rs/crates/admin/src/control/catalog.rs:220`.
+
+Ratification says an unknown name or version refuses the whole hello with ADM_UNKNOWN_OPERATION. The HTTP adapter skips phase-two operation names before checking their version. A hello containing a phase-two name and an unrecognized version can register the remainder instead of rejecting the request. Skipping recognized deferred entries is distinct from accepting an unknown version.
+
+Own portal-rs/crates/admin/src/control/http.rs, portal-rs/crates/admin/src/control/catalog.rs and portal-rs/crates/admin/src/control/http_tests.rs. Validate the pair against the catalog before dropping disabled-but-known capabilities, retaining ratified wire bytes and typed error codes. Prove successful registered read hello, known-disabled phase-two behavior and whole-request refusal for an unknown version.
+
+**Open.** The Game agent offers several versions of one operation when it negotiates wire versions, so refusing the whole hello could disconnect a newer agent. The adapter keeps skipping versions it does not know until the ratification covers negotiated offers.
 
 <a id="admin-49"></a>
 ### ADMIN-49 · Fresh PostgreSQL migration fails before admin/support cases initialize
