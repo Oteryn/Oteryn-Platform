@@ -391,9 +391,10 @@ async function assertShellCopy(page, locale, target, actor) {
     await expect(language).toHaveAttribute('aria-label', alternate === 'en' ? 'English' : 'Polski');
     await expect(language).toHaveAttribute('href', `/static/thais/shop-${alternate}.html?lang=${alternate}`);
     const legal = page.locator('footer.foot .foot-legal a');
-    await expect(legal).toHaveText([caption('shell-terms'), caption('shell-privacy')]);
+    await expect(legal).toHaveText([caption('shell-terms'), caption('shell-privacy'), caption('thais-foot-cookies')]);
     await expect(legal.first()).toHaveAttribute('href', `/${locale}/legal/terms`);
-    await expect(legal.last()).toHaveAttribute('href', `/${locale}/legal/privacy`);
+    await expect(legal.nth(1)).toHaveAttribute('href', `/${locale}/legal/privacy`);
+    await expect(legal.last()).toHaveAttribute('href', `/${locale}/legal/cookies`);
   }
   const home = /^\/(?:pl|en)\/?$/u.test(new URL(page.url()).pathname);
   const mobile = page.viewportSize().width <= 960;

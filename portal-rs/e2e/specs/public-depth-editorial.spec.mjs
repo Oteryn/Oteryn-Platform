@@ -46,8 +46,8 @@ test('events list links to published localized content and excludes archived eve
     await todayLink.click();
     await expect(page.locator('main h1')).toHaveText(title[lang]);
 
-    await redirect(page.request, '/events', '/pl/events');
-    await redirect(page.request, `/events/${event}`, `/pl/events/${event}`);
+    await redirect(page.request, '/events', '/pl/events', 301);
+    await redirect(page.request, `/events/${event}`, `/pl/events/${event}`, 301);
     await visit(page, `${prefix}?page=1`, 200, { lang, message: t.empty });
     await expect(page.locator('main a[href^="?page="]')).toHaveCount(0);
     await visit(page, `${prefix}?page=4294967295`, 200, { lang, message: t.empty });
