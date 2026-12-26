@@ -1,5 +1,5 @@
 title = Atlas świata
-help = Użyj poniższych przycisków albo ustaw fokus na mapie i przesuwaj ją strzałkami. Klawisze + i − zmieniają przybliżenie. Tab przenosi fokus poza mapę. Dane warstw są pod mapą, a współrzędne w adresie URL.
+help = Przesuń palcem w górę lub w dół, aby przewinąć stronę. Mapę przesuwaj przyciskami lub strzałkami. Klawisze + i − zmieniają przybliżenie. Tab opuszcza mapę. Link do mapy zachowuje wybrane miejsce.
 floor = Piętro
 zoom-in = Przybliż
 zoom-out = Oddal
@@ -19,3 +19,6 @@ search-button = Szukaj
 search-empty = Nie znaleziono pasujących znaczników NPC.
 
 version-stale = Ten link do atlasu dotyczy publikacji świata, która nie jest już aktywna.
+fullscreen = Pełny ekran
+exit-fullscreen = Wyjdź z pełnego ekranu
+fullscreen-failed = Nie udało się zmienić trybu pełnego ekranu.

@@ -17,7 +17,11 @@ the HTTP flag does not configure publication trust anchors. See the accepted
 
 ## Staff publication
 
-Open **Client downloads** from the staff panel with MFA and `downloads.manage`.
+Open **Client downloads** at `/admin/downloads` on `OTERYN_ADMIN_HOST` with
+`OTERYN_ADMIN_PANEL=true`, an active MFA-verified staff session, `admin.access`
+and `downloads.manage`. History remains visible when downloads are off.
+Publication requires `OTERYN_DOWNLOADS_ENABLED=true` and a valid pinned
+public Root for the selected channel.
 Pick a configured channel, select the policy and the complete signed metadata
 set, and publish. The page reports bundle validation and verification failures
 and shows up to 20 immutable publications per channel with the operator,
@@ -64,6 +68,9 @@ transaction rolls back the candidate and keeps the previous head.
 - `/{pl|en}/download` lists packages from the current verified stable release
   by default. `?channel=beta` selects beta independently. The page stays
   available when there is no current release.
+- `/{pl|en}/download/stable` and `/{pl|en}/download/beta` use the same size,
+  SHA-256 and package redirect as the index. An empty or expired channel
+  returns 404 here. The unprefixed aliases still redirect to Polish.
 - `/{pl|en}/download/<platform>` lists the verified packages for `windows`,
   `macos` or `linux` in the selected channel, with their explicit architectures.
   The legacy `/download/<platform>` alias redirects to the Polish page.

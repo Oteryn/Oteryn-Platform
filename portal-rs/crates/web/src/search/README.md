@@ -5,13 +5,17 @@ with Polish/English Fluent catalogs. Editorial and world queries use 2–80
 characters after whitespace normalization. Character queries use the public
 profile name rules, including a 64-byte limit. Control characters are rejected
 and `page` is 1–1000.
-Unknown parameters, types and malformed pagination answer 422. Database/source
-failure answers 503. Empty searches do not enumerate documents. Search responses
-are no-store/noindex. The existing locale/source WikiSearch limiter applies.
+Unknown parameters, types and malformed pagination answer 400. Invalid names
+in explicit character search answer 422. A failed single source answers 503.
+Empty searches do not enumerate documents. Search responses are no-store/noindex. The existing locale/source WikiSearch limiter applies.
 
-`kind` selects `news`, `pages`, `events`, `wiki`, `world` or `characters`.
-Omitting it searches editorial sources together. Paged sources return up to 20
-results, with an extra candidate to detect the next page and deterministic ties.
+An omitted or empty `kind` searches all configured sources. Results appear in
+editorial, world and character groups. Each group reads the same page number
+and returns at most 20 visible matches. A 21st match in any group enables Next.
+Partial results show a notice. If every applicable source fails, the page
+returns 503. A query outside character name rules still searches other sources.
+Use `kind=editorial` for editorial content alone or choose `news`, `pages`,
+`events`, `wiki`, `world` or `characters` for a single source.
 Editorial relevance weights titles above body text. PostgreSQL `simple` full-text
 queries are parameterized; wildcards and SQL syntax are never executed.
 
@@ -22,8 +26,6 @@ Governing references:
   identity, current visibility, freshness and independent privacy floor.
 - `docs/contracts/OTERYN_V2_PUBLIC_GAME_FAMILIES_EXTENSION_CONTRACT_PROPOSAL.md`,
   deny on missing freshness/privacy evidence. A proposal grants no extra fields.
-- Laravel public wiki search provides the 422/503 behavior reference. Publication
-  predicates mirror the current Rust news/pages/events/wiki public readers.
 
 The owning editorial crates depend on web, so adding reverse dependencies would
 create a cycle. `search.sql` is the narrow read-only query seam, with current
@@ -32,15 +34,16 @@ No cached document can make unpublished content eligible.
 
 World search requires `PORTAL_WIKI_ENTITIES_ENABLED=true` (off by default).
 Candidate queries read only keys and match presentation names; the binary injects
-`WorldStore::get_entity` to recheck current public eligibility. Current approved
+the selected catalog or WorldStore reader to recheck public eligibility.
+A changed publication discards the entire world group. Current approved
 name/key matching is repeated after this read, so a changed version cannot retain
 an obsolete name match. Source JSON and arbitrary descriptions are never rendered.
 
 Character search requires `PORTAL_PUBLIC_PROFILES_ENABLED=true` (off by
-default). The injected community provider matches a full name case-insensitively
-and preserves internal whitespace. It returns at most one current, public
+default) and configured profile privacy checks. The injected community
+provider matches a full name case-insensitively and preserves internal whitespace. It returns at most one current, public
 profile on the first page, with a percent-encoded local link. Incomplete or
-unavailable source or privacy evidence returns 503. Hidden and unknown
+unavailable evidence returns 503 in character-only searches. Hidden and unknown
 characters produce an empty result.
 
 Tests use isolated schemas in `PORTAL_TEST_DATABASE_URL`, printing a skip notice

@@ -784,19 +784,8 @@ async fn db_platform_alias_lists_only_verified_targets_in_each_locale() {
         .await
         .unwrap();
 
-    // The site already redirects /download/{slug} to /pl/download/{slug}.
-    // Its localized channel route must still yield to the platform destination.
-    let app = router(db.pool.clone(), ON).merge(
-        axum::Router::new()
-            .route(
-                "/pl/download/{channel}",
-                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
-            )
-            .route(
-                "/en/download/{channel}",
-                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
-            ),
-    );
+    // The platform route takes precedence over the localized channel route.
+    let app = router(db.pool.clone(), ON);
     let get = |uri: &str| {
         app.clone()
             .oneshot(Request::get(uri).body(Body::empty()).unwrap())
@@ -1009,6 +998,33 @@ async fn db_same_release_can_remove_only_revoked_artifacts() {
         original.metadata["1.stable.json"]
     );
 
+    let app = router(db.pool.clone(), ON);
+    for path in ["/en/download", "/en/download/stable", "/en/download/linux"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("/en/download/stable/rel-a/linux/x86_64"));
+        assert!(!html.contains("/en/download/stable/rel-a/windows/x86_64"));
+    }
+    for path in [
+        "/en/download/windows",
+        "/en/download/stable/rel-a/windows/x86_64",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
     policy.policy_revision = 3;
     let mut replacement = linux.clone();
     replacement.target_path = linux.target_path.replace("client.zip", "replacement.zip");
@@ -1065,5 +1081,93 @@ async fn db_sixteen_root_rotations_are_allowed_but_gaps_and_extra_roots_are_refu
             .unwrap(),
         root
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn db_download_aliases_follow_current_packages_and_expiry() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let signer = SignerFixture::new();
+    let downloads = Downloads::new(db.pool.clone(), ON, signer.roots());
+    let app = router(db.pool.clone(), ON);
+    let get = |path: &str| {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+    };
+    let digest = hex::encode(Sha256::digest(b"package"));
+    for channel in [Channel::Stable, Channel::Beta] {
+        let name = channel.as_str();
+        let mut policy = signer.policy(1, "rel-a", 1);
+        policy.channel = channel;
+        policy.artifacts[0].target_path =
+            format!("channels/{name}/releases/rel-a/windows/x86_64/client.zip");
+        let path = format!("/en/download/{name}");
+        let empty = get(&path).await.unwrap();
+        assert_eq!(empty.status(), StatusCode::NOT_FOUND);
+        assert_eq!(empty.headers()["cache-control"], "no-store");
+        assert_eq!(
+            get(&format!("{path}?channel=stable"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        downloads
+            .publish(&ALLOW, Uuid::now_v7(), signer.upload(policy))
+            .await
+            .unwrap();
+        for (lang, size) in [("en", "Download size 7 bytes"), ("pl", "Rozmiar pliku 7 B")] {
+            let package = format!("/{lang}/download/{name}/rel-a/windows/x86_64");
+            for suffix in [
+                format!("?channel={name}"),
+                format!("/{name}"),
+                format!("/windows?channel={name}"),
+            ] {
+                let page = get(&format!("/{lang}/download{suffix}")).await.unwrap();
+                assert_eq!(page.status(), StatusCode::OK);
+                assert_eq!(page.headers()["cache-control"], "no-store");
+                assert_eq!(page.headers()["content-language"], lang);
+                let body = to_bytes(page.into_body(), 100_000).await.unwrap();
+                let html = String::from_utf8_lossy(&body);
+                assert!(html.contains(&format!("href=\"{package}\"")));
+                assert!(html.contains(size));
+                assert!(html.contains(&format!("<code>{digest}</code>")));
+                assert!(!html.contains("https://downloads.oteryn.com/updates/"));
+            }
+            let (a, b) = tokio::join!(get(&package), get(&package));
+            for response in [a.unwrap(), b.unwrap()] {
+                assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+                assert_eq!(
+                    response.headers()["location"],
+                    format!(
+                        "https://downloads.oteryn.com/updates/{name}/targets/channels/{name}/releases/rel-a/windows/x86_64/{digest}.client.zip"
+                    )
+                );
+            }
+        }
+    }
+    sqlx::raw_sql("WITH expired AS (
+        INSERT INTO client_releases(id,channel_id,policy_revision,release_id,release_sequence,version_display,
+            policy,policy_file,metadata,versions,artifacts,expires_at,published_by)
+        SELECT uuidv7(), channel_id,2,release_id,release_sequence,version_display,
+            policy,policy_file,metadata,versions,artifacts,now(),published_by FROM client_releases
+        RETURNING id, channel_id)
+        UPDATE client_channels c SET active_publication_id=e.id FROM expired e WHERE e.channel_id=c.id")
+        .execute(&db.pool).await.unwrap();
+    for path in [
+        "/en/download/stable",
+        "/pl/download/beta",
+        "/en/download/windows",
+        "/en/download/stable/rel-a/windows/x86_64",
+    ] {
+        assert_eq!(get(path).await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+    let response = get("/en/download").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("No verified release"));
     db.close().await;
 }

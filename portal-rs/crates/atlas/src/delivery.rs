@@ -482,7 +482,11 @@ fn reference(v: &Value) -> Option<&str> {
 
 /// Read allow-listed entities using one database snapshot of the active world.
 pub async fn load(store: &WorldStore) -> Result<Snapshot, Error> {
-    let (version, entities) = store
+    published_snapshot(store).await?.ok_or(Error::Unavailable)
+}
+
+async fn published_snapshot(store: &WorldStore) -> Result<Option<Snapshot>, Error> {
+    store
         .public_snapshot(&[
             "Item",
             "Creature",
@@ -495,8 +499,8 @@ pub async fn load(store: &WorldStore) -> Result<Snapshot, Error> {
         ])
         .await
         .map_err(|_| Error::Unavailable)?
-        .ok_or(Error::Unavailable)?;
-    Snapshot::from_visible(version, entities)
+        .map(|(version, entities)| Snapshot::from_visible(version, entities))
+        .transpose()
 }
 
 pub fn encode(value: &str) -> String {

@@ -34,7 +34,7 @@
 | [ADMIN-30](#admin-30) | Generic report targets and dispositions are not linked to moderated objects | important | L | Game yes for in-client reporting/evidence. Owner approves handling and retention. | `portal-rs/crates/support/src/reports/web.rs:124`<br>`portal-rs/crates/support/src/reports.rs:83` |
 | [ADMIN-31](#admin-31) | Ticket assignment, priority and queue search | Implemented | M | Platform only | `portal-rs/crates/support/src/tickets/staff.rs:460` |
 | [ADMIN-32](#admin-32) | Ticket retention does not cover indefinitely active records | important | M | Game no. Owner sets retention/hold rules. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:319`<br>`portal-rs/crates/support/src/tickets/mod.rs:484` |
-| [ADMIN-33](#admin-33) | Contextual help and bug reporting | Implemented | S | Platform only | `portal-rs/crates/content/src/pages.rs:465` |
+| [ADMIN-33](#admin-33) | Staff help and panel bug reports | Implemented | S | Platform only | `portal-rs/crates/web/src/chrome.rs:674` |
 | [ADMIN-34](#admin-34) | Players lack support case follow-up tools | nice-to-have | M | Game no. Owner sets messaging and satisfaction policy. | `portal-rs/crates/support/src/tickets/page.html:7`<br>`portal-rs/crates/support/src/tickets/web.rs:111` |
 | [ADMIN-35](#admin-35) | Cross-case staff player history is fragmentary | important | M | Game yes if adding Game context. Owner decides data visibility. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:239`<br>`portal-rs/crates/admin/src/players/mod.rs:308` |
 | [ADMIN-36](#admin-36) | Catalog activation lacks a second approver and staff review | blocker-for-launch | M | Game no for workflow. Owner no; plan specifies independent approval. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:246`<br>`portal-rs/bin/oteryn-portal/src/catalog_cli.rs:41` |
@@ -338,7 +338,9 @@ Own portal-rs/crates/support/src/tickets/mod.rs, portal-rs/crates/support/src/ti
 <a id="admin-33"></a>
 ### ADMIN-33 · Contextual help and bug reporting
 
-**Evidence.** `portal-rs/crates/content/src/pages.rs:465`, `portal-rs/crates/support/src/tickets/web.rs:508`.
+**Evidence.** `portal-rs/crates/web/src/chrome.rs:674`, `portal-rs/e2e/specs/forum.spec.mjs:94`, `portal-rs/crates/support/src/tickets/web.rs:525`.
+
+The staff shell offers short Polish and English help for editorial work, forum moderation, access, support and other panel pages. When support tickets and the public origin are configured, the report link opens the existing technical ticket form on the public site. Staff enter the page name themselves. No panel address or case details are copied.
 
 Published and fallback pages offer ticket actions when available. Report a Bug opens the ticket form with the technical category and editable steps, expected result and actual result. These details are saved in the ordinary ticket conversation.
 

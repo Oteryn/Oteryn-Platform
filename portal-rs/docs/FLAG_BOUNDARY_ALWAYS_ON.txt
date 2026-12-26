@@ -1,23 +1,19 @@
 # Explicit always-on route registrations. S denotes a service.
 admission G /health
-internal G /admin/downloads
 internal G /admin/hunt-journal
 internal G /admin/public-projections
 internal G /admin/today
 internal G /{lang}/account/journal/items
 internal G /{lang}/support/appeals/{id}
-internal P /admin/downloads
 internal P /admin/media/{id}
 internal P /internal/v1/game-public/house
 internal P /internal/v1/game-public/world-online
-native G /admin/downloads
 native G /admin/hunt-journal
 native G /admin/public-projections
 native G /admin/today
 native G /metrics
 native G /{lang}/account/journal/items
 native G /{lang}/support/appeals/{id}
-native P /admin/downloads
 native P /admin/media/{id}
 native P /internal/v1/game-public/house
 native P /internal/v1/game-public/world-online
@@ -35,7 +31,6 @@ public G /admin/discovery/announcements/{id}
 public G /admin/discovery/events/{id}
 public G /admin/discovery/news/{id}
 public G /admin/discovery/pages/{id}
-public G /admin/downloads
 public G /admin/errors
 public G /admin/errors/{id}
 public G /admin/events/{id}/preview/{locale}/{revision}
@@ -68,7 +63,6 @@ public G /en
 public G /en/
 public G /en/account/security/native-devices
 public G /en/download
-public G /en/download/{channel}
 public G /en/faq
 public G /en/faq/{slug}
 public G /en/help
@@ -101,7 +95,6 @@ public G /pl
 public G /pl/
 public G /pl/account/security/native-devices
 public G /pl/download
-public G /pl/download/{channel}
 public G /pl/faq
 public G /pl/faq/{slug}
 public G /pl/help
@@ -196,7 +189,6 @@ public P /admin/discovery/announcements/{id}
 public P /admin/discovery/events/{id}
 public P /admin/discovery/news/{id}
 public P /admin/discovery/pages/{id}
-public P /admin/downloads
 public P /admin/errors/{id}/ignore
 public P /admin/errors/{id}/resolve
 public P /admin/forum/actions/{action}

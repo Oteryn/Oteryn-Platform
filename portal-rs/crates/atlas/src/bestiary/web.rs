@@ -369,7 +369,9 @@ async fn owner_page(
     };
     let (snapshot, map) = load_map(source, account, character, lang, &filters, now).await?;
     let overlay = match context.viewer {
-        Some(Extension(viewer)) => overlay::View::load(&viewer, &snapshot, &map, &query).await?,
+        Some(Extension(viewer)) => {
+            overlay::View::load(&viewer, &snapshot, &map, &query, lang).await?
+        }
         None => None,
     };
     // Carry the map viewport to the other language only while it is shown.

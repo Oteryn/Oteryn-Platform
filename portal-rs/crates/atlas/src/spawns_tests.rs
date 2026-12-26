@@ -635,6 +635,30 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         .status(),
         StatusCode::NO_CONTENT
     );
+    sqlx::query("UPDATE world_entities SET data=$1 WHERE version_id=$2 AND kind='Creature' AND key='visible'")
+        .bind(serde_json::json!({"definition":{"names":{"pl":"Wilk","en":"Wolf"}}}))
+        .bind(version).execute(&pool).await?;
+    let localized = |lang: &'static str| {
+        let uri = format!("{path}&lang={lang}");
+        let app = &app;
+        async move { json(call(app, "GET", &uri, None, None, "").await?).await }
+    };
+    let (pl, en) = tokio::join!(localized("pl"), localized("en"));
+    let pl = pl?;
+    assert_eq!(pl[0]["name"], "Wilk");
+    assert_eq!(en?[0]["name"], "Wolf");
+    assert_eq!(pl, localized("pl").await?);
+    assert!(pl[0].get("thumbnail").is_none());
+    assert_eq!(pl.as_array().ok_or("points")?.len(), 2);
+    assert_eq!(
+        call(&app, "GET", &format!("{path}&lang=xx"), None, None, "")
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    sqlx::query("UPDATE world_entities SET data='{}' WHERE version_id=$1 AND kind='Creature' AND key='visible'")
+        .bind(version).execute(&pool).await?;
     let same_commit = publish_test_map(&pool, directory.path()).await?;
     assert_ne!(same_commit, version);
     assert_eq!(

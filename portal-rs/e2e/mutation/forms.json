@@ -2949,12 +2949,12 @@
       ]
     },
     {
-      "source": "templates/content/announcements.html:23",
+      "source": "templates/content/announcements.html:25",
       "ordinal": 1,
       "action": "{{ action }}",
       "actionVariants": [
-        "/admin/announcements",
-        "/admin/announcements/{id}/edit"
+        "/admin/announcements{}",
+        "/admin/announcements/{id}/edit{}"
       ],
       "fields": [
         "_csrf",
@@ -6165,7 +6165,7 @@
       "route": "/admin/announcements",
       "sources": [
         {
-          "source": "crates/content/src/announcements_staff.rs:44",
+          "source": "crates/content/src/announcements_staff.rs:45",
           "handler": "create::"
         }
       ]
@@ -6175,7 +6175,7 @@
       "route": "/admin/announcements/{id}/edit",
       "sources": [
         {
-          "source": "crates/content/src/announcements_staff.rs:46",
+          "source": "crates/content/src/announcements_staff.rs:47",
           "handler": "update::"
         }
       ]
@@ -6185,7 +6185,7 @@
       "route": "/admin/announcements/{id}/revisions/{source}/restore",
       "sources": [
         {
-          "source": "crates/content/src/announcements_staff.rs:51",
+          "source": "crates/content/src/announcements_staff.rs:52",
           "handler": "restore::"
         }
       ]
