@@ -779,3 +779,27 @@ fn write_token(path: &std::path::Path, token: &str) {
         .write_all(token.as_bytes())
         .unwrap();
 }
+
+#[tokio::test]
+async fn release_readiness_requires_the_private_reply_without_redirects() {
+    let upstream = serve(
+        Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/release/health", get(|| async { "ok" }))
+            .route(
+                "/release-protocol3/health",
+                get(|| async { (StatusCode::TEMPORARY_REDIRECT, [("location", "/success")]) }),
+            )
+            .route("/success", get(|| async { StatusCode::OK })),
+    )
+    .await;
+    let issuer = client(&upstream.url);
+    assert!(issuer.ready().await);
+    let (login, protocol3) = tokio::join!(issuer.release_ready(false), issuer.release_ready(true));
+    assert!(!login && !protocol3);
+
+    let stalled =
+        serve(Router::new().route("/release/health", get(std::future::pending::<StatusCode>)))
+            .await;
+    assert!(!client(&stalled.url).release_ready(false).await);
+}

@@ -205,6 +205,23 @@ cancel with a valid session, CSRF token, recent sudo proof and password.
 Account closure projections require live closure work under the account lock.
 The world-backed Atlas reads return 503 when world data is off.
 
+## Mixed deployment profiles
+
+The gateway test enumerates the registered methods for each combination of
+`GATEWAY_NATIVE_LOGIN_ENABLED` and `GATEWAY_NATIVE_PROTOCOL3_ENABLED`. An
+enabled gateway requires its selected issuer probe to succeed. An issuer with
+only protocol 2 cannot qualify protocol 3. The private release listener reports
+`X-Native-Login: disabled` when intake is off and skips the issuer check.
+Public `/ready` continues to reflect issuer HTTP liveness in every profile.
+
+Keep `PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED` and its command identity
+configured to drain receipts when `OTERYN_CHARACTER_SERVICES_ENABLED` is off.
+The isolated Serve test checks the registered browser and private methods,
+including concurrent receipt replay. The worker test schedules statistics and
+league work in separate processes, then runs two consumers with intake off.
+It seeds every disabled job kind from the worker registry and checks that
+each remains pending with zero attempts while the termination finalizer runs.
+
 ## Retention and finalization exceptions
 
 | Job | Duty while intake or polling is off | Permitted writes |
