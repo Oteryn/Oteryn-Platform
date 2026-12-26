@@ -196,7 +196,9 @@ test('Bazaar staff saves fees and item restrictions and refuses invalid or unaut
       const catalogUnavailable = lang === 'pl'
         ? 'Zweryfikowany katalog gry jest niedostępny. Lista pokazuje wyłącznie ograniczenia portalu i nie nadaje zbywalności.'
         : 'The verified Game catalog is unavailable. This list shows Platform restrictions only; it grants no transferability.';
-      await expect(staff.getByText(catalogUnavailable, { exact: true })).toBeVisible();
+      // Other specs publish Game items for this World; the notice is shown only while there are none.
+      const catalogued = await staff.locator('form:has(input[name="action"][value="policy"])').count();
+      await expect(staff.getByText(catalogUnavailable, { exact: true })).toHaveCount(catalogued ? 0 : 1);
       await expect(staff.getByText(restriction.production_key, { exact: false })).toBeVisible();
       expect((await db.query(
         'SELECT world_id,minimum_value,denied FROM bazaar_item_restrictions WHERE id=$1', [request.fields.id],
