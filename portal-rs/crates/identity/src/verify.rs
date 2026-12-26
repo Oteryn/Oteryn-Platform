@@ -118,6 +118,19 @@ pub async fn consume(
     if used != 1 || !Accounts::mark_verified(&mut tx, id).await? {
         return Ok(None);
     }
+    // An earlier delivered link can win while a resend is still queued.
+    // Finish all outstanding deliveries under the account lock so the
+    // terminal outbox trigger removes their tokens in this transaction.
+    sqlx::query(
+        "UPDATE outbox SET state='done', leased_until=NULL, last_error=NULL,
+             updated_at=clock_timestamp()
+         WHERE kind='email.verify' AND state IN ('pending','running')
+           AND jsonb_typeof(payload)='object' AND payload ? 'token'
+           AND payload->>'account_id'=$1",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Some(id))
 }
@@ -220,6 +233,51 @@ async fn resend_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verification_finishes_outstanding_mail_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let db = crate::credentials_test_db::Database::open()
+            .await?
+            .ok_or("PostgreSQL required")?;
+        let password = "verification test password";
+        let mut tx = db.pool.begin().await?;
+        let id = Accounts::create(
+            &mut tx,
+            "pending@example.test",
+            &crate::password::hash(password)?,
+            "en",
+        )
+        .await?
+        .ok_or("account")?
+        .id;
+        issue(&mut tx, id, "en").await?;
+        let original = new_token()?;
+        sqlx::query(
+            "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+                     VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+        )
+        .bind(id)
+        .bind(token_hash(&original))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        assert_eq!(consume(&db.pool, &original, "wrong").await?, None);
+        let job = oteryn_db::outbox::claim(&db.pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("pending mail")?;
+        let (a, b) = tokio::join!(
+            consume(&db.pool, &original, password),
+            consume(&db.pool, &original, password)
+        );
+        let results = [a?, b?];
+        assert!(results.contains(&Some(id)) && results.contains(&None));
+        assert!(!oteryn_db::outbox::finish(&db.pool, &job, None, false).await?);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT state='done' AND NOT (payload ? 'token') AND payload ? 'token_sha256' FROM outbox WHERE id=$1")
+            .bind(job.id).fetch_one(&db.pool).await?);
+        db.close().await
+    }
 
     #[tokio::test]
     async fn verification_token_bad_input_is_refused_before_database_access()

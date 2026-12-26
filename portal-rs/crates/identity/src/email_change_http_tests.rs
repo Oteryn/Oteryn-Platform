@@ -572,6 +572,19 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
         ("/en/account/security/email", signed_in),
         ("/en/email-change/recover", guest),
     ] {
+        let response = app
+            .clone()
+            .oneshot(req(
+                "GET",
+                path,
+                &format!("__Host-oteryn_session={cookie}"),
+                "",
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains("We can’t send email right now."));
+        assert!(!html.contains("name=\"email\""));
         let form = format!(
             "_csrf={csrf}&current_email=delivery%40example.invalid&email=new%40example.invalid&email_confirmation=new%40example.invalid&current_password=test-password&recovery=true&proof={proof}"
         );
@@ -866,7 +879,7 @@ async fn configured_email_change_uses_portal_sender_fallback() -> TestResult {
     if let Ok(mode) = std::env::var(CHILD) {
         let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
         let worker = Worker::configured(pool);
-        if mode == "missing" {
+        if matches!(mode.as_str(), "missing" | "blank") {
             assert!(worker.is_err());
         } else {
             let worker = worker?.ok_or("email change worker disabled")?;
@@ -879,6 +892,7 @@ async fn configured_email_change_uses_portal_sender_fallback() -> TestResult {
         ("portal", None, Some("portal@example.invalid")),
         ("override", Some("security@example.invalid"), None),
         ("missing", None, None),
+        ("blank", None, Some("portal@example.invalid")),
     ] {
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command
@@ -894,6 +908,9 @@ async fn configured_email_change_uses_portal_sender_fallback() -> TestResult {
             .env_remove("OTERYN_MAIL_FROM")
             .env_remove("OTERYN_SMTP_TLS_MODE")
             .env_remove("OTERYN_SMTP_PORT");
+        if mode == "blank" {
+            command.env("OTERYN_SMTP_USERNAME", " ");
+        }
         if let Some(from) = smtp_from {
             command.env("OTERYN_SMTP_FROM", from);
         }
