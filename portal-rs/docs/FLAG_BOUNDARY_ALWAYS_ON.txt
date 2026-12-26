@@ -213,6 +213,7 @@ public P /admin/status/incidents
 public P /admin/status/incidents/{id}/resolve
 public P /admin/status/incidents/{id}/update
 public P /admin/status/maintenance
+public P /admin/status/maintenance/{id}
 public P /admin/world-operations
 public P /admin/world-operations/{id}
 public P /api/v1/game-auth/device-sessions/{*rest}
