@@ -198,6 +198,75 @@ fn valid_character_segment(segment: &str) -> bool {
         })
 }
 
+/// Entry routes are merged only by the mounted viewer. Deserialize with the
+/// viewer's own allowlist, leaving publication-specific bounds to the viewer.
+pub fn atlas_entries<C: serde::de::DeserializeOwned + serde::Serialize + Send + 'static>() -> Router
+{
+    Router::new()
+        .route("/atlas", get(atlas_entry::<C>))
+        .route("/atlas/{floor}/{x}/{y}", get(atlas_entry::<C>))
+}
+
+async fn atlas_entry<C: serde::de::DeserializeOwned + serde::Serialize>(
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let raw = uri.query().unwrap_or_default();
+    let bad = StatusCode::BAD_REQUEST;
+    if raw.len() > 4096
+        || percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .is_err()
+    {
+        return Err(bad);
+    }
+    let coordinates: C = serde_urlencoded::from_str(raw).map_err(|_| bad)?;
+    let suffix = crate::chrome::query_suffix(coordinates);
+    let mut x = false;
+    let mut y = false;
+    let mut z = false;
+    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        match key.as_ref() {
+            "x" => x = true,
+            "y" => y = true,
+            "z" => z = true,
+            "q" if value.chars().count() > 256 || value.chars().any(char::is_control) => {
+                return Err(bad);
+            }
+            _ => {}
+        }
+    }
+    if x != y {
+        return Err(bad);
+    }
+    let path = if let Some(tail) = uri.path().strip_prefix("/atlas/") {
+        if x || y || z {
+            return Err(bad);
+        }
+        let mut parts = tail.split('/');
+        let floor = parts.next().ok_or(bad)?.parse::<u8>().map_err(|_| bad)?;
+        let x = parts.next().ok_or(bad)?.parse::<u32>().map_err(|_| bad)?;
+        let y = parts.next().ok_or(bad)?.parse::<u32>().map_err(|_| bad)?;
+        format!("/atlas/{floor}/{x}/{y}")
+    } else {
+        "/atlas".into()
+    };
+    Ok(localized_entry(&headers, &path, &suffix))
+}
+
+pub fn localized_entry(headers: &HeaderMap, path: &str, suffix: &str) -> Response {
+    let lang = oteryn_ui::preferred_language(headers);
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        [
+            (header::LOCATION, format!("/{lang}{path}{suffix}")),
+            (header::CACHE_CONTROL, "no-store".into()),
+            (header::VARY, "Accept-Language, Cookie".into()),
+        ],
+    )
+        .into_response()
+}
+
 pub fn router() -> Router {
     let aliases = MAPPINGS.iter().fold(Router::new(), |router, (old, _)| {
         router.route(old, get(redirect))
@@ -211,6 +280,62 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn atlas_entry_locales_and_coordinates() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct View {
+            x: Option<u32>,
+            y: Option<u32>,
+            z: Option<u8>,
+            zoom: Option<u32>,
+            q: Option<String>,
+        }
+        let app = router().merge(atlas_entries::<View>());
+        for (lang, path) in [
+            ("en", "/atlas/7/100/200?zoom=3&q=East+Gate"),
+            ("pl", "/atlas?x=12&y=34&z=7"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("cookie", format!("portal_language={lang}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/{lang}{path}")
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        for path in [
+            "/atlas/256/0/0",
+            "/atlas/7/-1/2",
+            "/atlas/1/2/3?z=1",
+            "/atlas?x=3",
+            "/atlas?q=%00",
+            "/atlas?other=3",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+        assert_eq!(
+            router()
+                .fallback(redirect)
+                .oneshot(Request::get("/atlas").body(Body::empty())?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn wiki_entity_aliases_preserve_public_route_decisions()
     -> Result<(), Box<dyn std::error::Error>> {

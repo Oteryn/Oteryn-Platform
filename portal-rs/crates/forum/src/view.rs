@@ -40,6 +40,7 @@ pub fn text(lang: &str, key: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Screen {
     Index,
+    Discovery,
     Board,
     Thread,
     Preferences,
@@ -65,6 +66,9 @@ pub struct Page {
     pub boards: Vec<Board>,
     pub board: Option<Board>,
     pub topics: Vec<Topic>,
+    pub matches: Vec<crate::model::Match>,
+    pub search: String,
+    pub view: String,
     pub thread: Option<Thread>,
     pub posts: Vec<PostView>,
     pub profile_posts: Vec<(Uuid, String)>,
@@ -103,6 +107,9 @@ impl Page {
             boards: vec![],
             board: None,
             topics: vec![],
+            matches: vec![],
+            search: String::new(),
+            view: String::new(),
             thread: None,
             posts: vec![],
             profile_posts: vec![],
@@ -153,7 +160,39 @@ impl Page {
     }
 
     pub fn page_url(&self, page: u32) -> String {
-        format!("?lang={}&page={page}", self.lang)
+        if self.screen != Screen::Discovery {
+            return format!("?lang={}&page={page}", self.lang);
+        }
+        self.page_query(&self.lang, page)
+    }
+
+    fn page_query(&self, lang: &str, page: u32) -> String {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if self.staff {
+            query.append_pair("lang", lang);
+        }
+        query.append_pair("page", &page.to_string());
+        if !self.view.is_empty() {
+            query.append_pair("view", &self.view);
+        }
+        if !self.search.is_empty() {
+            query.append_pair("q", &self.search);
+        }
+        format!("?{}", query.finish())
+    }
+
+    pub fn set_alternate(&mut self, path: &str) {
+        let lang = &self.chrome.alternate_lang;
+        let prefix = if self.staff {
+            "/admin/forum".to_owned()
+        } else {
+            format!("/{lang}/forum")
+        };
+        let mut url = format!("{prefix}{path}{}", self.page_query(lang, self.page));
+        if let Some((id, _)) = self.quote {
+            url.push_str(&format!("&quote={id}#reply"));
+        }
+        self.chrome.alternate_url = url;
     }
 
     pub fn permitted(&self, scope: &str) -> bool {

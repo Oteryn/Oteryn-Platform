@@ -120,6 +120,7 @@ impl profiles::Privacy for Authority {
                 return Ok(profiles::details::Visibility::default());
             };
             Ok(profiles::details::Visibility {
+                status: p.show_status,
                 guild: p.show_guild,
                 house: p.show_house,
                 skills: p.show_skills,

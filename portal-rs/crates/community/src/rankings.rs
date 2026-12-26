@@ -59,6 +59,7 @@ impl PublicVisibility for UnavailableVisibility {
 }
 #[derive(Clone)]
 struct Rankings {
+    loyalty: bool,
     db: PgPool,
     enabled: bool,
     visibility: Arc<dyn PublicVisibility>,
@@ -84,12 +85,16 @@ pub fn configured_router(db: PgPool) -> Router {
 
 async fn limit_rankings(
     Extension(limiter): Extension<RateLimiter>,
-    Path((locale, _)): Path<(String, String)>,
+    Path(route): Path<RankingPath>,
     ClientSource(ip): ClientSource,
     request: Request,
     next: Next,
 ) -> Response {
-    let lang = match locale.as_str() {
+    let lang = match route
+        .lang
+        .as_deref()
+        .unwrap_or_else(|| oteryn_ui::preferred_language(request.headers()))
+    {
         "pl" => Language::Pl,
         "en" => Language::En,
         _ => return StatusCode::NOT_FOUND.into_response(),
@@ -104,9 +109,25 @@ async fn limit_rankings(
 }
 
 pub fn router(db: PgPool, enabled: bool, visibility: Arc<dyn PublicVisibility>) -> Router {
+    routes(
+        db,
+        enabled,
+        visibility,
+        std::env::var("OTERYN_ACCOUNT_BADGES_ENABLED").as_deref() == Ok("true"),
+    )
+}
+
+fn routes(
+    db: PgPool,
+    enabled: bool,
+    visibility: Arc<dyn PublicVisibility>,
+    loyalty: bool,
+) -> Router {
     Router::new()
         .route("/{lang}/rankings/{kind}", get(handle))
+        .route("/rankings/{kind}", get(handle))
         .with_state(Rankings {
+            loyalty,
             db,
             enabled,
             visibility,
@@ -128,7 +149,12 @@ const KINDS: &[(&str, u8)] = &[
     ("shielding", 8),
     ("fishing", 9),
 ];
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
+struct RankingPath {
+    lang: Option<String>,
+    kind: String,
+}
+#[derive(Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Filters {
     skill: Option<String>,
@@ -253,10 +279,14 @@ fn malformed(raw: &str) -> bool {
 }
 async fn handle(
     State(state): State<Rankings>,
-    Path((locale, kind)): Path<(String, String)>,
+    Path(RankingPath { lang: locale, kind }): Path<RankingPath>,
+    headers: axum::http::HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let lang = match locale.as_str() {
+    let lang = match locale
+        .as_deref()
+        .unwrap_or_else(|| oteryn_ui::preferred_language(&headers))
+    {
         "pl" => Language::Pl,
         "en" => Language::En,
         _ => return StatusCode::NOT_FOUND.into_response(),
@@ -288,10 +318,8 @@ async fn handle(
     if !(1..=MAX_ROWS / PAGE_SIZE).contains(&number) || page_number != number.to_string() {
         return failure(lang, StatusCode::BAD_REQUEST, "rankings-bad-query");
     }
-    let kind = filters.skill.as_deref().unwrap_or(&kind);
-    let Some((_, category)) = KINDS.iter().find(|(k, _)| *k == kind) else {
-        return failure(lang, StatusCode::NOT_FOUND, "rankings-not-found");
-    };
+    let path_kind = kind;
+    let kind = filters.skill.as_deref().unwrap_or(&path_kind);
     let vocation = filters.vocation.as_deref().unwrap_or("0");
     if !matches!(vocation, "0" | "1" | "2" | "3" | "4" | "5") {
         return failure(lang, StatusCode::BAD_REQUEST, "rankings-bad-query");
@@ -302,6 +330,28 @@ async fn handle(
         .is_some_and(|w| uuid::Uuid::parse_str(w).map_or(true, |id| id.to_string() != *w))
     {
         return failure(lang, StatusCode::BAD_REQUEST, "rankings-bad-query");
+    }
+    if kind == "loyalty" && state.loyalty {
+        let Some(world) = filters
+            .world
+            .as_deref()
+            .filter(|w| crate::world_directories::world_id(w))
+        else {
+            return failure(lang, StatusCode::BAD_REQUEST, "rankings-bad-query");
+        };
+        let locale = lang.code();
+        return axum::response::Redirect::to(&format!("/{locale}/rankings/loyalty/{world}"))
+            .into_response();
+    }
+    let Some((_, category)) = KINDS.iter().find(|(k, _)| *k == kind) else {
+        return failure(lang, StatusCode::NOT_FOUND, "rankings-not-found");
+    };
+    if locale.is_none() {
+        return oteryn_web::redirects::localized_entry(
+            &headers,
+            &format!("/rankings/{path_kind}"),
+            &oteryn_web::chrome::query_suffix(&filters),
+        );
     }
     let mut page = Page::new(lang);
     page.kind = kind.into();
@@ -317,7 +367,18 @@ async fn handle(
         page.headings.pop();
     }
     let result = load_selected(&state, lang, &mut page, *category, filters.world.as_deref()).await;
-    match result {
+    if state.loyalty && crate::world_directories::world_id(&page.world) {
+        page.kinds.push((
+            "loyalty".into(),
+            if locale.as_deref() == Some("en") {
+                "Loyalty"
+            } else {
+                "Lojalność"
+            }
+            .into(),
+        ));
+    }
+    let mut response = match result {
         Ok(()) => page.response(StatusCode::OK),
         Err(Unavailable::NotFound) => {
             page.message = lang.text("rankings-not-found");
@@ -328,7 +389,19 @@ async fn handle(
             page.message = lang.text("rankings-unavailable");
             page.response(StatusCode::SERVICE_UNAVAILABLE)
         }
+    };
+    let mut alternate = filters;
+    if !page.world.is_empty() {
+        alternate.world = Some(page.world);
     }
+    response
+        .extensions_mut()
+        .insert(oteryn_web::chrome::AlternateUrl::localized(
+            lang.code(),
+            &format!("/rankings/{path_kind}"),
+            &oteryn_web::chrome::query_suffix(alternate),
+        ));
+    response
 }
 
 async fn load_selected(
@@ -709,4 +782,101 @@ async fn home_top_inner(
     }
     cut.validate(db, &subject, &privacy_cut).await?;
     Ok((shown, as_of))
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+    const WORLD: &str = "01900000-0000-7000-8000-000000000001";
+
+    #[tokio::test]
+    async fn ranking_entry_locales_and_limits() -> Result {
+        let db = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for (enabled, path, status) in [
+            (false, "/rankings/level", 404),
+            (true, "/rankings/other", 404),
+            (true, "/rankings/fishing?page=21", 400),
+            (true, "/rankings/level?skill=loyalty", 404),
+        ] {
+            let r = routes(db.clone(), enabled, Arc::new(UnavailableVisibility), false)
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(r.status().as_u16(), status);
+        }
+        let app = routes(db, true, Arc::new(UnavailableVisibility), true);
+        for lang in ["en", "pl"] {
+            let path = format!("/rankings/level?skill=magic&world={WORLD}&vocation=1&page=2");
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header("accept-language", lang)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(r.headers()[header::LOCATION], format!("/{lang}{path}"));
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/{lang}/rankings/experience?skill=loyalty&world={WORLD}&vocation=0"
+                    ))
+                    .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                r.headers()[header::LOCATION],
+                format!("/{lang}/rankings/loyalty/{WORLD}")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_ranking_alternates_and_loyalty_choice() -> Result {
+        let d = crate::audit06_test_db::Database::new().await?;
+        sqlx::query("INSERT INTO world_status(id,name) VALUES ($1::uuid,'North')")
+            .bind(WORLD)
+            .execute(&d.db)
+            .await?;
+        sqlx::query("UPDATE public_projection_state SET highest_epoch=1")
+            .execute(&d.db)
+            .await?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let payload = serde_json::json!({"world_id":WORLD,"category":1,"filter":1,"computed_at":now.to_string(),"rows":[]});
+        sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+            VALUES ('highscores','',true,1,1,$1,'null'),('highscores',$2,false,1,1,$1,$3)")
+            .bind(now).bind(format!("{WORLD}:1:1")).bind(payload).execute(&d.db).await?;
+        struct Public;
+        impl PublicVisibility for Public {
+            fn is_hidden<'a>(&'a self, _: &'a str) -> VisibilityFuture<'a, bool> {
+                Box::pin(async { Ok(false) })
+            }
+        }
+        for (lang, other, enabled) in [("en", "pl", true), ("pl", "en", false)] {
+            let suffix = format!("/rankings/level?world={WORLD}&vocation=1&page=1");
+            let response = routes(d.db.clone(), true, Arc::new(Public), enabled)
+                .oneshot(Request::get(format!("/{lang}{suffix}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<oteryn_web::chrome::AlternateUrl>()
+                    .ok_or("alternate")?
+                    .0,
+                format!("/{other}{suffix}")
+            );
+            let html = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 100000)
+                    .await?
+                    .to_vec(),
+            )?;
+            assert_eq!(html.contains("value=\"loyalty\""), enabled);
+        }
+        d.close().await
+    }
 }

@@ -93,16 +93,32 @@ pub fn configured_router<S: Clone + Send + Sync + 'static>(db: PgPool) -> Router
     router(
         db.clone(),
         Arc::new(crate::privacy::Authority::configured(db)),
-        Config {
-            enabled: std::env::var("PORTAL_ONLINE_ENABLED").as_deref() == Ok("true"),
+        Config::from_env(|key| std::env::var(key).ok()),
+    )
+}
+impl Config {
+    pub(crate) fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: get("PORTAL_ONLINE_ENABLED").as_deref() == Some("true"),
             stale_after: Duration::from_secs(
-                std::env::var("PORTAL_ONLINE_STALE_SECONDS")
-                    .ok()
+                get("PORTAL_ONLINE_STALE_SECONDS")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(FRESHNESS_SECONDS),
             ),
-        },
-    )
+        }
+    }
+    pub(crate) fn current(&self, observed: i64, through: i64, serving: i64) -> bool {
+        let (Ok(observed), Ok(through), Ok(serving)) = (
+            u64::try_from(observed),
+            u64::try_from(through),
+            u64::try_from(serving),
+        ) else {
+            return false;
+        };
+        self.enabled
+            && watermark_is_fresh(through, serving)
+            && !roster_is_stale(observed, through, serving, self.stale_after)
+    }
 }
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]

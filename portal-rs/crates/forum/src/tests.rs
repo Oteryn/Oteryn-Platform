@@ -391,3 +391,174 @@ async fn subscription_limit(pool: &PgPool) -> Result {
     assert!(player::subscription(&mut tx, &mail, "public", reader, new, true, false).await?);
     Ok(())
 }
+
+#[test]
+fn discovery_input_and_language_links() -> Result {
+    use model::Discovery;
+    for (q, view, page) in [
+        ("x", "recent", 1),
+        ("ab\n", "", 1),
+        ("abc", "other", 1),
+        ("", "", 0),
+        ("", "", 1001),
+        (&"ą".repeat(81), "", 1),
+    ] {
+        assert!(
+            Discovery {
+                q: q.into(),
+                view: view.into(),
+                page,
+                lang: None
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    for (lang, other) in [("pl", "en"), ("en", "pl")] {
+        let chrome = oteryn_ui::Registry::default().chrome(
+            lang,
+            &format!("/{lang}/forum/search"),
+            Default::default(),
+        );
+        let mut page = view::Page::new(chrome, lang.into(), false, view::Screen::Discovery);
+        let mut query = Discovery {
+            q: "  A   & B ".into(),
+            view: "unanswered".into(),
+            page: 2,
+            lang: None,
+        };
+        query.validate()?;
+        page.search = query.q;
+        page.view = query.view;
+        page.page = query.page;
+        page.set_alternate("/search");
+        assert_eq!(
+            page.chrome.alternate_url,
+            format!("/{other}/forum/search?page=2&view=unanswered&q=A+%26+B")
+        );
+        assert_eq!(page.page_url(3), "?page=3&view=unanswered&q=A+%26+B");
+        page.search.clear();
+        page.view.clear();
+        page.set_alternate("/boards/1");
+        assert_eq!(
+            page.chrome.alternate_url,
+            format!("/{other}/forum/boards/1?page=2")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_forum_discovery_readable_topics() -> Result {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    forum_database(&url, discovery_cases).await
+}
+
+async fn discovery_cases(pool: &PgPool) -> Result {
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    async fn send<S>(
+        mut app: S,
+        request: Request<Body>,
+    ) -> std::result::Result<S::Response, S::Error>
+    where
+        S: axum::ServiceExt<Request<Body>>,
+    {
+        app.call(request).await
+    }
+    oteryn_db::migrate(pool).await?;
+    let mut tx = pool.begin().await?;
+    let owner = account(&mut tx, 2, true).await?;
+    let mut threads = vec![];
+    for scope in ["public", "signed-in", "staff"] {
+        let board: Uuid = sqlx::query_scalar(
+            "INSERT INTO forum_boards(name_pl,name_en,position,visibility)
+             VALUES($1,$1,10,$1) RETURNING id",
+        )
+        .bind(scope)
+        .fetch_one(&mut *tx)
+        .await?;
+        let thread = model::create_thread(&mut tx, board, owner, scope).await?;
+        model::add_post(&mut tx, thread, owner, "Map <route>", None).await?;
+        threads.push(thread);
+    }
+    let (reply, _) = model::add_post(&mut tx, threads[0], owner, "Later map", None).await?;
+    tx.commit().await?;
+    let mut query = model::Discovery {
+        q: "MAP".into(),
+        page: 1,
+        ..Default::default()
+    };
+    query.validate()?;
+    for (audience, count) in [
+        (Audience::Guest, 1),
+        (Audience::Player(owner), 2),
+        (Audience::Staff(owner), 3),
+    ] {
+        let results = model::discover(pool, audience, "en", &query).await?;
+        assert_eq!(results.len(), count);
+        assert_eq!(results[0].replies, 1);
+        assert_eq!(results[0].post, reply);
+    }
+    query.view = "unanswered".into();
+    assert!(
+        model::discover(pool, Audience::Guest, "en", &query)
+            .await?
+            .is_empty()
+    );
+    sqlx::query("UPDATE forum_posts SET deleted_at=now() WHERE id=$1")
+        .bind(reply)
+        .execute(pool)
+        .await?;
+    let read = || model::discover(pool, Audience::Guest, "en", &query);
+    let (one, two) = tokio::join!(read(), read());
+    for result in [one?, two?] {
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].snippet, "Map <route>");
+        assert_eq!(result[0].replies, 0);
+    }
+    let mut registry = oteryn_ui::Registry::default();
+    let app = player::configured_router(pool.clone(), &mut registry)?
+        .layer(Extension(registry.chrome(
+            "en",
+            "/en/forum/search",
+            Default::default(),
+        )))
+        .layer(Extension(oteryn_web::Language::En))
+        .layer(Extension(ConnectInfo(
+            "127.0.0.1:5500".parse::<std::net::SocketAddr>()?,
+        )));
+    let request = || Request::get("/en/forum/search?view=unanswered&q=map").body(Body::empty());
+    let r = send(app.clone(), request()?).await?;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = String::from_utf8(to_bytes(r.into_body(), 1_000_000).await?.to_vec())?;
+    assert!(body.contains("Map &#60;route&#62;"));
+    assert!(!body.contains("Later map"));
+    sqlx::query("UPDATE forum_threads SET deleted_at=now() WHERE id=$1")
+        .bind(threads[0])
+        .execute(pool)
+        .await?;
+    assert!(read().await?.is_empty());
+    let policy = oteryn_web::ratelimit::NamedPolicy::WikiSearch;
+    // Fill both sides of a possible minute boundary using the route's actual key.
+    let charged = sqlx::query("UPDATE web_rate_limits SET count=$1 WHERE limiter_name=$2")
+        .bind(policy.limit())
+        .bind(policy.name())
+        .execute(pool)
+        .await?;
+    assert_eq!(charged.rows_affected(), 1);
+    sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold)
+      SELECT limiter_name,key_hash,window_start+interval '1 minute',count,limit_threshold FROM web_rate_limits WHERE limiter_name=$1")
+      .bind(policy.name()).execute(pool).await?;
+    assert_eq!(
+        send(app, request()?).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    Ok(())
+}

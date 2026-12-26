@@ -286,8 +286,11 @@ struct Page {
     level: String,
     vocation_label: String,
     vocation: String,
+    world_label: String,
+    world: String,
     online_label: String,
-    unavailable: String,
+    online: String,
+    skills_link: Option<(String, String)>,
     sections: Vec<(String, String)>,
     premium_badge: Option<(&'static str, String)>,
     comment: String,
@@ -317,6 +320,17 @@ fn page(en: bool, status: StatusCode, message: &str, character: Option<Character
         .iter()
         .any(|(key, _)| key == PREMIUM_BADGE)
         .then(|| (PREMIUM_BADGE, badge_text(en, PREMIUM_BADGE)));
+    let language = if en {
+        oteryn_web::Language::En
+    } else {
+        oteryn_web::Language::Pl
+    };
+    let skills_link = c.skills_link.then(|| {
+        (
+            format!("/{lang}/characters/{}/skills", segment(&c.name)),
+            text(en, "skills"),
+        )
+    });
     let page = Page {
         lang,
         featured,
@@ -329,9 +343,23 @@ fn page(en: bool, status: StatusCode, message: &str, character: Option<Character
         level_label: text(en, "level"),
         level: c.level,
         vocation_label: text(en, "vocation"),
-        vocation: c.vocation.to_string(),
+        vocation: match c.vocation {
+            1..=5 => language.text(&format!("rankings-vocation-{}", c.vocation)),
+            6 => language.text("rankings-vocation-none"),
+            _ => text(en, "unavailable"),
+        },
+        world_label: language.text("rankings-world"),
+        world: c.world.unwrap_or_else(|| text(en, "unavailable")),
         online_label: text(en, "online"),
-        unavailable: text(en, "unavailable"),
+        online: text(
+            en,
+            match c.online {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unavailable",
+            },
+        ),
+        skills_link,
         sections: c
             .sections
             .into_iter()
@@ -411,6 +439,12 @@ struct Character {
     name: String,
     level: String,
     vocation: u8,
+    #[serde(skip)]
+    world: Option<String>,
+    #[serde(skip)]
+    online: Option<bool>,
+    #[serde(skip)]
+    skills_link: bool,
     #[serde(skip)]
     sections: Vec<(&'static str, Option<String>)>,
     #[serde(skip)]
@@ -508,6 +542,12 @@ async fn load(
     if !state.privacy.visible(id).await? {
         return Ok(None);
     }
+    if include_details
+        && let Ok(picker) =
+            crate::world_directories::WorldPicker::load(&state.db, Some(world)).await
+    {
+        character.world = Some(picker.selected_name().to_owned());
+    }
     let mut fields = state.privacy.fields(id).await.unwrap_or_default();
     fields.guild &= value["guild_visible"] == true;
     let subject = include_details.then(|| details::Subject {
@@ -583,6 +623,36 @@ async fn load(
     } else {
         Vec::new()
     };
+    // The profile and roster share the projection fence. A name must already
+    // have belonged to this character when the world observed the roster.
+    let presence = if let (Some(subject), DetailSource::Stored(config)) = (&subject, &state.details)
+        && config.online.enabled
+        && fields.status
+    {
+        sqlx::query_as::<_, (bool, i64, i64)>(
+          "SELECT (r.payload->'characters') @> jsonb_build_array(jsonb_build_object('name',$4::text)),
+                  r.watermark,w.watermark
+           FROM public_snapshots r
+           JOIN public_snapshots w ON w.family=r.family AND w.is_watermark AND w.subject='' AND w.epoch=r.epoch
+           JOIN public_snapshots p ON p.family='character_profile' AND NOT p.is_watermark
+             AND p.subject=$1 AND p.epoch=r.epoch
+           WHERE r.family='world_online' AND NOT public_projection_conflicted(r.family)
+             AND NOT r.is_watermark AND r.subject=$2 AND r.epoch=$3::numeric
+             AND jsonb_typeof(r.payload->'characters')='array'
+             AND coalesce(p.profile_name_observed_at,p.watermark)<=r.watermark
+             AND r.watermark<=w.watermark
+             AND NOT EXISTS (SELECT 1 FROM public_snapshots other WHERE other.family=p.family
+               AND other.epoch=p.epoch AND NOT other.is_watermark AND other.subject<>p.subject
+               AND other.payload#>>'{profile,0,name}'=$4 AND other.payload#>>'{profile,0,world_id}'=$2)",
+        )
+        .bind(&subject.character_id)
+        .bind(world)
+        .bind(epoch)
+        .bind(&character.name)
+        .fetch_optional(&mut *final_cut).await?
+    } else {
+        None
+    };
     let mut achievement_through = None;
     if let Some(found) = badges
         && details::badge_candidate(&mut final_cut, found.profile, world, &character.name)
@@ -619,7 +689,19 @@ async fn load(
         return Err(Unavailable);
     }
     if let Some(subject) = &subject {
-        let extra = external.unwrap_or_else(|| details::assemble(records, subject, value, current));
+        let mut extra =
+            external.unwrap_or_else(|| details::assemble(records, subject, value, current));
+        if let DetailSource::Stored(config) = &state.details {
+            if let Some((online, observed, through)) = presence
+                && config.online.current(observed, through, current)
+            {
+                character.online = Some(online);
+            }
+            character.skills_link = fields.skills && extra.skills.is_some();
+            if !config.inline_skills {
+                extra.skills = None;
+            }
+        }
         add_details(&mut character, value, extra, &fields);
     }
     Ok(Some((id.clone(), character, fields)))

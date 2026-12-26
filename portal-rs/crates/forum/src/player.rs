@@ -76,8 +76,13 @@ pub fn configured_router(
             oteryn_web::session::middleware,
         ))
         .with_state(state.clone());
+    let limiter = oteryn_web::ratelimit::RateLimiter::new(state.pool.clone());
     Ok(public
         .merge(staff::routes(state, navigation.clone())?)
+        .layer(middleware::from_fn_with_state(
+            limiter,
+            oteryn_web::ratelimit::supply,
+        ))
         .layer(DefaultBodyLimit::max(110 * 1024))
         .layer(middleware::from_fn(private))
         .route(
@@ -106,6 +111,7 @@ pub fn configured_router(
 pub fn read_routes(base: &str) -> Router<Web> {
     Router::new()
         .route(base, get(index))
+        .route(&format!("{base}/search"), get(discover))
         .route(&format!("{base}/boards/{{id}}"), get(board))
         .route(&format!("{base}/threads/{{id}}"), get(thread))
         .route(&format!("{base}/posts/{{id}}"), get(permalink))
@@ -290,6 +296,47 @@ async fn index(
     ))
 }
 
+async fn discover(
+    State(state): State<Web>,
+    _: oteryn_web::ratelimit::RateLimit<oteryn_web::ratelimit::WikiSearch>,
+    Path(route): Path<Route>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    Extension(chrome): Extension<Chrome>,
+    Extension(session): Extension<BrowserSession>,
+    staff: Staff,
+) -> Result<Response, StatusCode> {
+    if uri.query().is_some_and(|q| q.len() > 4096) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let axum::extract::Query(mut query) =
+        axum::extract::Query::<model::Discovery>::try_from_uri(&uri)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let reader = Reader::new(&route, query.lang.as_deref(), staff, chrome)?;
+    Ok(reader.response(
+        async {
+            query.validate()?;
+            let audience = reader.audience(&state.pool, &session).await?;
+            let mut page = reader
+                .page(&state, &session, audience, Screen::Discovery)
+                .await?;
+            page.title = page.tr(if query.q.is_empty() {
+                &query.view
+            } else {
+                "search-results"
+            });
+            page.matches = model::discover(&state.pool, audience, &page.lang, &query).await?;
+            page.next = query.page < 1000 && page.matches.len() > PAGE_SIZE as usize;
+            page.matches.truncate(PAGE_SIZE as usize);
+            page.page = query.page;
+            page.search = query.q;
+            page.view = query.view;
+            page.set_alternate("/search");
+            Ok(page.render())
+        }
+        .await,
+    ))
+}
+
 async fn board(
     State(state): State<Web>,
     Path(route): Path<Route>,
@@ -316,6 +363,7 @@ async fn board(
             page.page = paging.page;
             page.title = board.name(&page.lang).into();
             page.board = Some(board);
+            page.set_alternate(&format!("/boards/{id}"));
             Ok(page.render())
         }
         .await,
@@ -369,6 +417,11 @@ async fn thread(
         page.title = thread.title.clone();
         page.board = Some(board);
         page.thread = Some(thread);
+        page.set_alternate(&format!("/threads/{id}"));
+        if page.reported && let Some(report) = paging.report {
+            let url = &mut page.chrome.alternate_url;
+            url.insert_str(url.find('#').unwrap_or(url.len()), &format!("&report={report}"));
+        }
         Ok(page.render())
     }.await))
 }

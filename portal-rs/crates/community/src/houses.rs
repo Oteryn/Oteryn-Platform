@@ -164,6 +164,89 @@ fn configured<S: Clone + Send + Sync + 'static>(db: PgPool, part: Part) -> Route
 struct Query {
     world: Option<String>,
     page: Option<usize>,
+    cursor: Option<String>,
+    #[serde(default)]
+    town: String,
+    #[serde(default)]
+    min_size: String,
+    #[serde(default)]
+    max_size: String,
+    #[serde(default)]
+    availability: String,
+}
+impl Query {
+    fn valid(&self) -> bool {
+        let size =
+            |s: &str| s.is_empty() || s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
+        let town = self.town_key();
+        (self.cursor.is_none() || self.anchor().is_some())
+            && size(&self.min_size)
+            && size(&self.max_size)
+            && self.min_size.parse::<u64>().unwrap_or_default()
+                <= self.max_size.parse::<u64>().unwrap_or(u64::MAX)
+            && town.len() <= 128
+            && town
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._:-".contains(&b))
+            && matches!(self.availability.as_str(), "" | "VACANT" | "AUCTION")
+    }
+
+    // Encode only the public sort key. A cursor never selects a world or grants
+    // visibility. Every page applies the full scope and freshness checks again.
+    fn anchor(&self) -> Option<Vec<String>> {
+        let cursor = self.cursor.as_deref()?;
+        let bytes = hex::decode(
+            cursor
+                .strip_prefix('n')
+                .or_else(|| cursor.strip_prefix('p'))?,
+        )
+        .ok()?;
+        let raw = std::str::from_utf8(&bytes).ok()?;
+        let parts: Vec<_> = raw.split('\0').collect();
+        let [name, world_name, key, subject] = parts.as_slice() else {
+            return None;
+        };
+        let (world, house) = subject.split_once(':')?;
+        if name.is_empty()
+            || name.len() > 64
+            || world_name.is_empty()
+            || world_name.chars().count() > 96
+            || !houses_schema::world(world)
+            || !houses_schema::house_key(key)
+            || house != *key
+        {
+            return None;
+        }
+        Some(parts.into_iter().map(str::to_owned).collect())
+    }
+    fn backwards(&self) -> bool {
+        self.cursor.as_ref().is_some_and(|s| s.starts_with('p'))
+    }
+    fn town_key(&self) -> String {
+        self.town.replacen('~', "oteryn:content.area.", 1)
+    }
+
+    fn append(&self, url: &mut String) {
+        for (key, value) in [
+            ("town", &self.town),
+            ("min_size", &self.min_size),
+            ("max_size", &self.max_size),
+            ("availability", &self.availability),
+        ] {
+            if !value.is_empty() {
+                url.push(if url.contains('?') { '&' } else { '?' });
+                url.push_str(key);
+                url.push('=');
+                url.push_str(value);
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Listing {
+    houses: Vec<House>,
+    more: bool,
+    towns: Vec<(String, String)>,
 }
 const PAGE_SIZE: usize = 50;
 const MAX_PAGE: usize = 1_000_000;
@@ -193,6 +276,8 @@ struct Page {
     base: String,
     back: String,
     picker: WorldPicker,
+    filters: Query,
+    towns: Vec<(String, String)>,
 }
 fn label(en: bool, key: &str) -> String {
     let mut bundle = fluent_bundle::FluentBundle::new(vec![if en {
@@ -226,8 +311,8 @@ fn timestamp(value: &str) -> Option<String> {
 /// hiding houses.
 async fn town_names(db: &PgPool, keys: &[String]) -> std::collections::HashMap<String, String> {
     sqlx::query_as::<_, (String, String)>(
-        "SELECT named.area_key, named.name FROM (
-             SELECT 1 AS priority, e.key AS area_key, e.data->>'name' AS name
+        "SELECT DISTINCT ON (named.area_key) named.area_key, named.name FROM (
+             SELECT 1 AS priority, e.key AS entity_key, e.key AS area_key, e.data->>'name' AS name
              FROM world_entities e
              JOIN world_active_version a ON a.version_id=e.version_id
              JOIN world_versions r ON r.id=e.version_id AND r.status='ready'
@@ -235,14 +320,14 @@ async fn town_names(db: &PgPool, keys: &[String]) -> std::collections::HashMap<S
              WHERE e.publishable AND e.kind='Area' AND e.key=ANY($1)
                AND jsonb_typeof(e.data->'name')='string'
              UNION ALL
-             SELECT 2, e.data->>'area_key', e.data->>'name'
+             SELECT 2, e.key, e.data->>'area_key', e.data->>'name'
              FROM world_entities e
              JOIN world_catalog_versions c ON c.version_id=e.version_id
              JOIN world_catalog_publication p ON p.singleton AND p.snapshot_id=c.snapshot_id
              JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
              WHERE e.publishable AND e.kind='Town' AND e.data->>'area_key'=ANY($1)
                AND jsonb_typeof(e.data->'name')='string'
-         ) named WHERE named.name<>'' ORDER BY named.priority",
+         ) named WHERE named.name<>'' ORDER BY named.area_key, named.priority DESC, named.entity_key COLLATE \"C\"",
     )
     .bind(keys)
     .fetch_all(db)
@@ -281,7 +366,8 @@ async fn load(
     key: Option<&str>,
     en: bool,
     start: usize,
-) -> Result<(Vec<House>, bool), StatusCode> {
+    filters: &Query,
+) -> Result<Listing, StatusCode> {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     let world = picker.selected();
     if !state.serving_qualified {
@@ -306,20 +392,25 @@ async fn load(
            FROM public_houses_v2_watermark m
            JOIN public_projection_state s ON s.id=1 AND s.highest_epoch=m.epoch
            LEFT JOIN LATERAL (
-             SELECT h.subject, h.payload, w.name AS world_name
+             SELECT h.subject, h.payload, w.name AS world_name, ordering.sort_key
              FROM public_houses_v2 h
              JOIN unnest($4::text[], $5::text[]) AS w(id, name) ON w.id=h.payload->>'world_id'
+             CROSS JOIN LATERAL (SELECT ARRAY[h.payload#>>'{house,0,name}', w.name,
+                       h.payload->>'house_key', h.subject] COLLATE "C" AS sort_key) ordering
              WHERE h.epoch=m.epoch AND h.source_authority=m.source_authority
                AND ($2::text IS NULL OR h.payload->>'world_id'=$2)
                AND ($3::text IS NULL OR h.payload->>'house_key'=$3)
                AND h.payload->'house'->0 IS NOT NULL
-             ORDER BY h.payload->'house'->0->>'name' COLLATE "C", w.name COLLATE "C",
-                      h.payload->>'house_key' COLLATE "C", h.subject COLLATE "C"
+               AND ($8='' OR h.payload#>>'{house,0,town}'=$8)
+               AND ($9='' OR (h.payload#>>'{house,0,size_sqm}')::numeric >= NULLIF($9,'')::numeric)
+               AND ($10='' OR (h.payload#>>'{house,0,size_sqm}')::numeric <= NULLIF($10,'')::numeric)
+               AND ($11='' OR h.payload#>>'{house,0,status}'=$11)
+               AND ($12::text[] IS NULL OR CASE WHEN $13 THEN ordering.sort_key < $12 ELSE ordering.sort_key > $12 END)
+             ORDER BY CASE WHEN $13 THEN ordering.sort_key END DESC, ordering.sort_key
              LIMIT $6 OFFSET $7
            ) p ON true
            WHERE m.id=1 AND NOT public_projection_conflicted('house') AND m.source_authority=$1
-           ORDER BY p.payload->'house'->0->>'name' COLLATE "C", p.world_name COLLATE "C",
-                    p.payload->>'house_key' COLLATE "C", p.subject COLLATE "C""#,
+           ORDER BY CASE WHEN $13 THEN p.sort_key END DESC, p.sort_key"#,
     )
     .bind(&state.config.ingest.source_authority)
     .bind(world)
@@ -328,6 +419,12 @@ async fn load(
     .bind(&world_names)
     .bind(PAGE_SIZE as i64 + 1)
     .bind(start as i64)
+    .bind(filters.town_key())
+    .bind(&filters.min_size)
+    .bind(&filters.max_size)
+    .bind(&filters.availability)
+    .bind(filters.anchor())
+    .bind(filters.backwards())
     .fetch_all(&state.db)
     .await
     .map_err(|_| unavailable)?;
@@ -352,11 +449,36 @@ async fn load(
         let world_name: String = row.try_get("world_name").map_err(|_| unavailable)?;
         loaded.push((payload, world_name));
     }
-    let more = loaded.len() > PAGE_SIZE;
+    let more = filters.backwards() || loaded.len() > PAGE_SIZE;
     loaded.truncate(PAGE_SIZE);
+    if filters.backwards() {
+        loaded.reverse();
+    }
+    let mut choices: Vec<String> = if key.is_none() {
+        sqlx::query_scalar(
+            "SELECT DISTINCT payload#>>'{house,0,town}' AS town
+          FROM public_houses_v2 WHERE epoch=$1::numeric AND source_authority=$2
+          AND payload->>'world_id'=ANY($3) AND ($4::text IS NULL OR payload->>'world_id'=$4)
+          AND observed <= $5 AND payload->'house'->0 IS NOT NULL ORDER BY town LIMIT 256",
+        )
+        .bind(&generation)
+        .bind(&state.config.ingest.source_authority)
+        .bind(&world_ids)
+        .bind(world)
+        .bind(complete)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|_| unavailable)?
+    } else {
+        vec![]
+    };
+    if !filters.town.is_empty() && !choices.contains(&filters.town_key()) {
+        choices.push(filters.town_key());
+    }
     let towns: Vec<String> = loaded
         .iter()
         .filter_map(|(v, _)| v["house"][0]["town"].as_str().map(str::to_owned))
+        .chain(choices.iter().cloned())
         .collect();
     let names = if oteryn_core::world_enabled_from(&|key| std::env::var(key).ok()) {
         town_names(&state.db, &towns).await
@@ -454,7 +576,18 @@ async fn load(
     if now().saturating_sub(complete as u64).saturating_add(1) > 30 {
         return Err(unavailable);
     }
-    Ok((houses, more))
+    let towns = choices
+        .into_iter()
+        .map(|key| {
+            let name = names.get(&key).cloned().unwrap_or_else(|| town_label(&key));
+            (key.replacen("oteryn:content.area.", "~", 1), name)
+        })
+        .collect();
+    Ok(Listing {
+        houses,
+        more,
+        towns,
+    })
 }
 fn houses_url(lang: &str, world: Option<&str>, key: Option<&str>) -> String {
     match (world, key) {
@@ -483,11 +616,24 @@ async fn page(
     if !state.config.serving_enabled {
         return not_found(&request, |other| format!("/{other}/"));
     }
-    let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
+    if raw.as_ref().is_some_and(|s| s.len() > 2048) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(mut query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let key = uri.path().split_once("/houses/").map(|(_, s)| s);
-    let world = query.world.filter(|value| !value.is_empty());
+    if !query.valid() || (key.is_some() && query.cursor.is_some()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if key.is_some() {
+        query = Query {
+            world: query.world,
+            page: query.page,
+            ..Default::default()
+        };
+    }
+    let world = query.world.take().filter(|value| !value.is_empty());
     let index = query.page.unwrap_or(1);
     if world.as_deref().is_some_and(|s| !houses_schema::world(s))
         || key.is_some_and(|s| !houses_schema::house_key(s))
@@ -503,14 +649,14 @@ async fn page(
         _ => oteryn_ui::preferred_language(request.headers()) == "en",
     };
     // A detail is one house; only the listing is paged.
-    let start = if key.is_some() {
+    let start = if key.is_some() || query.cursor.is_some() {
         0
     } else {
         (index - 1) * PAGE_SIZE
     };
     let (picker, result) = match WorldPicker::load(&state.db, world.as_deref()).await {
         Ok(picker) => {
-            let result = load(&state, &picker, key, en, start).await;
+            let result = load(&state, &picker, key, en, start, &query).await;
             (picker, result)
         }
         Err(StatusCode::NOT_FOUND) => return StatusCode::NOT_FOUND.into_response(),
@@ -518,23 +664,44 @@ async fn page(
     };
     let lang = if en { "en" } else { "pl" };
     let base = format!("/{lang}/houses");
-    let back = houses_url(lang, picker.selected(), None);
+    let back = houses_url(lang, world.as_deref(), None);
     let unavailable = result.is_err();
-    let (houses, more) = result.unwrap_or_default();
+    let Listing {
+        houses,
+        more,
+        towns,
+    } = result.unwrap_or_default();
     if !unavailable && key.is_some() && houses.is_empty() {
         return not_found(&request, |other| houses_url(other, picker.selected(), key));
     }
-    let world_query = picker
-        .selected()
+    let world_query = world
+        .as_deref()
         .map_or_else(String::new, |id| format!("&world={id}"));
-    let link = |p| format!("{}?page={p}{world_query}", uri.path());
+    let link = |p, anchor: Option<&House>| {
+        let mut url = format!("{}?page={p}{world_query}", uri.path());
+        let base_len = url.len();
+        query.append(&mut url);
+        // Keep the existing world-only page URLs. The combined catalogue
+        // and filtered views advance from the last displayed sort key.
+        if let Some(h) = anchor
+            && (world.is_none() || url.len() != base_len || query.cursor.is_some())
+        {
+            let direction = if p < index { 'p' } else { 'n' };
+            let raw = format!(
+                "{}\0{}\0{}\0{}:{}",
+                h.name, h.world_name, h.key, h.world, h.key
+            );
+            url.push_str(&format!("&cursor={direction}{}", hex::encode(raw)));
+        }
+        url
+    };
     let previous = if key.is_none() && index > 1 {
-        link(index - 1)
+        link(index - 1, houses.first())
     } else {
         String::new()
     };
     let next = if key.is_none() && more && index < MAX_PAGE {
-        link(index + 1)
+        link(index + 1, houses.last())
     } else {
         String::new()
     };
@@ -557,11 +724,20 @@ async fn page(
             "back",
             "previous",
             "next",
+            "all-towns",
+            "minimum",
+            "maximum",
+            "availability",
+            "any",
+            "VACANT",
+            "AUCTION",
         ]
         .iter()
         .map(|k| label(en, k))
         .collect(),
         houses,
+        towns,
+        filters: query,
         previous,
         next,
         unavailable,
@@ -580,14 +756,16 @@ async fn page(
     };
     // Keep the selected world and listing page when switching language.
     let other = if en { "pl" } else { "en" };
-    let mut alternate = houses_url(other, page.picker.selected(), key);
+    let mut alternate = houses_url(other, world.as_deref(), key);
     if key.is_none() && index > 1 {
-        let separator = if page.picker.selected().is_some() {
-            '&'
-        } else {
-            '?'
-        };
+        let separator = if world.is_some() { '&' } else { '?' };
         alternate = format!("{alternate}{separator}page={index}");
+    }
+    page.filters.append(&mut alternate);
+    if let Some(cursor) = page.filters.cursor {
+        alternate.push(if alternate.contains('?') { '&' } else { '?' });
+        alternate.push_str("cursor=");
+        alternate.push_str(&cursor);
     }
     (status, Extension(AlternateUrl(alternate)), Html(html)).into_response()
 }
