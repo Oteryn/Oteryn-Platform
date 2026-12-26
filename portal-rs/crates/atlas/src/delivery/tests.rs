@@ -384,6 +384,26 @@ async fn http_disabled_and_bad_filters() {
         .await
         .unwrap();
         assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        if status == 404 {
+            assert!(body.contains("/static/css/components.css"));
+            assert!(!body.contains("/atlas/delivery.css"));
+            assert!(body.contains("Unavailable"));
+        } else {
+            assert!(body.contains("/atlas/delivery.css"));
+            assert!(body.contains(if path.starts_with("/pl") {
+                "Nieprawidłowe filtry"
+            } else {
+                "Invalid filters"
+            }));
+        }
     }
 }
 
@@ -1350,7 +1370,10 @@ async fn postgres_bad_item_and_disabled_world() {
     };
     use tower::ServiceExt;
 
-    for (lang, notice) in [("en", "Invalid filters"), ("pl", "Nieprawidłowe filtry")] {
+    for (lang, notice) in [
+        ("en", "This item is unavailable."),
+        ("pl", "Ten przedmiot jest niedostępny."),
+    ] {
         let response = super::http::router(
             pool.clone(),
             Options { enabled: true },
@@ -1363,7 +1386,7 @@ async fn postgres_bad_item_and_disabled_world() {
         )
         .await
         .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = axum::body::to_bytes(response.into_body(), 65536)
             .await
             .unwrap();
@@ -1654,6 +1677,63 @@ async fn postgres_delivery_locale_switch_keeps_selected_result_and_publication()
                 .status(),
             StatusCode::NOT_FOUND
         );
+    }
+    sqlx::query("UPDATE world_active_version SET version_id=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let missing = get(format!("/en/atlas/delivery?version={version}"))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let html = to_bytes(missing.into_body(), 100_000).await.unwrap();
+    assert!(
+        std::str::from_utf8(&html)
+            .unwrap()
+            .contains("This world version is unavailable.")
+    );
+    assert_eq!(
+        get("/en/atlas/delivery".into()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    cleanup(pool, schema).await;
+}
+
+#[tokio::test]
+async fn postgres_delivery_calculation_unavailable() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    sqlx::query("UPDATE world_entities SET data=$1 WHERE kind='Loot' AND key='loot:rat'")
+        .bind(json!({"definition":{"algorithm":"IndependentBernoulliPpm","entries":[{"item":"item:ore","probability_ppm":1000001,"min_count":1,"max_count":1}]}}))
+        .execute(&pool).await.unwrap();
+    let app = router(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+    );
+    for (lang, message) in [
+        ("en", "Try again later."),
+        ("pl", "Spróbuj ponownie później."),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/delivery?item=item%3Aore"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(message));
     }
     cleanup(pool, schema).await;
 }

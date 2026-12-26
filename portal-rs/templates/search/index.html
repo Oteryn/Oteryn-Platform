@@ -5,7 +5,6 @@
 <div class="op-field"><label for="kind">{{ self.t("kind") }}</label><select class="op-input" id="kind" name="kind"{% if source_disabled %} required{% endif %}>
 {% if source_disabled %}
 <option value="" disabled selected>{{ self.t(&filters.kind) }} ({{ self.t("disabled") }})</option>
-<option value="editorial">{{ self.t("all") }}</option>
 {% else %}
 <option value=""{% if filters.kind.is_empty() %} selected{% endif %}>{{ self.t("all") }}</option>
 {% endif %}
@@ -13,7 +12,11 @@
 </select></div><button class="op-button" type="submit">{{ self.t("search") }}</button></form>
 {% if source_disabled %}<p role="status">{{ self.t("choose-source") }}</p>
 {% else if unavailable %}<p role="status">{{ self.t("unavailable") }}</p>{% else %}
-{% for hit in hits %}<article class="op-card"><p>{{ self.t(hit.kind) }}</p><h2><a href="{{ hit.href }}">{{ hit.title }}</a></h2></article>{% endfor %}
-{% if hits.is_empty() %}<p>{{ self.t("empty") }}</p>{% endif %}{% endif %}
+{% if partial %}<p role="status">{{ self.t("partial") }}</p>{% endif %}
+{% for group in groups %}
+{% if filters.kind.is_empty() %}<h2>{{ self.t(group.name) }}</h2>{% endif %}
+{% for hit in group.hits %}<article class="op-card"><p>{{ self.t(hit.kind) }}</p><h2><a href="{{ hit.href }}">{{ hit.title }}</a></h2></article>{% endfor %}
+{% endfor %}
+{% if groups.is_empty() && !partial %}<p>{{ self.t("empty") }}</p>{% endif %}{% endif %}
 {% if more %}<form method="get"><input type="hidden" name="q" value="{{ filters.q }}"><input type="hidden" name="kind" value="{{ filters.kind }}"><input type="hidden" name="page" value="{{ next }}"><button class="op-button" type="submit">{{ self.t("next") }}</button></form>{% endif %}
 </main></body></html>

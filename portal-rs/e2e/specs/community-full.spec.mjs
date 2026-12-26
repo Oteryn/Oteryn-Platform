@@ -92,7 +92,7 @@ test('portal search editorial filters, pagination, cold sources and invalid inpu
     await expect(main.getByRole('heading', {level: 1})).toHaveText(t.title);
     // The local stack selects no World publication, so the form does not offer World.
     await expect(kind.locator('option')).toHaveText(
-      ['all', 'news', 'pages', 'events', 'wiki', 'characters'].map(key => t[key])
+      ['all', 'editorial', 'news', 'pages', 'events', 'wiki', 'characters'].map(key => t[key])
     );
     await expect(main.getByText(t.empty, {exact: true})).toBeVisible();
 
