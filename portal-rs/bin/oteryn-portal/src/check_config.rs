@@ -61,6 +61,7 @@ impl Diagnostics {
             "OTERYN_PAYMENTS_ENABLED",
             "OTERYN_WALLET_ENABLED",
             "OTERYN_REFUNDS_ENABLED",
+            "OTERYN_RETENTION_ARCHIVE_ENABLED",
         ]);
         self.require(
             oteryn_bazaar::game::runtime::Config::from_env()
@@ -76,6 +77,14 @@ impl Diagnostics {
                 "OTERYN_SMTP_HOST OTERYN_SMTP_PORT OTERYN_SMTP_TLS_MODE OTERYN_SMTP_USERNAME OTERYN_SMTP_PASSWORD OTERYN_SMTP_FROM OTERYN_MAIL_FROM OTERYN_PUBLIC_ORIGIN");
         }
         if role == "worker" {
+            use oteryn_identity::termination::retention_archive::{
+                ArchiveKey, ENABLED_ENV, KEY_ENV,
+            };
+            self.require(
+                !enabled(ENABLED_ENV)
+                    || std::env::var(KEY_ENV).is_ok_and(|key| ArchiveKey::parse(&key).is_some()),
+                "OTERYN_RETENTION_ARCHIVE_ENABLED OTERYN_RETENTION_ARCHIVE_KEY",
+            );
             return;
         }
         self.flags(&[

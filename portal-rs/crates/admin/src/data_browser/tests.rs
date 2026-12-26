@@ -211,6 +211,7 @@ const UNLISTED: &[&str] = &[
     "puzzles_answers",
     "registration_password_ranges",
     "registration_work",
+    "retention_archive",
     "stats_watch_access",
     "support_mfa_reset_evidence",
     "web_*",

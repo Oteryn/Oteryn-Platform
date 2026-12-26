@@ -455,7 +455,11 @@ fn require_matching_projection(
     Ok(())
 }
 
-async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: Uuid, apply: bool) -> Result<()> {
+pub(in crate::termination) async fn authorize(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: Uuid,
+    apply: bool,
+) -> Result<()> {
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1 AND status='active')
            AND (SELECT count(DISTINCT p.permission)
