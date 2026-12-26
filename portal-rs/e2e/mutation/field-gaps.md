@@ -9,14 +9,14 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
 | admin | 699 | 686 |
-| content | 150 | 150 |
+| content | 153 | 153 |
 | identity | 140 | 140 |
+| web | 97 | 97 |
 | forum | 91 | 91 |
-| web | 91 | 91 |
 | bazaar | 90 | 90 |
 | wiki | 68 | 68 |
 | minigames | 59 | 59 |
-| community | 47 | 47 |
+| community | 55 | 55 |
 | world | 37 | 37 |
 | support | 33 | 33 |
 | stats | 31 | 31 |
@@ -235,8 +235,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/content/discussion_review.html:19` · `POST /admin/news/discussions/{id}` · `decision`, `reason`, `revision`
 - `templates/content/media.html:14` · `POST /admin/media` · `alt_text`, `image`, `lang`, `reason`, `upload_key`
 - `templates/content/media.html:25` · `GET /admin/media` · `lang`, `q`
-- `templates/content/media.html:38` · `POST /admin/media/{id}` · `alt_text`, `lang`, `reason`, `revision`
-- `templates/content/media.html:70` · `POST /admin/media/{id}/delete` · `lang`, `reason`, `replacement_id`
+- `templates/content/media.html:38` · `POST /admin/media/{id}` · `alt_text`, `alt_text_pl`, `decorative_en`, `decorative_pl`, `lang`, `reason`, `revision`
+- `templates/content/media.html:74` · `POST /admin/media/{id}/delete` · `lang`, `reason`, `replacement_id`
 - `templates/content/news_archive.html:28` · `GET /{lang}/{section}` · `month`, `q`, `tag`, `year`
 - `templates/content/revisions.html:16` · `GET /admin/announcements/{id}/revisions` · `before`, `from`, `to`
 - `templates/content/revisions.html:16` · `GET /admin/news/{id}/revisions` · `before`, `from`, `to`
@@ -283,6 +283,26 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/identity/email_change.html:24` · `POST /{lang}/email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
 - `templates/identity/email_change.html:24` · `POST /{lang}/email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
 
+## web
+
+- `templates/account/correct-email.html:6` · `POST /{lang}/verify-email/correct` · `email`, `new_email`, `password`
+- `templates/account/mfa/page.html:28` · `POST /{lang}/mfa/challenge{native_query}{login_query}{report_query}` · `code`, `remember`
+- `templates/account/mfa/page.html:28` · `POST /{lang}/mfa/oauth{oauth_query}` · `code`, `remember`
+- `templates/account/register.html:9` · `POST /{lang}/register{native_query}` · `character_name`, `password`, `password_confirmation`, `privacy`, `sex`, `terms`, `vocation`, `work_nonce`, `work_token`, `world`
+- `templates/badges/selection.html:6` · `POST /account/badges` · `achievement`, `badge`, `profile`, `ranking`, `version`
+- `templates/forum/page.html:20` · `GET /admin/forum/search` · `lang`, `q`, `view`
+- `templates/forum/page.html:20` · `GET /{lang}/forum/search` · `lang`, `q`, `view`
+- `templates/profile/settings.html:15` · `POST /account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
+- `templates/profile/settings.html:15` · `POST /{lang}/account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
+- `templates/search/index.html:4` · `GET /{lang}/search` · `kind`, `q`
+- `templates/search/index.html:18` · `GET /search` · `kind`, `page`, `q`
+- `templates/search/index.html:18` · `GET /{lang}/search` · `kind`, `page`, `q`
+- `templates/services/manage.html:29` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `request_id`
+- `templates/services/manage.html:44` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `deletion_operation_id`, `request_id`
+- `templates/services/manage.html:62` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `confirm`, `confirmed_name`, `confirmed_revision`, `request_id`, `requested_name`
+- `templates/services/manage.html:85` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `request_id`, `requested_sex`, `source_world_id`
+- `templates/services/manage.html:105` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `character_revision`, `confirm`, `destination_world_id`, `request_id`, `source_world_id`
+
 ## forum
 
 - `templates/forum/board.html:24` · `POST /admin/forum/actions/new-thread` · `body`, `id`, `title`
@@ -310,24 +330,6 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/forum/thread.html:24` · `POST /{lang}/forum/actions/read` · `id`, `page`, `post_id`
 - `templates/forum/thread.html:41` · `POST /admin/forum/actions/reply` · `body`, `id`, `quote`
 - `templates/forum/thread.html:41` · `POST /{lang}/forum/actions/reply` · `body`, `id`, `quote`
-
-## web
-
-- `templates/account/correct-email.html:6` · `POST /{lang}/verify-email/correct` · `email`, `new_email`, `password`
-- `templates/account/mfa/page.html:28` · `POST /{lang}/mfa/challenge{native_query}{login_query}{report_query}` · `code`, `remember`
-- `templates/account/mfa/page.html:28` · `POST /{lang}/mfa/oauth{oauth_query}` · `code`, `remember`
-- `templates/account/register.html:9` · `POST /{lang}/register{native_query}` · `character_name`, `password`, `password_confirmation`, `privacy`, `sex`, `terms`, `vocation`, `work_nonce`, `work_token`, `world`
-- `templates/badges/selection.html:6` · `POST /account/badges` · `achievement`, `badge`, `profile`, `ranking`, `version`
-- `templates/profile/settings.html:15` · `POST /account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
-- `templates/profile/settings.html:15` · `POST /{lang}/account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
-- `templates/search/index.html:4` · `GET /{lang}/search` · `kind`, `q`
-- `templates/search/index.html:18` · `GET /search` · `kind`, `page`, `q`
-- `templates/search/index.html:18` · `GET /{lang}/search` · `kind`, `page`, `q`
-- `templates/services/manage.html:29` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `request_id`
-- `templates/services/manage.html:44` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `deletion_operation_id`, `request_id`
-- `templates/services/manage.html:62` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `confirm`, `confirmed_name`, `confirmed_revision`, `request_id`, `requested_name`
-- `templates/services/manage.html:85` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `request_id`, `requested_sex`, `source_world_id`
-- `templates/services/manage.html:105` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `character_revision`, `confirm`, `destination_world_id`, `request_id`, `source_world_id`
 
 ## bazaar
 
@@ -425,8 +427,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/deaths/index.html:9` · `GET /{lang}/deaths` · `end`, `start`, `world`
 - `templates/guilds/page.html:8` · `GET /guilds` · `q`, `world`
 - `templates/guilds/page.html:8` · `GET /{lang}/guilds` · `q`, `world`
-- `templates/houses/page.html:9` · `GET /houses` · `world`
-- `templates/houses/page.html:9` · `GET /{lang}/houses` · `world`
+- `templates/houses/page.html:9` · `GET /houses` · `availability`, `max_size`, `min_size`, `town`, `world`
+- `templates/houses/page.html:9` · `GET /{lang}/houses` · `availability`, `max_size`, `min_size`, `town`, `world`
 - `templates/pages/online.html:12` · `GET /online` · `sort`, `world`
 - `templates/pages/online.html:12` · `GET /{lang}/online` · `sort`, `world`
 - `templates/pages/rankings.html:13` · `GET /{lang}/rankings/{kind}` · `skill`, `vocation`, `world`

@@ -6265,7 +6265,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:428",
+          "source": "crates/content/src/events/web.rs:436",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6282,7 +6282,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:428",
+          "source": "crates/content/src/events/web.rs:436",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6300,7 +6300,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:428",
+          "source": "crates/content/src/events/web.rs:436",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6317,7 +6317,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:429",
+          "source": "crates/content/src/events/web.rs:437",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6334,7 +6334,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:429",
+          "source": "crates/content/src/events/web.rs:437",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6352,7 +6352,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:435",
+          "source": "crates/content/src/events/web.rs:443",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6369,7 +6369,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:435",
+          "source": "crates/content/src/events/web.rs:443",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6386,7 +6386,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:430",
+          "source": "crates/content/src/events/web.rs:438",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6403,7 +6403,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:430",
+          "source": "crates/content/src/events/web.rs:438",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6421,7 +6421,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:431",
+          "source": "crates/content/src/events/web.rs:439",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6438,7 +6438,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:431",
+          "source": "crates/content/src/events/web.rs:439",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6456,7 +6456,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:439",
+          "source": "crates/content/src/events/web.rs:447",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6473,7 +6473,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/content/src/events/web.rs:439",
+          "source": "crates/content/src/events/web.rs:447",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6490,7 +6490,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:108",
+          "source": "crates/forum/src/player.rs:113",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6507,7 +6507,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:108",
+          "source": "crates/forum/src/player.rs:113",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6542,7 +6542,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:109",
+          "source": "crates/forum/src/player.rs:115",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6559,7 +6559,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:109",
+          "source": "crates/forum/src/player.rs:115",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6577,7 +6577,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:111",
+          "source": "crates/forum/src/player.rs:117",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6594,7 +6594,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:111",
+          "source": "crates/forum/src/player.rs:117",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6612,7 +6612,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:112",
+          "source": "crates/forum/src/player.rs:118",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6629,7 +6629,42 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:112",
+          "source": "crates/forum/src/player.rs:118",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "forum.moderate"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/forum/search",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/forum/src/player.rs:114",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "forum.moderate"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/forum/search",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/forum/src/player.rs:114",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6647,7 +6682,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:110",
+          "source": "crates/forum/src/player.rs:116",
           "guard": {
             "kind": "staff",
             "all": [
@@ -6664,7 +6699,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:110",
+          "source": "crates/forum/src/player.rs:116",
           "guard": {
             "kind": "staff",
             "all": [
@@ -10166,7 +10201,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/today.rs:250",
+          "source": "crates/content/src/today.rs:313",
           "guard": {
             "kind": "anonymous"
           }
@@ -10179,7 +10214,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/today.rs:250",
+          "source": "crates/content/src/today.rs:313",
           "guard": {
             "kind": "anonymous"
           },
@@ -14282,7 +14317,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:223",
+          "source": "crates/content/src/pages.rs:252",
           "guard": {
             "kind": "anonymous"
           }
@@ -14295,7 +14330,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:223",
+          "source": "crates/content/src/pages.rs:252",
           "guard": {
             "kind": "anonymous"
           },
@@ -14309,7 +14344,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:231",
+          "source": "crates/content/src/pages.rs:263",
           "guard": {
             "kind": "anonymous"
           }
@@ -14322,7 +14357,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:231",
+          "source": "crates/content/src/pages.rs:263",
           "guard": {
             "kind": "anonymous"
           },
@@ -14430,7 +14465,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -14443,7 +14478,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -14511,7 +14546,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -14524,7 +14559,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -14538,7 +14573,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -14551,7 +14586,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -14565,7 +14600,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -14578,7 +14613,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -14950,7 +14985,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:221",
+          "source": "crates/content/src/pages.rs:250",
           "guard": {
             "kind": "anonymous"
           }
@@ -14963,7 +14998,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:221",
+          "source": "crates/content/src/pages.rs:250",
           "guard": {
             "kind": "anonymous"
           },
@@ -15243,7 +15278,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -15256,7 +15291,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -15297,7 +15332,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -15310,7 +15345,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -15324,7 +15359,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:245",
+          "source": "crates/content/src/pages.rs:277",
           "guard": {
             "kind": "anonymous"
           }
@@ -15344,7 +15379,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:245",
+          "source": "crates/content/src/pages.rs:277",
           "guard": {
             "kind": "anonymous"
           },
@@ -15420,7 +15455,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -15433,7 +15468,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -15447,7 +15482,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -15460,7 +15495,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -15796,7 +15831,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:83",
+          "source": "crates/forum/src/player.rs:88",
           "guard": {
             "kind": "anonymous"
           }
@@ -15809,7 +15844,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:83",
+          "source": "crates/forum/src/player.rs:88",
           "guard": {
             "kind": "anonymous"
           },
@@ -15823,7 +15858,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:92",
+          "source": "crates/forum/src/player.rs:97",
           "guard": {
             "kind": "anonymous"
           }
@@ -15836,7 +15871,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:92",
+          "source": "crates/forum/src/player.rs:97",
           "guard": {
             "kind": "anonymous"
           },
@@ -18824,7 +18859,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:223",
+          "source": "crates/content/src/pages.rs:252",
           "guard": {
             "kind": "anonymous"
           }
@@ -18837,7 +18872,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:223",
+          "source": "crates/content/src/pages.rs:252",
           "guard": {
             "kind": "anonymous"
           },
@@ -18851,7 +18886,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:231",
+          "source": "crates/content/src/pages.rs:263",
           "guard": {
             "kind": "anonymous"
           }
@@ -18864,7 +18899,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:231",
+          "source": "crates/content/src/pages.rs:263",
           "guard": {
             "kind": "anonymous"
           },
@@ -18972,7 +19007,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -18985,7 +19020,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -19053,7 +19088,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -19066,7 +19101,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -19080,7 +19115,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -19093,7 +19128,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -19107,7 +19142,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -19120,7 +19155,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -19492,7 +19527,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:221",
+          "source": "crates/content/src/pages.rs:250",
           "guard": {
             "kind": "anonymous"
           }
@@ -19505,7 +19540,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:221",
+          "source": "crates/content/src/pages.rs:250",
           "guard": {
             "kind": "anonymous"
           },
@@ -19785,7 +19820,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -19798,7 +19833,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -19839,7 +19874,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -19852,7 +19887,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -19866,7 +19901,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:245",
+          "source": "crates/content/src/pages.rs:277",
           "guard": {
             "kind": "anonymous"
           }
@@ -19886,7 +19921,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:245",
+          "source": "crates/content/src/pages.rs:277",
           "guard": {
             "kind": "anonymous"
           },
@@ -19962,7 +19997,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -19975,7 +20010,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -19989,7 +20024,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           }
@@ -20002,7 +20037,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/pages.rs:265",
+          "source": "crates/content/src/pages.rs:297",
           "guard": {
             "kind": "anonymous"
           },
@@ -20177,6 +20212,33 @@
       "registrations": [
         {
           "source": "crates/community/src/worlds.rs:151",
+          "guard": {
+            "kind": "anonymous"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rankings/{kind}",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/community/src/rankings.rs:128",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rankings/{kind}",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/community/src/rankings.rs:128",
           "guard": {
             "kind": "anonymous"
           },
@@ -21573,7 +21635,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/today.rs:248",
+          "source": "crates/content/src/today.rs:293",
           "guard": {
             "kind": "anonymous"
           }
@@ -21586,7 +21648,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/today.rs:248",
+          "source": "crates/content/src/today.rs:293",
           "guard": {
             "kind": "anonymous"
           },
@@ -24042,7 +24104,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/today.rs:251",
+          "source": "crates/content/src/today.rs:314",
           "guard": {
             "kind": "anonymous"
           }
@@ -24055,7 +24117,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/today.rs:251",
+          "source": "crates/content/src/today.rs:314",
           "guard": {
             "kind": "anonymous"
           },
@@ -24883,7 +24945,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:108",
+          "source": "crates/forum/src/player.rs:113",
           "guard": {
             "kind": "anonymous"
           }
@@ -24896,7 +24958,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:108",
+          "source": "crates/forum/src/player.rs:113",
           "guard": {
             "kind": "anonymous"
           },
@@ -24923,7 +24985,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:109",
+          "source": "crates/forum/src/player.rs:115",
           "guard": {
             "kind": "anonymous"
           }
@@ -24936,7 +24998,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:109",
+          "source": "crates/forum/src/player.rs:115",
           "guard": {
             "kind": "anonymous"
           },
@@ -24950,7 +25012,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:111",
+          "source": "crates/forum/src/player.rs:117",
           "guard": {
             "kind": "anonymous"
           }
@@ -24963,7 +25025,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:111",
+          "source": "crates/forum/src/player.rs:117",
           "guard": {
             "kind": "anonymous"
           },
@@ -24977,7 +25039,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:112",
+          "source": "crates/forum/src/player.rs:118",
           "guard": {
             "kind": "logged-in"
           }
@@ -24990,7 +25052,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:112",
+          "source": "crates/forum/src/player.rs:118",
           "guard": {
             "kind": "logged-in"
           },
@@ -25027,11 +25089,38 @@
     },
     {
       "listener": "public",
+      "path": "/{lang}/forum/search",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/forum/src/player.rs:114",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/forum/search",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/forum/src/player.rs:114",
+          "guard": {
+            "kind": "anonymous"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
       "path": "/{lang}/forum/threads/{id}",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:110",
+          "source": "crates/forum/src/player.rs:116",
           "guard": {
             "kind": "anonymous"
           }
@@ -25044,7 +25133,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/forum/src/player.rs:110",
+          "source": "crates/forum/src/player.rs:116",
           "guard": {
             "kind": "anonymous"
           },
@@ -25706,7 +25795,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/community/src/rankings.rs:108",
+          "source": "crates/community/src/rankings.rs:127",
           "guard": {
             "kind": "anonymous"
           }
@@ -25719,7 +25808,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/community/src/rankings.rs:108",
+          "source": "crates/community/src/rankings.rs:127",
           "guard": {
             "kind": "anonymous"
           },
@@ -26723,7 +26812,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/content/src/today.rs:249",
+          "source": "crates/content/src/today.rs:305",
           "guard": {
             "kind": "anonymous"
           }
@@ -26736,7 +26825,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/content/src/today.rs:249",
+          "source": "crates/content/src/today.rs:305",
           "guard": {
             "kind": "anonymous"
           },

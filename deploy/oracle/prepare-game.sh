@@ -58,12 +58,24 @@ game_sql 'REVOKE CREATE ON SCHEMA public FROM oteryn_game_control'
 trap 'rm -f "$override"' EXIT
 # First install only: the runtime compose takes the same image on both
 # declarations; an installed one is never replaced here.
-if [[ ! -e $RUNTIME ]]; then
+check_runtime() {
+    [[ -f $1 && ! -L $1 && $(stat -c '%u %a' "$1") == "$EUID 600" ]] || return 1
+    local image
+    image=$(docker compose -f "$1" --profile operations config --no-env-resolution --images | sort -u) || return 1
+    [[ $image =~ ^oteryn-game:[0-9a-f]{40}-$ARCH$ ]] &&
+        [[ $(grep -cxF "    image: $image" "$1") == 2 ]]
+}
+if [[ -e $RUNTIME || -L $RUNTIME ]]; then
+    check_runtime "$RUNTIME" || { echo 'Invalid installed Game runtime.' >&2; exit 1; }
+else
     runtime=$(sed -E "s#^(    image:) oteryn-game:[^ ]+\$#\\1 $IMAGE#" "$SCRIPT_DIR/game-runtime.compose.yml")
     [[ $(grep -cxF "    image: $IMAGE" <<<"$runtime") == 2 ]] \
         || { echo 'Expected exactly Game and ops image declarations.' >&2; exit 1; }
-    install -o root -g root -m 0600 /dev/null "$RUNTIME"
-    printf '%s\n' "$runtime" > "$RUNTIME"
+    staged=$(mktemp "$RUNTIME.XXXXXX")
+    trap 'rm -f "$override" "$staged"' EXIT
+    printf '%s\n' "$runtime" > "$staged"
+    check_runtime "$staged"
+    ln -T "$staged" "$RUNTIME"
     echo "Installed $RUNTIME for $IMAGE."
 fi
 echo 'Game database migrated over verify-full TLS; native node startup remains a separate gated operation.'

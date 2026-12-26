@@ -117,6 +117,9 @@ struct PublicActions {
     tickets: bool,
     worlds: bool,
     password_reset: bool,
+    houses: bool,
+    guilds: bool,
+    character_creation: bool,
 }
 
 impl PublicActions {
@@ -129,6 +132,20 @@ impl PublicActions {
                 && std::env::var("PORTAL_WORLDS_FRESHNESS_SECONDS").map_or(true, |value| {
                     value.parse::<u64>().is_ok_and(|seconds| seconds > 0)
                 }),
+            ..Self::default()
+        }
+    }
+
+    fn for_reader(self, chrome: Option<&oteryn_ui::Chrome>) -> Self {
+        // These sections are registered by the modules that mount the routes.
+        let mounted = |section| chrome.is_some_and(|shell| shell.link(section).is_some());
+        Self {
+            tickets: self.tickets
+                && (self.login || chrome.is_some_and(oteryn_ui::Chrome::signed_in)),
+            houses: mounted("houses"),
+            guilds: mounted("guilds"),
+            character_creation: mounted("create-character"),
+            ..self
         }
     }
 
@@ -143,10 +160,22 @@ impl PublicActions {
         };
         let path = target.as_ref().map_or_else(|| href_path(href), Url::path);
         let local = local_path(path);
+        let under = |base: &str| {
+            local == base
+                || local
+                    .strip_prefix(base)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        };
         if is_ticket_path(path) {
             self.tickets
-        } else if local == "worlds" || local.starts_with("worlds/") {
+        } else if under("worlds") {
             self.worlds
+        } else if under("houses") {
+            self.houses
+        } else if under("guilds") {
+            self.guilds
+        } else if under("account/characters/new") {
+            self.character_creation
         } else if local == "forgot-password" {
             self.password_reset
         } else if local == "register" {
@@ -223,7 +252,10 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
             .route(
                 &format!("/{lang}/faq"),
                 get(
-                    move |State(state): State<PublicPages>, Query(query)| async move {
+                    move |State(mut state): State<PublicPages>,
+                          Query(query),
+                          chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
+                        state.actions = state.actions.for_reader(chrome.as_deref());
                         faq::index(&state, lang, query).await
                     },
                 ),
@@ -301,10 +333,30 @@ async fn custom(
 #[derive(Template)]
 #[template(path = "pages/start.html", config = "src/pages/askama.toml")]
 struct StartPage {
-    chrome: oteryn_ui::Chrome,
+    chrome: StartChrome,
     title: String,
     body: String,
     ticket_notice: String,
+}
+
+// The shared setup list asks for a separate label when downloads are off.
+// Use the same client guidance as the three steps on the portal start page.
+struct StartChrome(oteryn_ui::Chrome);
+
+impl std::ops::Deref for StartChrome {
+    type Target = oteryn_ui::Chrome;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl StartChrome {
+    fn text(&self, key: &str) -> String {
+        self.0.text(match key {
+            "thais-home-client-unavailable" => "thais-home-client-info",
+            _ => key,
+        })
+    }
 }
 
 fn fallback_label(lang: &str, key: &str, available: bool) -> String {
@@ -327,14 +379,8 @@ async fn show_page(
         url.set_path(uri.path());
         url
     });
-    let signed_in = chrome
-        .as_ref()
-        .is_some_and(|chrome| matches!(chrome.account, oteryn_ui::Account::SignedIn { .. }));
-    let tickets_need_session = state.actions.tickets && !state.actions.login && !signed_in;
-    let actions = PublicActions {
-        tickets: state.actions.tickets && !tickets_need_session,
-        ..state.actions
-    };
+    let actions = state.actions.for_reader(chrome.as_deref());
+    let tickets_need_session = state.actions.tickets && !actions.tickets;
     let result = sqlx::query("SELECT e.title,e.body,COALESCE(e.legal_version,'') AS version,COALESCE(e.legal_effective_date::text,'') AS effective FROM pages p JOIN editorial_pages e ON e.page_id=p.id JOIN editorial_pages source ON source.page_id=p.id AND source.locale='en' WHERE p.slug=$1 AND e.locale=$2 AND e.published_at<=now() AND source.published_at<=now() AND (e.expires_at IS NULL OR now()<e.expires_at) AND (source.expires_at IS NULL OR now()<source.expires_at) AND (e.locale='en' OR e.source_revision=source.revision) AND (p.slug NOT IN ('terms-of-service','privacy-policy','cookie-policy') OR (e.legal_version IS NOT NULL AND e.legal_effective_date IS NOT NULL))").bind(slug).bind(lang).fetch_optional(&state.pool).await;
     let nav_title = match slug {
         "rules" => Some("shell-rules"),
@@ -441,7 +487,7 @@ async fn show_page(
             title
         };
         return oteryn_web::render(&StartPage {
-            chrome,
+            chrome: StartChrome(chrome),
             title,
             body,
             ticket_notice,

@@ -34,7 +34,7 @@ const HEADER_UPLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const STAFF_FORM_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DECODE_BYTES: usize = 160_000_000;
 const JPEG_MAX_COMPONENTS: u8 = 4;
-const THUMBNAIL_EDGE: u32 = 320;
+pub(crate) const THUMBNAIL_EDGE: u32 = 320;
 const REFERENCE_PREVIEW: i64 = 5;
 static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 fn unavailable(_: impl std::fmt::Display) -> StatusCode {
@@ -600,6 +600,9 @@ struct Options {
 struct Asset {
     id: Uuid,
     alt: String,
+    alt_pl: String,
+    decorative_en: bool,
+    decorative_pl: bool,
     name: Option<String>,
     references: Vec<Reference>,
     news_references: i64,
@@ -693,11 +696,12 @@ async fn index(
     }
     let can_manage_news = can_manage(&pool, &auth, context, Permission::ManageNews).await?;
     let rows = sqlx::query(
-        "SELECT m.id, m.alt_text, m.original_name, m.updated_at::text AS revision,
+        "SELECT m.id, m.alt_text, m.alt_text_pl, m.decorative_en, m.decorative_pl, m.original_name, m.updated_at::text AS revision,
                 (SELECT count(*) FROM news WHERE media_id=m.id) AS news_references,
                 (SELECT count(*) FROM media_references WHERE media_id=m.id) AS other_references
          FROM media m
          WHERE $1='' OR strpos(lower(m.alt_text),lower($1))>0
+            OR strpos(lower(m.alt_text_pl),lower($1))>0
             OR strpos(lower(m.original_name),lower($1))>0 OR m.id::text=lower($1)
          ORDER BY m.created_at DESC, m.id DESC LIMIT 101 OFFSET $2",
     )
@@ -712,6 +716,11 @@ async fn index(
         .map(|row| Asset {
             id: row.get("id"),
             alt: row.get("alt_text"),
+            alt_pl: row
+                .get::<Option<String>, _>("alt_text_pl")
+                .unwrap_or_default(),
+            decorative_en: row.get("decorative_en"),
+            decorative_pl: row.get("decorative_pl"),
             name: row.get("original_name"),
             references: Vec::new(),
             news_references: row.get("news_references"),
@@ -1002,6 +1011,12 @@ struct AltForm {
     #[serde(default)]
     reason: String,
     alt_text: String,
+    #[serde(default)]
+    alt_text_pl: String,
+    #[serde(default)]
+    decorative_en: bool,
+    #[serde(default)]
+    decorative_pl: bool,
     revision: String,
     lang: String,
 }
@@ -1014,6 +1029,9 @@ async fn update_alt(
     Form(form): Form<AltForm>,
 ) -> Result<Response, StatusCode> {
     let alt = validated_alt(&form.alt_text)?;
+    let alt_pl = (!form.alt_text_pl.is_empty())
+        .then(|| validated_alt(&form.alt_text_pl))
+        .transpose()?;
     let reason = crate::editorial::reason(&form.reason)?;
     if !matches!(form.lang.as_str(), "en" | "pl") || form.revision.len() > 64 {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
@@ -1048,11 +1066,15 @@ async fn update_alt(
         return Err(StatusCode::CONFLICT);
     }
     sqlx::query(
-        "UPDATE media SET alt_text=$2, updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond')
+        "UPDATE media SET alt_text=$2, alt_text_pl=$3, decorative_en=$4, decorative_pl=$5,
+         updated_at=greatest(clock_timestamp(),updated_at+interval '1 microsecond')
          WHERE id=$1",
     )
     .bind(id)
     .bind(alt)
+    .bind(alt_pl)
+    .bind(form.decorative_en)
+    .bind(form.decorative_pl)
     .execute(&mut *tx)
     .await
     .map_err(unavailable)?;
@@ -1142,12 +1164,25 @@ async fn thumbnail(
 ) -> Result<Response, StatusCode> {
     read(&pool, id, true, false).await
 }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Variant {
+    Full,
+    Thumbnail,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ImageQuery {
+    size: Option<Variant>,
+}
+
 pub(crate) async fn published_content(
     State(pool): State<PgPool>,
     Path(id): Path<Uuid>,
     _: RateLimit<PublicGameData>,
+    Query(query): Query<ImageQuery>,
 ) -> Result<Response, StatusCode> {
-    read(&pool, id, true, true).await
+    read(&pool, id, !matches!(query.size, Some(Variant::Full)), true).await
 }
 async fn read(
     pool: &PgPool,
@@ -1297,7 +1332,10 @@ async fn delete(
     Ok(response)
 }
 
-async fn verify_asset(connection: &mut sqlx::PgConnection, id: Uuid) -> Result<(), StatusCode> {
+pub(crate) async fn verify_asset(
+    connection: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<(), StatusCode> {
     let row =
         sqlx::query("SELECT content,sha256,thumbnail,thumbnail_sha256 FROM media WHERE id=$1")
             .bind(id)

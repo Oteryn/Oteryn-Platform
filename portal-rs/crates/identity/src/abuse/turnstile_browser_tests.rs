@@ -537,19 +537,19 @@ fn disabled_page_baseline(path: &str, mode: &str) -> TestResult<(&'static str, &
     const MFA: &str = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; font-src 'self'; img-src 'self'";
     match path {
         "/en/login" if mode == "off-mfa" => Ok((
-            "2bdf25b364a6ca4598e8d617e47d889a07487a463a1f681ddac3161a0a2766f7",
+            "0dce9389e127064610d77ea302675e69bf52d3a345d9164f13ba0e40fc1cbda6",
             MFA,
         )),
         "/en/login" => Ok((
-            "7900d8761a80aa9209ea0e001ac4d2b9bb5323176f650612a5c12f1129a55967",
+            "e05964ecf36a562861fe32549f6faa546635bcadb8a1e5034bb256f25d4e99c0",
             STANDARD,
         )),
         "/pl/forgot-password" => Ok((
-            "27c782540dd05515f5f68c0919d25e2f2e3fd50849f3f0c365e28cb8e6b206ca",
+            "35cec2b733b4c45e903624ee527ea9559041d978eef4bc40c6552c8336047c79",
             STANDARD,
         )),
         "/en/register" => Ok((
-            "0b327e411661d0303c775690da9c1a10a1991fba8442521dc894d87a4c5f4719",
+            "4cb9374ef8634f544d0cd9442503c5dcf7e8f301d391c73ba04232b17ab7bc8f",
             STANDARD,
         )),
         _ => Err("no disabled form baseline".into()),

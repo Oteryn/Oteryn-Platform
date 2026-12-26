@@ -3094,6 +3094,9 @@
         "lang",
         "revision",
         "alt_text",
+        "decorative_en",
+        "alt_text_pl",
+        "decorative_pl",
         "reason"
       ],
       "submits": [
@@ -3101,7 +3104,7 @@
       ]
     },
     {
-      "source": "templates/content/media.html:70",
+      "source": "templates/content/media.html:74",
       "ordinal": 1,
       "action": "/admin/media/{{ item.id }}/delete?lang={{ lang }}",
       "actionVariants": [],
@@ -5258,7 +5261,7 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:781",
+      "source": "crates/content/src/news.rs:846",
       "ordinal": 1,
       "action": "{action}?lang={lang}",
       "actionVariants": [],
@@ -5295,7 +5298,7 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:881",
+      "source": "crates/content/src/news.rs:946",
       "ordinal": 1,
       "action": "/admin/news/{id}/delete",
       "actionVariants": [],
@@ -6488,7 +6491,7 @@
       "route": "/admin/events",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:428",
+          "source": "crates/content/src/events/web.rs:436",
           "handler": "save_new::"
         }
       ]
@@ -6498,7 +6501,7 @@
       "route": "/admin/events/{id}",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:435",
+          "source": "crates/content/src/events/web.rs:443",
           "handler": "save_existing::"
         }
       ]
@@ -6508,7 +6511,7 @@
       "route": "/admin/events/{id}/status",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:439",
+          "source": "crates/content/src/events/web.rs:447",
           "handler": "status::"
         }
       ]
@@ -9082,7 +9085,7 @@
       "route": "/admin/events/{id}",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:435",
+          "source": "crates/content/src/events/web.rs:443",
           "handler": "save_existing::"
         }
       ]
@@ -9092,7 +9095,7 @@
       "route": "/admin/events/{id}/status",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:439",
+          "source": "crates/content/src/events/web.rs:447",
           "handler": "status::"
         }
       ]

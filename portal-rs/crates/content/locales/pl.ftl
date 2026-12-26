@@ -28,3 +28,7 @@ media-upload-conflict-description = Otwórz formularz ponownie, aby przesłać i
 media-upload-back = Wróć do formularza multimediów
 
 reason = Powód zmiany
+media-alt-default = Opis angielski (używany też, gdy brakuje polskiego opisu)
+media-alt-pl = Opis polski
+media-decorative-en = Obraz ozdobny w wersji angielskiej
+media-decorative-pl = Obraz ozdobny w wersji polskiej

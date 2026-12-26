@@ -202,6 +202,9 @@ async fn editorial(pool: &PgPool, lang: &str, f: &Filters) -> Result<Vec<Hit>, s
 }
 fn destination(lang: &str, kind: &str, slug: &str) -> String {
     let reserved = if kind == "pages" {
+        if let Some(question) = slug.strip_prefix("faq-").filter(|s| !s.is_empty()) {
+            return format!("/{lang}/faq/{}", segment(question));
+        }
         match slug {
             "rules" => Some("rules"),
             "support" => Some("support"),
@@ -512,4 +515,23 @@ pub fn world_title(data: &serde_json::Value, key: &str, lang: &str) -> String {
         .or_else(|| label(known_name))
         .unwrap_or(key)
         .to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn faq_destinations_use_the_answer_route() {
+    for lang in ["pl", "en"] {
+        assert_eq!(
+            destination(lang, "pages", "faq-account-access"),
+            format!("/{lang}/faq/account-access")
+        );
+        assert_eq!(
+            destination(lang, "news", "faq-update"),
+            format!("/{lang}/news/faq-update")
+        );
+        assert_eq!(
+            destination(lang, "pages", "faq-a/b"),
+            format!("/{lang}/faq/a%2Fb")
+        );
+    }
 }

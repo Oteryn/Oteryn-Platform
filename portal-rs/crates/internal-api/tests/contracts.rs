@@ -626,3 +626,169 @@ async fn r10_progress_length() -> Result<(), Box<dyn Error>> {
         .insert("content-length", format!("0{}", BODY.len()).parse()?);
     assert_failure(app(p, map), req, StatusCode::BAD_REQUEST).await
 }
+
+fn coin_routes(enabled: bool, peer: Identity) -> Result<Router, Box<dyn Error>> {
+    use axum::response::IntoResponse;
+    let bindings = IdentityMap::new(vec![
+        Binding {
+            identity: peer,
+            group: coins_v2::GROUP.into(),
+        },
+        Binding {
+            identity: san("market.test.invalid")?,
+            group: "market".into(),
+        },
+    ])?;
+    Ok(coins_v2::router(enabled, bindings.clone(), |_| async {
+        StatusCode::OK.into_response()
+    })
+    .merge(oteryn_internal_api::coin_market_inventory::router(
+        enabled,
+        bindings,
+        |_| async { StatusCode::OK.into_response() },
+    )))
+}
+
+// Axum's Debug view includes the mounted path patterns but not a stable ordering.
+fn mounted_paths(router: &Router) -> std::collections::BTreeSet<String> {
+    let paths = format!("{router:?}")
+        .split('"')
+        .filter(|s| s.starts_with("/internal/"))
+        .map(|p| {
+            p.split('/')
+                .map(|s| if s.starts_with('{') { "1" } else { s })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!paths.is_empty());
+    paths
+}
+
+fn coin_post_body(path: &str) -> Result<String, Box<dyn Error>> {
+    if path.contains("/market/inventory/") {
+        return Ok("{}".into());
+    }
+    let suffix = path.rsplit('/').next().ok_or("missing mutation")?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/contracts/fixtures/coin-wire-v1")
+        .join(format!("{suffix}-request.json"));
+    let body = std::fs::read_to_string(fixture)?;
+    if matches!(suffix, "offers" | "transfers") {
+        let fields = body.strip_suffix('}').ok_or("expected coin object")?;
+        Ok(format!(
+            r#"{fields},"intent_id":"019a65f0-0000-7000-8000-000000000005","session_id":"019a65f0-0000-7000-8000-000000000006"}}"#
+        ))
+    } else {
+        Ok(body)
+    }
+}
+
+#[tokio::test]
+async fn mounted_coin_routes_require_the_configured_peer() -> Result<(), Box<dyn Error>> {
+    use axum::http::Method;
+    let old = Identity::spki_sha256([16; 32]);
+    let current = Identity::spki_sha256([17; 32]);
+    let before = coin_routes(true, old.clone())?;
+    let after = coin_routes(true, current.clone())?;
+    let disabled = coin_routes(false, current.clone())?;
+    for path in mounted_paths(&after) {
+        let mut options = request("{}", Some(current.clone()))?;
+        *options.uri_mut() = path.parse()?;
+        *options.method_mut() = Method::OPTIONS;
+        let response = after.clone().oneshot(options).await?;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        let allowed = response.headers()[header::ALLOW].to_str()?;
+        let mut reached = false;
+        for method in [Method::GET, Method::POST] {
+            if !allowed.split(',').any(|m| m.trim() == method.as_str()) {
+                continue;
+            }
+            let body = if method == Method::POST {
+                coin_post_body(&path)?
+            } else {
+                String::new()
+            };
+            let call = |identity| -> Result<_, Box<dyn Error>> {
+                let mut req = request(&body, identity)?;
+                *req.uri_mut() = path.parse()?;
+                *req.method_mut() = method.clone();
+                Ok(req)
+            };
+            let previous = before
+                .clone()
+                .oneshot(call(Some(old.clone()))?)
+                .await?
+                .status();
+            reached = true;
+            assert_eq!(previous, StatusCode::OK, "{method} {path}");
+            for peer in [None, Some(old.clone()), Some(san("market.test.invalid")?)] {
+                assert_eq!(
+                    after.clone().oneshot(call(peer)?).await?.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                after
+                    .clone()
+                    .oneshot(call(Some(current.clone()))?)
+                    .await?
+                    .status(),
+                StatusCode::OK,
+                "{path}"
+            );
+            assert_eq!(
+                disabled
+                    .clone()
+                    .oneshot(call(Some(current.clone()))?)
+                    .await?
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{path}"
+            );
+            if method == Method::POST {
+                let inventory = path.contains("/market/inventory");
+                for (content_type, body, expected) in [
+                    ("text/plain", body.clone(), StatusCode::BAD_REQUEST),
+                    (
+                        "application/json",
+                        " ".repeat(128 * 1024 + 1),
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                    ),
+                ] {
+                    let mut req = request(&body, Some(current.clone()))?;
+                    *req.uri_mut() = path.parse()?;
+                    req.headers_mut()
+                        .insert(header::CONTENT_TYPE, content_type.parse()?);
+                    let expected = if inventory {
+                        expected
+                    } else {
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    };
+                    assert_eq!(
+                        after.clone().oneshot(req).await?.status(),
+                        expected,
+                        "{path}"
+                    );
+                }
+            }
+        }
+        assert!(reached, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn mounted_bazaar_routes_are_unavailable() -> Result<(), Box<dyn Error>> {
+    let router = oteryn_internal_api::bazaar::router();
+    for path in mounted_paths(&router) {
+        let req = Request::post(&path).body(Body::empty())?;
+        assert_eq!(
+            router.clone().oneshot(req).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}"
+        );
+    }
+    Ok(())
+}
