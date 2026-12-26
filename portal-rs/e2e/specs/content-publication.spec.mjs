@@ -55,7 +55,27 @@ test('announcements draft, severity, expired window, approval and public action'
  await refuse(content, edit);
  await refuse(content, edit, 'POST', values);
  await link(page, base, t(lang, 'Lista', 'List'));
- await link(page, edit, values.title);
+ await expect(page.locator(`main a[href="${edit}"]`)).toHaveAttribute('lang', lang);
+ await link(page, edit, t(lang, values.title_pl, values.title));
+ const other = lang === 'en' ? 'pl' : 'en';
+ await page.locator(`footer a[hreflang="${other}"]`).click();
+ await title(page, t(other, 'Ogłoszenia', 'Announcements'), other);
+ await expect(mainForm(page)).toHaveAttribute('action', `${edit}?lang=${other}`);
+ for (const field of ['title', 'body', 'action_label']) {
+  await expect(mainForm(page).locator(`[name="${field}"]`)).toHaveAttribute('lang', 'en');
+  await expect(mainForm(page).locator(`[name="${field}_pl"]`)).toHaveAttribute('lang', 'pl');
+ }
+ const [refusal] = await Promise.all([
+  page.waitForResponse(response => response.request().isNavigationRequest() && response.request().method() === 'POST'),
+  submitForm(mainForm(page), { starts_at: 'bad date' }),
+ ]);
+ expect(refusal.status()).toBe(422);
+ await expect(page.locator('html')).toHaveAttribute('lang', other);
+ await visit(page, `${edit}?lang=${other}`);
+ await submitForm(mainForm(page), { body: values.body });
+ await expect(page).toHaveURL(new URL(`${edit}?lang=${other}`, page.url()).href);
+ await title(page, t(other, 'Ogłoszenia', 'Announcements'), other);
+ await visit(page, edit);
  for (const locale of locales) {
   await visit(anonymous.page, ticker(locale));
   await expect(anonymous.page.locator('body')).not.toContainText(slug);

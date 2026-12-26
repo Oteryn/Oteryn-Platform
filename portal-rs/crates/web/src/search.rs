@@ -88,25 +88,30 @@ struct Filters {
     page: Option<i64>,
 }
 impl Filters {
-    fn validate(&mut self) -> Result<(), StatusCode> {
+    fn validate(&mut self, characters_enabled: bool) -> Result<(), StatusCode> {
         if self.q.len() > 1024 || self.q.chars().any(char::is_control) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        // Recovery forms need a nonempty value for an explicit Editorial choice.
-        if self.kind == "editorial" {
-            self.kind.clear();
-        }
-        let minimum = if self.kind == "characters" {
-            self.q = self.q.trim().to_owned();
-            1
+        let minimum = if self.kind == "characters" { 1 } else { 2 };
+        // Spaces inside a name are significant to the public directory.
+        self.q = if self.kind == "characters" || (characters_enabled && self.kind.is_empty()) {
+            self.q.trim().to_owned()
         } else {
-            self.q = self.q.split_whitespace().collect::<Vec<_>>().join(" ");
-            2
+            self.q.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         if (!self.q.is_empty() && !(minimum..=80).contains(&self.q.chars().count()))
             || !(1..=1000).contains(&self.page.unwrap_or(1))
-            || !["", "news", "pages", "events", "wiki", "world", "characters"]
-                .contains(&self.kind.as_str())
+            || ![
+                "",
+                "editorial",
+                "news",
+                "pages",
+                "events",
+                "wiki",
+                "world",
+                "characters",
+            ]
+            .contains(&self.kind.as_str())
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -148,11 +153,40 @@ struct Page {
     lang: &'static str,
     filters: Filters,
     kinds: Vec<&'static str>,
-    hits: Vec<Hit>,
+    groups: Vec<Group>,
+    partial: bool,
     next: i64,
     more: bool,
     unavailable: bool,
     source_disabled: bool,
+}
+
+struct Group {
+    name: &'static str,
+    hits: Vec<Hit>,
+}
+
+#[derive(Default)]
+struct Results {
+    groups: Vec<Group>,
+    more: bool,
+    failed: bool,
+    answered: bool,
+}
+
+impl Results {
+    fn add(&mut self, name: &'static str, result: Result<Vec<Hit>, StatusCode>) {
+        let Ok(mut hits) = result else {
+            self.failed = true;
+            return;
+        };
+        self.answered = true;
+        self.more |= hits.len() > 20;
+        hits.truncate(20);
+        if !hits.is_empty() {
+            self.groups.push(Group { name, hits });
+        }
+    }
 }
 
 impl Page {
@@ -184,7 +218,7 @@ async fn editorial(pool: &PgPool, lang: &str, f: &Filters) -> Result<Vec<Hit>, s
     let rows = sqlx::query(include_str!("search.sql"))
         .bind(lang)
         .bind(&f.q)
-        .bind(&f.kind)
+        .bind(if f.kind == "editorial" { "" } else { &f.kind })
         .bind((f.page.unwrap_or(1) - 1) * 20)
         .fetch_all(pool)
         .await?;
@@ -265,7 +299,7 @@ async fn show(
         return invalid(lang);
     };
     let character_search = filters.kind == "characters";
-    let malformed = character_search
+    let malformed = (character_search || filters.kind.is_empty())
         && raw.as_deref().is_some_and(|query| {
             let bytes = query.as_bytes();
             percent_encoding::percent_decode(bytes)
@@ -278,7 +312,7 @@ async fn show(
                             .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
                 })
         });
-    if malformed || filters.validate().is_err() {
+    if malformed || filters.validate(state.characters.is_some()).is_err() {
         return if character_search {
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -294,21 +328,47 @@ async fn show(
         "characters" => state.characters.is_none(),
         _ => false,
     };
-    let mut hits = vec![];
-    let mut unavailable = source_disabled;
-    if !source_disabled && !filters.q.is_empty() {
-        let page = filters.page.unwrap_or(1);
-        let result = match (filters.kind.as_str(), &state.world, &state.characters) {
-            ("world", Some(world), _) => world.search(&state.pool, lang, &filters.q, page).await,
-            ("characters", _, Some(provider)) => {
-                provider(lang.into(), filters.q.clone(), page).await
-            }
-            _ => editorial(&state.pool, lang, &filters)
+    let all = filters.kind.is_empty();
+    let mut results = Results::default();
+    let page = filters.page.unwrap_or(1);
+    let searching = !filters.q.is_empty() && !source_disabled;
+    if searching && !matches!(filters.kind.as_str(), "world" | "characters") {
+        results.add(
+            "editorial",
+            editorial(&state.pool, lang, &filters)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
-        };
-        match result {
-            Ok(rows) => hits = rows,
+        );
+    }
+    let mut world_available = false;
+    if let Some(world) = &state.world {
+        let mut found = None;
+        if searching && (all || filters.kind == "world") {
+            let result = world.search(&state.pool, lang, &filters.q, page).await;
+            world_available = result.is_ok();
+            found = Some(result);
+        }
+        if !world_available {
+            world_available = match (world.selection)().await {
+                Ok(selected) => {
+                    // Without a published world there is nothing to miss in a wide search.
+                    if all && selected.is_none() {
+                        found = None;
+                    }
+                    selected.is_some()
+                }
+                Err(_) => filters.kind == "world",
+            };
+        }
+        if let Some(result) = found {
+            results.add("world", result);
+        }
+    }
+    if searching
+        && (all || character_search)
+        && let Some(provider) = &state.characters
+    {
+        match provider(lang.into(), filters.q.clone(), page).await {
             Err(StatusCode::UNPROCESSABLE_ENTITY) if character_search => {
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -316,24 +376,14 @@ async fn show(
                 )
                     .into_response();
             }
-            Err(_) => unavailable = true,
+            // A valid full-text query need not be a character name.
+            Err(StatusCode::UNPROCESSABLE_ENTITY) => {}
+            result => results.add("characters", result),
         }
     }
-    let more = hits.len() > 20;
-    hits.truncate(20);
-    let next = filters.page.unwrap_or(1) + 1;
-    let world_available = match &state.world {
-        // A successful World search has already rechecked the active selection.
-        Some(_) if filters.kind == "world" && !filters.q.is_empty() && !unavailable => true,
-        // A failed selection read keeps an explicit World retry scope; an
-        // absent publication never offers World.
-        Some(world) => match (world.selection)().await {
-            Ok(selected) => selected.is_some(),
-            Err(_) => filters.kind == "world",
-        },
-        None => false,
-    };
-    let mut kinds = vec!["news", "pages", "events", "wiki"];
+    let unavailable = source_disabled || (results.failed && !results.answered);
+    let next = page + 1;
+    let mut kinds = vec!["editorial", "news", "pages", "events", "wiki"];
     if world_available {
         kinds.push("world");
     }
@@ -344,9 +394,10 @@ async fn show(
         lang,
         filters,
         kinds,
-        hits,
+        groups: results.groups,
+        partial: results.failed && results.answered,
         next,
-        more: more && next <= 1000,
+        more: results.more && next <= 1000,
         unavailable,
         source_disabled,
     });

@@ -132,6 +132,55 @@ async fn postgres_announcements_and_today() {
     let at = OffsetDateTime::now_utc();
     assert_eq!(service.active("en", at, 5).await.unwrap().len(), 1);
     assert_eq!(service.active("pl", at, 5).await.unwrap().len(), 1);
+    let homes = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "../../static")
+        .layer(axum::middleware::from_fn_with_state(pool.clone(), banner));
+    let home = async |path: &str, preference: &str| {
+        homes
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("cookie", format!("portal_language={preference}"))
+                    .header("accept-language", "en")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    for (path, preference, lang, title, other) in [
+        (
+            "/en",
+            "pl",
+            "en",
+            "Warning: &lt;script&gt;title",
+            "Ostrzeżenie: Tytuł",
+        ),
+        (
+            "/pl",
+            "en",
+            "pl",
+            "Ostrzeżenie: Tytuł",
+            "Warning: &lt;script&gt;title",
+        ),
+    ] {
+        let redirect = home("/", lang).await;
+        assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+        assert_eq!(redirect.headers()["location"], format!("{path}/"));
+        for url in [path, redirect.headers()["location"].to_str().unwrap()] {
+            let response = home(url, preference).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 2_000_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+            assert!(html.contains(title));
+            assert!(!html.contains(other));
+        }
+    }
     assert!(service.active("de", at, 5).await.is_err());
     assert!(service.active("en", at, 0).await.is_err());
     assert!(matches!(
@@ -160,6 +209,11 @@ async fn postgres_announcements_and_today() {
     );
     sqlx::query("UPDATE announcements SET translation_source_updated_at=updated_at-interval '1 second' WHERE id=$1").bind(id).execute(&pool).await.unwrap();
     assert!(service.active("pl", at, 5).await.unwrap().is_empty());
+    let missing = home("/pl", "en").await;
+    assert_eq!(missing.status(), StatusCode::OK);
+    let body = to_bytes(missing.into_body(), 2_000_000).await.unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(!html.contains("Ostrzeżenie: Tytuł") && !html.contains("Warning: &lt;script&gt;title"));
     for (slug, start, end, featured) in [
         (
             "future-event",
@@ -581,6 +635,64 @@ async fn postgres_staff_announcement_dispatch() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     let path = r.headers()["location"].to_str().unwrap().to_owned();
+    for (lang, title, state, preview) in [
+        ("en", "Original", "Draft", "Preview in Polish"),
+        ("pl", "Tytul", "Szkic", "Podgląd po angielsku"),
+    ] {
+        for route in ["/admin/announcements", &path] {
+            let response = app(true, "staff.test", true)
+                .oneshot(
+                    Request::get(format!("{route}?lang={lang}"))
+                        .header("host", "staff.test")
+                        .header("cookie", &cookie)
+                        .header("accept-language", if lang == "en" { "pl" } else { "en" })
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-language"], lang);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 100000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            if route == path {
+                assert!(html.contains(&format!("action=\"{path}?lang={lang}\"")));
+                assert!(html.contains(preview));
+                for (field, translation) in [
+                    ("title", "en"),
+                    ("body", "en"),
+                    ("action_label", "en"),
+                    ("title_pl", "pl"),
+                    ("body_pl", "pl"),
+                    ("action_label_pl", "pl"),
+                ] {
+                    assert!(html.contains(&format!("name=\"{field}\" lang=\"{translation}\"")));
+                }
+            } else {
+                assert!(html.contains(&format!(
+                    "href=\"{path}?lang={lang}\" lang=\"{lang}\">{title}</a> {state}"
+                )));
+            }
+        }
+        let replay = app(true, "staff.test", true)
+            .oneshot(send(
+                format!("/admin/announcements?lang={lang}"),
+                token,
+                0,
+                "draft",
+                "Original",
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+        assert_eq!(replay.headers()["location"], format!("{path}?lang={lang}"));
+    }
     for (title, expected) in [
         ("Original", StatusCode::SEE_OTHER),
         ("Changed", StatusCode::CONFLICT),

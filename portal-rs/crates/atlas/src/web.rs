@@ -1,6 +1,6 @@
 //! Public atlas viewer. Only active, successfully built world versions are served.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     path::{Path as FsPath, PathBuf},
     pin::Pin,
@@ -293,11 +293,30 @@ pub(crate) async fn read_manifest(
 }
 
 #[derive(Serialize)]
+pub(crate) struct Fullscreen {
+    enter: String,
+    exit: String,
+    failed: String,
+}
+
+impl Fullscreen {
+    pub(crate) fn new(lang: &str) -> Self {
+        Self {
+            enter: translate(lang, "fullscreen"),
+            exit: translate(lang, "exit-fullscreen"),
+            failed: translate(lang, "fullscreen-failed"),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct MapData {
+    fullscreen: Fullscreen,
     publication: Uuid,
     wiki_entities: bool,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
+    npc_names: BTreeMap<String, String>,
     npc_thumbnails: HashMap<String, String>,
     wiki_npcs: HashSet<String>,
     npc_wiki_links: HashMap<String, String>,
@@ -322,6 +341,9 @@ struct Page {
     title: String,
     help: String,
     controls: String,
+    floors: Vec<u8>,
+    waypoints: Vec<SearchHit>,
+    current: String,
     position: String,
     floor: String,
     zoom_in: String,
@@ -468,7 +490,7 @@ async fn render_page(
         .map(|entity| (entity.key.as_str(), entity))
         .collect();
     let mut markers = marker_candidates(&manifests, &snapshot, &npcs);
-    let manifests = manifests.into_iter().map(|m| m.tiles).collect();
+    let manifests: Vec<_> = manifests.into_iter().map(|m| m.tiles).collect();
     let wiki_npcs = if let Some(Extension(wiki)) = wiki {
         let keys: HashSet<_> = markers
             .iter()
@@ -487,37 +509,50 @@ async fn render_page(
     let hits = rank_markers(query, lang, &markers, &npcs);
     // Atlas resolves sprite mappings from its pinned WorldStore publication.
     // A native Wiki target can authorize a label without a WorldStore sprite mapping.
-    let npc_thumbnails = if let Some((family, _)) = sprites::mapping_family("NPC")
-        && !markers.is_empty()
-    {
-        let keys: HashSet<_> = markers
-            .iter()
-            .map(|marker| marker.entity_key.as_str())
-            .collect();
-        let mappings = v
-            .world
-            .get_entities(family, &keys.into_iter().collect::<Vec<_>>())
-            .await
-            .unwrap_or_default();
-        sprites::entity_urls(
-            &sprites::configured_static_dir(),
-            &version,
-            id,
-            "NPC",
-            &mappings,
-        )
-        .await
-    } else {
-        HashMap::new()
-    };
+    let npc_names: BTreeMap<_, _> = markers
+        .iter()
+        .filter_map(|marker| {
+            let key = &marker.entity_key;
+            npcs.get(key.as_str())
+                .map(|npc| (key.clone(), entity_name(npc, lang).to_owned()))
+        })
+        .collect();
+    let waypoints = markers
+        .iter()
+        .filter(|marker| marker.floor == floor)
+        .map(|marker| SearchHit {
+            name: npc_names
+                .get(&marker.entity_key)
+                .unwrap_or(&marker.entity_key)
+                .clone(),
+            x: marker.x,
+            y: marker.y,
+            floor,
+        })
+        .collect();
+    let keys: HashSet<_> = markers
+        .iter()
+        .map(|marker| marker.entity_key.as_str())
+        .collect();
+    let npc_thumbnails = thumbnails(
+        &v.world,
+        &version,
+        id,
+        "NPC",
+        &keys.into_iter().collect::<Vec<_>>(),
+    )
+    .await;
+    let floors = manifests.iter().map(|m| m.floor).collect();
     if active_world(&v.world).await.ok() != Some((id, version)) {
         return unavailable(lang);
     }
     let data = serde_json::to_string(&MapData {
+        fullscreen: Fullscreen::new(lang),
         publication: id,
         wiki_entities: wiki_enabled.is_some_and(|Extension(links)| links.0),
         manifests,
         markers,
+        npc_names,
         npc_thumbnails,
         npc_wiki_links: wiki_npcs
             .iter()
@@ -554,6 +589,13 @@ async fn render_page(
         title: text("title"),
         help: text("help"),
         controls: text("controls"),
+        floors,
+        waypoints,
+        current: text("position")
+            .replace("%x", &x.to_string())
+            .replace("%y", &y.to_string())
+            .replace("%floor", &floor.to_string())
+            .replace("%zoom", &zoom.to_string()),
         position: text("position"),
         floor: text("floor"),
         zoom_in: text("zoom-in"),
@@ -743,7 +785,7 @@ fn rank_markers(
         .filter_map(|marker| {
             let name = npcs
                 .get(marker.entity_key.as_str())
-                .map_or(marker.entity_key.as_str(), |npc| npc_name(npc, lang));
+                .map_or(marker.entity_key.as_str(), |npc| entity_name(npc, lang));
             let rank = score(name).max(score(&marker.entity_key));
             (rank > 0).then_some((rank, name, marker))
         })
@@ -761,12 +803,36 @@ fn rank_markers(
         .collect()
 }
 
-fn npc_name<'a>(npc: &'a Entity, lang: &str) -> &'a str {
-    let definition = npc
+pub(crate) async fn thumbnails(
+    world: &WorldStore,
+    commit: &str,
+    id: Uuid,
+    kind: &str,
+    keys: &[&str],
+) -> HashMap<String, String> {
+    if !keys.is_empty()
+        && let Some((family, _)) = sprites::mapping_family(kind)
+    {
+        let mappings = world.get_entities(family, keys).await.unwrap_or_default();
+        sprites::entity_urls(
+            &sprites::configured_static_dir(),
+            commit,
+            id,
+            kind,
+            &mappings,
+        )
+        .await
+    } else {
+        HashMap::new()
+    }
+}
+
+pub(crate) fn entity_name<'a>(entity: &'a Entity, lang: &str) -> &'a str {
+    let definition = entity
         .data
         .get("definition")
-        .or_else(|| npc.data.get("declaration"))
-        .unwrap_or(&npc.data);
+        .or_else(|| entity.data.get("declaration"))
+        .unwrap_or(&entity.data);
     let presentation = definition.pointer("/semantics/presentation");
     let native_name = presentation
         .filter(|value| value.get("state").and_then(serde_json::Value::as_str) == Some("KNOWN"))
@@ -774,7 +840,9 @@ fn npc_name<'a>(npc: &'a Entity, lang: &str) -> &'a str {
         .filter(|value| value.get("state").and_then(serde_json::Value::as_str) == Some("KNOWN"))
         .and_then(|value| value.get("value"));
     [
-        npc.data.pointer("/authoring/profile/details/display_name"),
+        entity
+            .data
+            .pointer("/authoring/profile/details/display_name"),
         definition.get("names").and_then(|names| names.get(lang)),
         definition.get("display_name"),
         definition.get("name"),
@@ -786,7 +854,7 @@ fn npc_name<'a>(npc: &'a Entity, lang: &str) -> &'a str {
     .find(|name| {
         !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
     })
-    .unwrap_or(&npc.key)
+    .unwrap_or(&entity.key)
 }
 
 // SOURCE: Oteryn/Oteryn-Game @857f15f376907c592bb28d854fccff18a15cdf87,

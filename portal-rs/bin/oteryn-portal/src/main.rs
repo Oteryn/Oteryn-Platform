@@ -415,12 +415,13 @@ async fn run_configured(
             let app = app.merge(oteryn_community::online::configured_router(db.clone()));
             let app = app
                 .merge(oteryn_community::referrals::campaign::web::configured_router(db.clone())?);
-            let app = app.merge(oteryn_downloads::router(
+            let app = app.merge(oteryn_downloads::router_with_channel_policy(
                 db.clone(),
                 oteryn_downloads::FeatureFlags {
                     downloads: std::env::var("OTERYN_DOWNLOADS_ENABLED")
                         .is_ok_and(|value| value == "true"),
                 },
+                oteryn_web::ratelimit::finish_routes,
             ));
             let app = featured_achievements::mount(app, db.clone());
             let app = app.merge(oteryn_community::rankings::configured_router(db.clone()));

@@ -234,9 +234,17 @@ test('the guide opens a signed stable client release', async ({page}, info) => {
     await page.locator(`#jak-zaczac a[href="/${lang}/download"]`).click();
     await page.locator(`main a[href="/${lang}/download/stable"]`).click();
     await expect(page).toHaveURL(`${portal.origin}/${lang}/download/stable`);
-    await expect(page.locator('main').getByRole('link', {name: 'Windows (x86_64)'})).toHaveAttribute(
-      'href',
-      'https://downloads.oteryn.com/updates/stable/targets/channels/stable/releases/rel-a/windows/x86_64/bc4a71180870f7945155fbb02f4b0a2e3faa2a62d6d31b7039013055ed19869a.client.zip',
+    const artifact = `/${lang}/download/stable/rel-a/windows/x86_64`;
+    const digest = 'bc4a71180870f7945155fbb02f4b0a2e3faa2a62d6d31b7039013055ed19869a';
+    const link = page.locator('main').getByRole('link', {name: 'Windows (x86_64)'});
+    await expect(link).toHaveAttribute('href', artifact);
+    await expect(page.locator('main code')).toHaveText(digest);
+    await expect(page.locator('main')).toContainText(lang === 'pl' ? 'Rozmiar pliku 7 B' : 'Download size 7 bytes');
+    const redirect = await page.request.get(new URL(artifact, portal.origin).href, {maxRedirects: 0});
+    expect(redirect.status()).toBe(307);
+    expect(redirect.headers()['cache-control']).toBe('no-store');
+    expect(redirect.headers().location).toBe(
+      `https://downloads.oteryn.com/updates/stable/targets/channels/stable/releases/rel-a/windows/x86_64/${digest}.client.zip`,
     );
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     const legacy = await page.request.get(`${portal.origin}/download/stable`);

@@ -40,11 +40,30 @@ test('operators publish signed releases and inspect publication and catalog stat
       };
       expect((await page.request.post(target, { data: payload, headers: { origin } })).status()).toBe(403);
 
+      const unavailable = await page.request.post(target, {
+        data: {...payload, channel: 'beta'}, headers: { origin, 'x-csrf-token': csrf },
+      });
+      expect(unavailable.status()).toBe(503);
+      expect(await unavailable.json()).toEqual({error: 'unavailable'});
+      const refused = new pg.Client({ connectionString: process.env.PORTAL_E2E_DATABASE_URL });
+      await refused.connect();
+      try {
+        const counts = await refused.query(
+          'SELECT (SELECT count(*)::int FROM client_channels) AS channels, (SELECT count(*)::int FROM client_releases) AS releases',
+        );
+        expect(counts.rows).toEqual([{channels: 0, releases: 0}]);
+      } finally {
+        await refused.end();
+      }
+
       const otherContext = await browser.newContext({
         baseURL: origin, locale: lang, viewport: info.project.use.viewport, ignoreHTTPSErrors: true,
       });
       try {
         const other = await otherContext.newPage();
+        const anonymous = await other.request.get(target, {maxRedirects: 0});
+        expect(anonymous.status()).toBe(303);
+        expect(anonymous.headers().location).toBe('/login?next=%2Fadmin%2Fdownloads');
         await seededStaff(other, lang, 'moderator');
         expect((await other.goto(home)).status()).toBe(200);
         await expect(other.locator('main nav a[href="/admin/downloads"]')).toHaveCount(0);

@@ -394,6 +394,7 @@ pub async fn shell(State(shell): State<Shell>, mut request: Request, next: Next)
         .path()
         .starts_with("/admin/discovery/")
         .then(|| request.uri().path().to_owned());
+    let editor_path = editor_path.or_else(|| crate::announcements::editor_path(&current));
     let editor_language = editor_path.as_ref().and_then(|_| {
         Query::<RequestedLanguage>::try_from_uri(request.uri())
             .ok()?
