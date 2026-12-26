@@ -1,7 +1,7 @@
 //! ADM-03 host lifecycle, Platform half: staff request `status` or `start`, a
 //! relay on the host collects the signed command and returns the signed receipt.
-//! `stop` and `restart` have their own switch and need a preview from the host and
-//! a second administrator.
+//! `stop` and `restart` have their own switch and need a preview from the host
+//! and the typed confirmation of one administrator with a fresh step-up.
 //! See `docs/contracts/ADMIN_HOST_LIFECYCLE_RELAY_CONTRACT.md`.
 pub mod config;
 mod relay;

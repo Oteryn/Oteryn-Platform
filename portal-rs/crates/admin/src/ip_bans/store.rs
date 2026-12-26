@@ -288,8 +288,8 @@ pub async fn change(
     .await?
     .ok_or(Error::NotFound)?;
     let held = held_revision(&mut tx, stream).await?;
-    // An ended ban may still be held by a game that refused its expiry.
-    let ended_but_held = ban.state == "EXPIRED" && expiry_refused(&mut tx, stream).await?;
+    // The game may still hold a ban whose end it refused.
+    let ended_but_held = ban.state != "ACTIVE" && end_refused(&mut tx, stream).await?;
     let open = match change {
         Change::Replace(_) => ban.state == "ACTIVE" && ban.expires_at_ms > now,
         Change::Revoke { .. } => ban.state == "ACTIVE" || ended_but_held,
@@ -380,9 +380,9 @@ pub enum Change<'a> {
     Revoke { reason_code: u16, note: &'a str },
 }
 
-async fn expiry_refused(tx: &mut PgConnection, stream: Uuid) -> Result<bool, Error> {
+async fn end_refused(tx: &mut PgConnection, stream: Uuid) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT coalesce((SELECT c.intent='EXPIRE' AND r.state='REJECTED'
+        "SELECT coalesce((SELECT c.intent IN ('REVOKE','EXPIRE') AND r.state='REJECTED'
                  AND r.accepted_decision_revision>0
             FROM ip_ban_commands c JOIN ip_ban_current_results r USING (operation_id)
            WHERE c.sanction_stream_id=$1 ORDER BY c.position DESC LIMIT 1),false)",
@@ -425,7 +425,7 @@ async fn expire(tx: &mut Transaction<'_, Postgres>, ban: &Ban) -> Result<(), Err
     if held == 0 {
         return Ok(());
     }
-    let bytes: Vec<u8> = sqlx::query_scalar(
+    let bytes: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT command FROM ip_ban_commands
           WHERE sanction_stream_id=$1 AND decision_revision=$2 AND intent IN ('APPLY','REPLACE')
           ORDER BY position DESC LIMIT 1",
@@ -433,8 +433,13 @@ async fn expire(tx: &mut Transaction<'_, Postgres>, ban: &Ban) -> Result<(), Err
     .bind(stream)
     .bind(held)
     .fetch_optional(&mut **tx)
-    .await?
-    .ok_or(Error::Unavailable)?;
+    .await?;
+    let Some(bytes) = bytes else {
+        // The game reported a revision that this journal never timed. The ban has
+        // ended by its own interval, and one such row must not hold up the others.
+        tracing::warn!(%stream, held, "ip ban ended without an expiry command");
+        return Ok(());
+    };
     let timed: Timed = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
     append(
         tx,
@@ -495,6 +500,8 @@ pub struct Listed {
     pub published: bool,
     pub result_state: Option<String>,
     pub result_code: Option<String>,
+    /// The game refused to end a ban that it holds.
+    pub end_refused: bool,
 }
 
 /// Newest lineages first, older than `before` when given.
@@ -505,10 +512,12 @@ pub async fn list(pool: &PgPool, before: Option<Uuid>) -> Result<Vec<Listed>, Er
                 b.state='ACTIVE'
                   AND b.expires_at_ms>extract(epoch FROM clock_timestamp())*1000 AS running,
                 c.operation_id IS NOT NULL AS published,
-                r.state AS result_state,r.result_code
+                r.state AS result_state,r.result_code,
+                coalesce(c.intent IN ('REVOKE','EXPIRE') AND r.state='REJECTED'
+                  AND r.accepted_decision_revision>0,false) AS end_refused
            FROM ip_bans b
            LEFT JOIN LATERAL (
-                SELECT operation_id FROM ip_ban_commands
+                SELECT operation_id,intent FROM ip_ban_commands
                  WHERE sanction_stream_id=b.sanction_stream_id ORDER BY position DESC LIMIT 1
            ) c ON true
            LEFT JOIN ip_ban_current_results r ON r.operation_id=c.operation_id

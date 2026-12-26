@@ -173,7 +173,6 @@ fn row(lang: &str, ban: Listed) -> Row {
         ),
         _ => text(lang, "ip-ban-server-waiting"),
     };
-    let refused = ban.result_state.as_deref() == Some("REJECTED");
     Row {
         id: ban.sanction_stream_id,
         state: text(lang, state),
@@ -188,7 +187,7 @@ fn row(lang: &str, ban: Listed) -> Row {
         staff: ban.decided_by,
         revision: ban.decision_revision,
         replaceable: ban.running,
-        revocable: ban.state == "ACTIVE" || (ban.state == "EXPIRED" && refused),
+        revocable: ban.state == "ACTIVE" || ban.end_refused,
         address: ban.source_address,
     }
 }

@@ -688,6 +688,42 @@ async fn the_worker_expires_a_ban_once() -> TestResult {
     let last = commands.last().ok_or("revoke")?;
     assert_eq!(last["intent"], "REVOKE");
     assert_eq!(last["prior_decision_revision"], 1);
+    // The same when it refused to lift the ban.
+    assert_eq!(
+        db.change(staff, (ended, 2), REVOKE).await,
+        Err(Error::Conflict)
+    );
+    db.answered(ended, "REJECTED", "INTERNAL_NON_RETRYABLE", 1)
+        .await?;
+    db.change(staff, (ended, 2), REVOKE).await?;
+    assert_eq!(db.state(ended).await?, ("REVOKED".into(), 3));
+    let commands = db.commands().await?;
+    let last = commands.last().ok_or("second revoke")?;
+    assert_eq!(last["intent"], "REVOKE");
+    assert_eq!(last["prior_decision_revision"], 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn an_unknown_reported_revision_does_not_stop_other_expiries() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let staff = db.ready().await?;
+    let odd = db.issue(staff, V4, terms(1, 1)).await?;
+    let plain = db.issue(staff, V6, terms(1, 1)).await?;
+    db.answered(odd, "REJECTED", "INTERNAL_NON_RETRYABLE", 7)
+        .await?;
+    db.end(odd).await?;
+    db.end(plain).await?;
+    assert_eq!(store::expire_due(&db.pool, 10).await?, 2);
+    assert_eq!(db.state(odd).await?, ("EXPIRED".into(), 1));
+    assert_eq!(db.state(plain).await?, ("EXPIRED".into(), 1));
+    let commands = db.commands().await?;
+    assert_eq!(commands.len(), 3);
+    let last = commands.last().ok_or("expiry")?;
+    assert_eq!(last["intent"], "EXPIRE");
+    assert_eq!(last["sanction_stream_id"], plain.to_string());
     db.close().await
 }
 
