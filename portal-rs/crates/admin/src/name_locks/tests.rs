@@ -336,10 +336,12 @@ async fn bad_input_and_missing_authority_write_nothing() -> TestResult {
         db.issue(no_step_up, "Aldric", LOCK).await,
         Err(Error::StepUp)
     );
-    let no_mfa = CheckContext {
-        mfa_verified: false,
-        ..staff
-    };
+    // The second factor is read from the stored session, not from the request.
+    let no_mfa = db.ready().await?;
+    sqlx::query("UPDATE web_sessions SET data=data-'mfa_grant' WHERE account_id=$1")
+        .bind(no_mfa.account)
+        .execute(&db.pool)
+        .await?;
     assert_eq!(db.issue(no_mfa, "Aldric", LOCK).await, Err(Error::Denied));
     for role in [None, Some("moderator")] {
         let (outsider, _) = db.staff(role).await?;

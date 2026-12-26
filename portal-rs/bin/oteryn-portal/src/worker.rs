@@ -1169,6 +1169,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "stats.poll",
         STATS_WATCHES_JOB,
         ENFORCEMENT_OVERDUE_JOB,
+        "analytics.history",
+        "support.ip-bans.expire",
+        oteryn_identity::termination::retention_archive::JOB_KIND,
     ] {
         if !registry.handlers.contains_key(kind) {
             registry.disabled.push(kind.into());

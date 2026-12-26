@@ -327,6 +327,7 @@ mod flag_boundary {
     ];
     const DISABLED_JOBS: &[&str] = &[
         "admin.control.expire",
+        "analytics.history",
         "bazaar.authority",
         "commerce.refund",
         "email.account_exists",
@@ -341,6 +342,7 @@ mod flag_boundary {
         "stats.poll",
         "support.enforcement.expire",
         "support.enforcement.result-overdue",
+        "support.ip-bans.expire",
         "wallet.top_up",
     ];
 
