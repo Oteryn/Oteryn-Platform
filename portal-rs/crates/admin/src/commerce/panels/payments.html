@@ -23,6 +23,9 @@
 <label class="op-field">{{ chrome.text("commerce-payment-id") }} <input class="op-input" name="id" maxlength="36"></label>
 <label class="op-field">{{ locale.text("checkout-review-order-id") }} <input class="op-input" name="order" maxlength="36"></label>
 <label class="op-field">{{ chrome.text("commerce-account-id") }} <input class="op-input" name="account" value="{{ account }}" maxlength="36"></label>
+<label>{{ locale.text("exceptions-since") }} <input type="date" name="since" value="{{ filter.since }}"></label>
+<label>{{ chrome.text("commerce-provider") }} <select name="provider"><option value="">{{ locale.text("exceptions-all") }}</option><option value="test"{% if filter.provider=="test" %} selected{% endif %}>{{ locale.text("exceptions-test") }}</option><option value="stripe"{% if filter.provider=="stripe" %} selected{% endif %}>Stripe</option></select></label>
+<label>{{ locale.text("checkout-review-state") }} <select name="state"><option value="">{{ locale.text("exceptions-all") }}</option>{% for (key,label) in states %}<option value="{{ key }}"{% if filter.state.as_str()==*key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
 <label><input type="checkbox" name="queue" value="true" {% if queue %}checked{% endif %}> {{ chrome.text("commerce-queue") }}</label>
 <button class="op-button">{{ chrome.text("commerce-search") }}</button>
 </form>
@@ -85,8 +88,25 @@
 {% endif %}
 </article>
 {% endmatch %}
-{% else %}<p>{{ locale.text("checkout-review-empty") }}</p>{% endfor %}
+{% endfor %}{% if rows.is_empty() && events.is_empty() %}<p>{{ locale.text("checkout-review-empty") }}</p>{% endif %}
 {% if let Some(next) = next %}
-<a href="?lang={{ chrome.lang }}&amp;queue={{ queue }}{% if !account.is_empty() %}&amp;account={{ account }}{% endif %}&amp;{{ next.cursor_parameter() }}={{ next.id() }}">{{ chrome.text("commerce-older") }}</a>
+<a href="?lang={{ chrome.lang }}&amp;queue={{ queue }}&amp;provider={{ filter.provider }}&amp;state={{ filter.state }}&amp;since={{ filter.since }}{% if !account.is_empty() %}&amp;account={{ account }}{% endif %}&amp;{{ next.cursor_parameter() }}={{ next.id() }}">{{ chrome.text("commerce-older") }}</a>
+{% endif %}
+{% if !events.is_empty() %}
+<section class="op-stack"><h2>{{ locale.text("exceptions-events") }}</h2>
+{% for event in events %}
+<div class="op-stack">
+{{ event.received }} UTC · {{ locale.text("exceptions-test") }} · {% for (key,label) in states %}{% if event.outcome.as_str()==*key %}{{ label }}{% endif %}{% endfor %}
+{% if qualification %}
+<form method="get" action="/admin/commerce#payment-qualification">
+<input type="hidden" name="lang" value="{{ chrome.lang }}">
+<input type="hidden" name="event" value="{{ event.event_id }}">
+<button class="op-button">{{ locale.text("qualification-lookup") }} {{ event.event_id }}</button>
+</form>
+{% else %}{{ event.event_id }}{% endif %}</div>
+{% endfor %}
+{% if let Some(cursor) = older_event %}
+<form method="get"><input type="hidden" name="before_event" value="{{ cursor }}"><input type="hidden" name="lang" value="{{ chrome.lang }}"><input type="hidden" name="queue" value="true"><input type="hidden" name="since" value="{{ filter.since }}"><input type="hidden" name="state" value="{{ filter.state }}"><input type="hidden" name="provider" value="{{ filter.provider }}"><button>{{ chrome.text("commerce-older") }}</button></form>
+{% endif %}</section>
 {% endif %}
 </main></body></html>

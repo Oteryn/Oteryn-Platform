@@ -1,4 +1,4 @@
-//! Periodic delivery of mandatory Bazaar and Wallet notices from committed records.
+//! Periodic delivery of mandatory Bazaar, Wallet and sandbox payment notices from committed records.
 use crate::{EMAIL_JOB, Locale, Rendered, Result, service};
 use fluent_bundle::FluentArgs;
 use oteryn_db::outbox::{self, Cleanup, CleanupFuture, OffsetDateTime, PgPool, Uuid};
@@ -77,7 +77,14 @@ impl Worker {
             };
             let mut args = FluentArgs::new();
             if let Some(listing) = listing {
-                args.set("listing", listing.to_string());
+                args.set(
+                    if kind.starts_with("payment-") {
+                        "payment"
+                    } else {
+                        "listing"
+                    },
+                    listing.to_string(),
+                );
             }
             if let Some(amount) = amount {
                 args.set("amount", amount.to_string());

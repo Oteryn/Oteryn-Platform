@@ -28,14 +28,14 @@
 | [MONEY-26](#money-26-targeted-codes-delivery-and-history) | Targeted codes delivery and history | important | L | Yes | Yes, code products |
 | [MONEY-27](#money-27-item-and-cosmetic-browser-catalogue) | Item and cosmetic browser catalogue | important | M | Yes | Yes, rollout |
 | [MONEY-28](#money-28-character-service-compensation-after-capture) | Character service compensation after capture | important | M | For receipt evidence | Yes, compensation policy |
-| [MONEY-29](#money-29-player-payment-and-receipt-detail) | Player payment and receipt detail | important | M | No | Yes, tax and billing requirements |
-| [MONEY-30](#money-30-player-payment-alerts-and-support) | Player payment alerts and support | important | M | No | Yes, refund policy and communications |
-| [MONEY-31](#money-31-staff-payment-exception-queue) | Staff payment exception queue | important | M | No | Yes, role and cases |
+| [MONEY-29](#money-29-player-payment-and-receipt-detail) | Player payment and receipt detail · **Sandbox implemented, owner decision open** | important | M | No | Yes, tax and billing requirements |
+| [MONEY-30](#money-30-player-payment-alerts-and-support) | Player payment alerts and support · **Sandbox implemented, owner decision open** | important | M | No | Yes, refund policy and communications |
+| [MONEY-31](#money-31-staff-payment-exception-queue) | Staff payment exception queue · **Sandbox implemented, owner decision open** | important | M | No | Yes, role and cases |
 | [MONEY-32](#money-32-filtered-player-money-history-and-export) | Filtered player money history and export · **DONE** ([implementation](../../crates/payments/src/account/statement.rs)) | nice-to-have | M | No | No |
 | [MONEY-33](#money-33-provider-and-game-activation-test-gaps) | Provider and Game activation test gaps | blocker-for-launch | L | Yes | Yes, release approval |
 | [MONEY-34](#money-34-reversal-and-debt-history-labels) | Reversal and debt history labels · **DONE** ([implementation](../../crates/store/src/web_history.rs)) | important | S | No | No |
 | [MONEY-35](#money-35-store-restore-and-reversal-contract-drift) | Store restore and reversal contract drift | important | S | Yes, amend shared contract | No |
-| [MONEY-36](#money-36-payment-readme-drift) | Payment README drift | important | S | No | No |
+| [MONEY-36](#money-36-payment-readme-drift) | Payment README drift · **DONE for Payments** | important | S | No | No |
 | [MONEY-37](#money-37-reversal-migrations-break-clean-install-and-upgrade) | Reversal migrations break clean install and upgrade · **DONE** on `093f215b18e781deb160bc413dd69891746990c3` ([PostgreSQL 18.6 evidence](#money-37-reversal-migrations-break-clean-install-and-upgrade)) | blocker-for-launch | S | No | No |
 | [MONEY-38](#money-38-browser-transfer-recovery-guard) | Browser transfer recovery guard<br>DONE 194a38c0 ([locked guard and proof](../../crates/wallet/src/ledger.rs#L229), [shared deadline](../../crates/wallet/src/outgoing.rs#L39), [browser refusal](../../crates/store/src/web.rs#L989), [proof PG case](../../crates/wallet/src/op_auth.rs#L464), [deadline PG case](../../crates/wallet/tests/debt.rs#L834)) | blocker-for-launch | M | No | No |
 | [MONEY-39](#money-39-browser-held-payment-recovery) | Browser held payment recovery · **DONE** ([implementation](../../crates/payments/src/account.rs)) | important | M | No | No |
@@ -223,21 +223,21 @@ PostgreSQL 18.6 tests use mocked Stripe responses for matching, missing records 
 
 ### MONEY-29 Player payment and receipt detail
 
-**Evidence.** Scoped printable HTML exists at `portal-rs/crates/payments/src/account.rs:398`; it retrieves ID, creation time, minor amount, currency and current intent state. The account template at `portal-rs/crates/payments/templates/account/page.html:8` renders those fields. It has no localized major-unit amount, package/quantity or funding-method detail on the financial receipt, billing/tax document or refund/credit note. Existing Premium Time purchase receipts separately show the coin debit and days. `portal-rs/crates/payments/README.md:46` describes today's minimal invoices.
+**Sandbox implemented.** The base already had owner-scoped printable invoices, separate coin delivery status, refund links and a statement. [Account payments](../../crates/payments/src/account.rs) now show localized prices, package quantity, test method and order reference. [Receipt issuance](../../crates/payments/src/storage.rs) snapshots version 1 order facts at sale. The owner download keeps the original sale through reversals. Legacy invoices use matched order facts.
 
-**Implementation.** Own versioned immutable receipt facts, display and owner-scoped download in `portal-rs/crates/payments/src/{account,storage,coin_store}.rs`, `templates/account/` and new migrations. Use currency exponent and settlement time, provider-safe references and order line details. Define tax/invoicing jurisdiction and refund document requirements with the owner, minimize stored billing data, and keep the original receipt immutable through reversals.
+**Open for owner.** Which jurisdiction, billing fields, tax invoice and refund or credit-note rules apply?
 
 ### MONEY-30 Player payment alerts and support
 
-**Evidence.** `portal-rs/crates/payments/src/coin_store.rs:1489` writes an invoice and updates the order, and `portal-rs/bin/oteryn-portal/src/wallet_topup.rs:224` writes the credit audit. The player can inspect order or receipt through the panel, but those commit paths have no payment-result notification. `rg -n 'notify|email_outbox|refund.request' portal-rs/crates/payments/src portal-rs/bin/oteryn-portal/src/wallet_topup.rs` yields no production checkout-result mail or order-scoped player refund request; the current account payment routes at `account.rs:37` are reads.
+**Sandbox implemented.** The base already offered eligible unspent-coin refunds and held-credit retries. [Money notices](../../crates/notify/src/money_events.sql) reuse the worker’s durable per-account claim for paid, failed, held and refunded test payments. [Ticket creation](../../crates/support/src/tickets/web.rs) checks the session owner and prefills local references. The existing case page shows status. Staff verify eligibility independently.
 
-**Implementation.** Own idempotent paid, failed, held and refund status notices through `portal-rs/crates/{payments,notify}/src/`. Add an owner-scoped order support action in `portal-rs/crates/{payments,support}/src/` with packaging of safe receipt context, eligibility terms and a visible case status. Keep refund approval and provider truth in their existing ownership boundaries. Cover privacy, repeated events and disabled mail.
+**Open for owner.** Which refund terms and communications should apply to real payments, including historical outcomes and mail delivery?
 
 ### MONEY-31 Staff payment exception queue
 
-**Evidence.** The current Commerce UI provides exact UUID/event lookup. `portal-rs/crates/admin/src/commerce/qualification.rs:79` joins local order, receipt, wallet and job facts, and `:160` looks up a signed webhook event. `reconcile.rs:45` lists only dead dispatch jobs. There is no provider-independent queue for missing/ambiguous capture binding, payments held after receipt, outstanding liabilities or unmatched provider events. Existing staff approval and hold-release actions operate on identified records.
+**Sandbox implemented.** The base [payment queue](../../crates/admin/src/commerce/panels/payments.rs) already combined flagged checkouts, held orders and exhausted jobs, with evidence-bound audited review, stale refusal and account history. It now includes sandbox debt, date/state/provider filters and bounded [provider exceptions](../../crates/payments/src/provider_webhook.rs) linked to existing Commerce lookup. Events without a verified owner stay outside account searches.
 
-**Implementation.** Own a bounded, indexed staff queue under `portal-rs/crates/admin/src/commerce/`, backed by typed exception projections in `portal-rs/crates/payments/src/`. Give permitted staff date/state/provider filters, assignment, safe evidence, and immutable resolution history linked to the original payment and Wallet/effect operation. Require audited permissions for review and refund and verify visibility and changed/stale evidence refusals.
+**Open for owner.** Which roles can assign cases and close unmatched events, and what evidence must a resolution preserve? No new approval or resolution action was introduced.
 
 ### MONEY-32 Filtered player money history and export
 
@@ -265,9 +265,7 @@ PostgreSQL 18.6 tests use mocked Stripe responses for matching, missing records 
 
 ### MONEY-36 Payment README drift
 
-**Evidence.** `portal-rs/crates/payments/README.md:3` describes an API with no HTTP, and `:124` says no provider-event HTTP route. `portal-rs/bin/oteryn-portal/src/coin_purchases.rs:49` mounts the qualified sandbox provider webhook, with current and previous signing secret support at `portal-rs/crates/payments/src/provider_webhook.rs:55`. The README still describes all-or-nothing native reversal at `:96`, while the code can recover part of the Wallet balance and record debt. Its generic refund language at `:42` should also reflect the pre-credit browser reversal described by the same README at `:133`. Legacy test-bank 400, bad-signature and malformed signed body assertions already exist at `portal-rs/crates/store/src/web_payments_tests.rs:418`. The Wallet README at `portal-rs/crates/wallet/README.md:91` also needs to describe the maturity-aware v1 refusal boundary and parallel v2 wire.
-
-**Implementation.** Own `portal-rs/crates/payments/{README.md,PAYMENT_PROVIDER_QUALIFICATION.md}`, `portal-rs/crates/wallet/README.md` and `portal-rs/docs/FLAG_BOUNDARY.md`. Reconcile route names, flags, scope and credential rotation with runtime, document the reversal split and debt/hold effects, and keep staff approval, refund dispatch, webhook proof and payout reconciliation terminology distinct.
+**DONE for Payments.** [README](../../crates/payments/README.md), [qualification](../../crates/payments/PAYMENT_PROVIDER_QUALIFICATION.md) and [flags](../FLAG_BOUNDARY.md) now describe existing webhook routing and rotation, browser reversals before and after delivery, partial recovery, holds and debt. The base already covered malformed test-bank requests. The separate Wallet wire documentation belongs to the Wallet workstream (`crates/wallet/README.md:91`).
 
 ### MONEY-37 Reversal migrations break clean install and upgrade
 

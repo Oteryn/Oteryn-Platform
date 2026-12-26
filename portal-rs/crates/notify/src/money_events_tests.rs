@@ -397,3 +397,53 @@ async fn payment_commits_during_mail_dispatch() -> Result<()> {
         Ok(())
     }).await
 }
+
+#[test]
+fn sandbox_payment_notices_use_only_the_payment_reference() -> Result<()> {
+    let payment = Uuid::now_v7().to_string();
+    let mut args = fluent_bundle::FluentArgs::new();
+    args.set("payment", payment.clone());
+    for locale in [Locale::Pl, Locale::En] {
+        for result in ["paid", "failed", "held", "refunded"] {
+            let key = format!("money-payment-{result}");
+            assert!(!crate::service::translate(locale, &format!("{key}-subject"))?.is_empty());
+            let body =
+                crate::service::translate_with_args(locale, &format!("{key}-body"), Some(&args))?;
+            assert!(body.contains(&payment));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_sandbox_payment_notices_claim_each_result_once() -> Result<()> {
+    in_database(|pool| async move {
+        let owner=account(&pool,"payer@example.invalid","pl",None).await?;
+        let paid=Uuid::now_v7();
+        let held=Uuid::now_v7();
+        outbox::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES
+            ($1,$3,'test','private-paid',250,'PLN','refunded'),
+            ($2,$3,'test','private-held',250,'PLN','succeeded'),
+            (uuidv7(),$3,'test','private-decline',250,'PLN','failed'),
+            (uuidv7(),$3,'stripe','private-other',250,'PLN','failed'),
+            (uuidv7(),$3,'test','private-pending',250,'PLN','pending')")
+            .bind(paid).bind(held).bind(owner).execute(&pool).await?;
+        outbox::query("INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES(uuidv7(),$1,$2,250,'PLN')")
+            .bind(paid).bind(owner).execute(&pool).await?;
+        outbox::query("INSERT INTO audit_log(action,target,request_id,before,after)
+            VALUES ('coin_purchase.payment_held',$1,$2,'null','{}')")
+            .bind(owner.to_string()).bind(held).execute(&pool).await?;
+        let disabled=Worker::from_lookup(pool.clone(), |_|None);
+        assert_eq!(disabled.scan().await?,0);
+        let worker=Worker::from_lookup(pool.clone(),|k|(k=="OTERYN_NOTIFY_MONEY_EVENTS").then(||"true".into()));
+        let (a,b)=tokio::join!(worker.scan(),worker.scan());
+        assert_eq!(a?+b?,4);
+        assert_eq!(worker.scan().await?,0);
+        let counts:(i64,i64,i64)=outbox::query_as(
+            "SELECT count(*),count(DISTINCT n.subject),count(*) FILTER (WHERE n.body LIKE '%private-%')
+             FROM notifications n JOIN email_outbox e USING(id,account_id) WHERE n.account_id=$1")
+            .bind(owner).fetch_one(&pool).await?;
+        assert_eq!(counts,(4,4,0));
+        Ok(())
+    }).await
+}

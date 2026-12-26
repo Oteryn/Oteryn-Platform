@@ -3270,6 +3270,9 @@ async fn payment_queue_seeds_evidence_from_candidates() {
         .bind(queue)
         .bind(None::<Uuid>)
         .bind(None::<Uuid>)
+        .bind(None::<time::OffsetDateTime>)
+        .bind("")
+        .bind("")
         .fetch_one(&h.pool)
     };
     fn relation_work(plan: &Value, table: &str) -> (f64, f64) {

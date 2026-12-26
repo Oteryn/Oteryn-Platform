@@ -534,8 +534,14 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .execute(&mut *tx)
             .await?;
         if event.state == IntentState::Succeeded {
-            sqlx::query("INSERT INTO invoices (id,intent_id,account_id,amount,currency) VALUES ($1,$2,$3,$4,$5)")
-                .bind(oteryn_core::new_id()).bind(event.intent_id).bind(account_id).bind(amount).bind(&delivery.currency).execute(&mut *tx).await?;
+            sqlx::query(crate::storage::ISSUE_RECEIPT)
+                .bind(oteryn_core::new_id())
+                .bind(event.intent_id)
+                .bind(account_id)
+                .bind(amount)
+                .bind(&delivery.currency)
+                .execute(&mut *tx)
+                .await?;
             let payload = serde_json::to_string(&delivery).map_err(|_| Error::InvalidInput)?;
             outbox::enqueue(
                 &mut tx,
@@ -835,6 +841,14 @@ async fn check_wallet_capacity(
     }
     Ok(())
 }
+
+// Snapshot the agreed line in the existing receipt transaction. Older
+// invoices keep their original amount and can use the saved order facts.
+pub(crate) const ISSUE_RECEIPT: &str = "
+    INSERT INTO invoices (id,intent_id,account_id,amount,currency,line_version,line_order,line_coins,line_exponent)
+    SELECT $1,$2,$3,$4,$5,CASE WHEN l.intent_id IS NOT NULL THEN 1 END,l.order_id,l.coins,l.exponent
+    FROM (VALUES (1)) seed(n)
+    LEFT JOIN sandbox_payment_lines l ON l.intent_id=$2 AND l.account_id=$3";
 
 #[cfg(test)]
 mod tests {

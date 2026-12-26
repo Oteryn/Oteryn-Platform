@@ -150,6 +150,7 @@ struct Page {
     print_label: String,
     payment_reference: String,
     payment_label: String,
+    locale: Locale,
     rows: Vec<Entry>,
     previous: Option<u32>,
     next: Option<u32>,
@@ -177,6 +178,7 @@ impl Page {
             paging_label: locale.text("paging"),
             print_label: locale.text("print"),
             payment_reference: locale.text("payment-reference"),
+            locale,
             payment_label: locale.text("payment-entry"),
             rows: vec![],
             previous: None,
@@ -416,10 +418,67 @@ macro_rules! payment_state {
 
 mod statement;
 
+// A receipt records the original sale. Current delivery and refund states
+// are shown alongside it, and excluded from the saved copy.
+macro_rules! sale {
+    () => {
+        "p.provider='test' AS sandbox,
+         CASE WHEN i.line_version=1 THEN i.line_order ELSE l.order_id END AS sale_order,
+         CASE WHEN i.line_version=1 THEN i.line_coins ELSE l.coins END AS quantity,
+         CASE WHEN i.line_version=1 THEN i.line_exponent ELSE l.exponent END AS exponent,"
+    };
+}
+
+#[derive(Debug)]
+struct Sale {
+    amount: String,
+    order: Option<Uuid>,
+    coins: Option<i64>,
+    sandbox: bool,
+    support: bool,
+}
+
+fn sale_amount(
+    locale: Locale,
+    minor_units: i64,
+    currency: String,
+    exponent: Option<i16>,
+) -> String {
+    match exponent {
+        Some(n @ 0..=3) => crate::coin::Price {
+            minor_units,
+            currency,
+            exponent: n as u8,
+        }
+        .display_for_locale(locale.0),
+        _ => oteryn_store::web::history_view::payment_amount(locale.0, minor_units, &currency),
+    }
+}
+
+impl Sale {
+    fn read(row: &sqlx::postgres::PgRow, locale: Locale) -> Result<Self, sqlx::Error> {
+        let sandbox = row.try_get("sandbox")?;
+        let minor_units = row.try_get("amount")?;
+        let currency: String = row.try_get("currency")?;
+        let amount = if sandbox {
+            sale_amount(locale, minor_units, currency, row.try_get("exponent")?)
+        } else {
+            format!("{minor_units} {currency} {}", locale.text("minor"))
+        };
+        Ok(Self {
+            amount,
+            sandbox,
+            order: row.try_get("sale_order")?,
+            coins: row.try_get("quantity")?,
+            support: sandbox && std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     id: Uuid,
-    amount: String,
+    sale: Sale,
     status: String,
     date: String,
     receipt: Option<Uuid>,
@@ -436,13 +495,14 @@ async fn entries(
     checkout_environment: Option<&str>,
     refunds: Option<&crate::refund_policy::Dispatch>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let rows = sqlx::query(concat!("SELECT p.id,p.amount,p.currency,",credit_state!(),",",payment_state!(),",p.created_at,i.id AS receipt,
+    let rows = sqlx::query(concat!("SELECT p.id,p.amount,p.currency,",sale!(),credit_state!(),",",payment_state!(),",p.created_at,i.id AS receipt,
         CASE WHEN p.state='succeeded' AND o.review_required AND o.state='processing' AND o.environment=$4
              THEN o.id END AS held_order,
         CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
                   AND o.code=$3 AND EXISTS (SELECT FROM refundable_coin_purchase_lots l WHERE l.order_id=o.id)
              THEN o.id END AS refund_order
         FROM payment_intents p
+        LEFT JOIN sandbox_payment_lines l ON l.intent_id=p.id AND l.account_id=p.account_id
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
         LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2"))
         .bind(account).bind(i64::from(page - 1) * 20).bind(crate::coin::OrderState::Paid.code()).bind(checkout_environment).fetch_all(pool).await?;
@@ -466,12 +526,7 @@ async fn entries(
         .map(|row| {
             Ok(Entry {
                 id: row.try_get("id")?,
-                amount: format!(
-                    "{} {} {}",
-                    row.try_get::<i64, _>("amount")?,
-                    row.try_get::<String, _>("currency")?,
-                    locale.text("minor")
-                ),
+                sale: Sale::read(&row, locale)?,
                 status: locale.text(&row.try_get::<String, _>("state")?),
                 credit: row
                     .try_get::<Option<&str>, _>("credit")?
@@ -534,10 +589,13 @@ async fn receipt_entry(
     locale: Locale,
 ) -> Result<Option<Entry>, sqlx::Error> {
     let row = sqlx::query(concat!(
-        "SELECT i.id,i.intent_id,i.amount,i.currency,i.created_at,p.state,",credit_state!()," FROM invoices i
+        "SELECT i.id,i.intent_id,i.amount,i.currency,
+         CASE WHEN p.provider='test' THEN coalesce(o.sandbox_captured_at,i.created_at) ELSE i.created_at END AS created_at,
+         p.state,",sale!(),credit_state!()," FROM invoices i
          JOIN payment_intents p ON p.id=i.intent_id AND p.account_id=i.account_id
            AND p.amount=i.amount AND p.currency=i.currency
-         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
+         LEFT JOIN sandbox_payment_lines l ON l.intent_id=p.id AND l.account_id=p.account_id
+        LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
          WHERE i.id=$1 AND i.account_id=$2 AND p.state IN ('succeeded','refunded','chargeback')"),
     )
     .bind(id)
@@ -547,12 +605,7 @@ async fn receipt_entry(
     row.map(|row| {
         Ok(Entry {
             id: row.try_get("id")?,
-            amount: format!(
-                "{} {} {}",
-                row.try_get::<i64, _>("amount")?,
-                row.try_get::<String, _>("currency")?,
-                locale.text("minor")
-            ),
+            sale: Sale::read(&row, locale)?,
             status: locale.text(&row.try_get::<String, _>("state")?),
             credit: row
                 .try_get::<Option<&str>, _>("credit")?
@@ -570,6 +623,7 @@ async fn receipt(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
     Path((lang, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, StatusCode> {
     let locale = Locale::parse(&lang)?;
     let account = match identity(&session, locale).await {
@@ -577,10 +631,46 @@ async fn receipt(
         Err(redirect) => return Ok(redirect.into_response()),
     };
     let id = Uuid::parse_str(&id).map_err(|_| StatusCode::NOT_FOUND)?;
+    let download = match query.as_deref() {
+        None | Some("") => false,
+        Some("download=1") => true,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
     let entry = receipt_entry(&pool, account, id, locale)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    if download {
+        if !entry.sale.sandbox {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let payment = entry.payment.ok_or(StatusCode::NOT_FOUND)?;
+        let mut copy = format!(
+            "{} {id} · v1\n{} {payment}\n{} {}\n{} {}\n{}\n",
+            locale.text("receipt"),
+            locale.text("payment-reference"),
+            locale.text("date"),
+            entry.date,
+            locale.text("amount"),
+            entry.sale.amount,
+            locale.text("test-method")
+        );
+        if let (Some(order), Some(coins)) = (entry.sale.order, entry.sale.coins) {
+            copy.push_str(&format!(
+                "{} {order}\n{} {coins}\n",
+                locale.text("sandbox-reference"),
+                locale.text("sandbox-coins")
+            ));
+        }
+        return Ok((
+            [(
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=receipt.txt",
+            )],
+            copy,
+        )
+            .into_response());
+    }
     let mut page = Page::new(locale, "receipt");
     page.printable = true;
     page.rows.push(entry);
