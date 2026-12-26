@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.t("gpo11-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<header class="op-panel op-stack">
+  {% let panel_links = nav %}
+  {% let panel_label = self.t("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+</header>
+<main class="op-panel op-stack">
+  <h1>{{ self.t("gpo11-title") }}</h1>
+  {% match content %}
+  {% when Content::Off %}
+  <p>{{ self.t("gpo11-off") }}</p>
+  {% when Content::Unavailable %}
+  <p>{{ self.t("gpo11-unavailable") }}</p>
+  {% when Content::Channels with (channels) %}
+  <p>{{ self.t("gpo11-intro") }}</p>
+  {% for channel in channels %}
+  <section class="op-card op-stack">
+    <h2>{% if let Some(name) = channel.name %}{{ name }}{% else %}{{ channel.channel_id }}{% endif %}</h2>
+    <dl>
+      <dt>{{ self.t("commands-target-world-id") }}</dt><dd>{{ channel.world_id }}</dd>
+      <dt>{{ self.t("report-field-channel-id") }}</dt><dd>{{ channel.channel_id }}</dd>
+    </dl>
+    {% match channel.view %}
+    {% when View::Unavailable %}
+    <p>{{ self.t("gpo11-channel-unavailable") }}</p>
+    {% when View::Observed with { observed_at_ms, instances } %}
+    <p>{{ self.t("gpo11-observed") }} {{ self.time(observed_at_ms) }}</p>
+    {% if instances.is_empty() %}
+    <p>{{ self.t("gpo11-none") }}</p>
+    {% else %}
+    <ul>
+      {% for event in instances %}
+      <li>
+        <dl>
+          <dt>{{ self.t("gpo11-event") }}</dt><dd>{{ event.event_definition_id }}</dd>
+          <dt>{{ self.t("gpo11-instance") }}</dt><dd>{{ event.event_instance_id }}</dd>
+          <dt>{{ self.t("gpo11-start") }}</dt><dd>{{ self.time(&event.fired_at_ms) }}</dd>
+          <dt>{{ self.t("gpo11-end") }}</dt><dd>{{ self.time(&event.deadline_ms) }}</dd>
+        </dl>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% endmatch %}
+  </section>
+  {% else %}
+  <p>{{ self.t("gpo11-no-channels") }}</p>
+  {% endfor %}
+  {% endmatch %}
+</main>
+</body>
+</html>

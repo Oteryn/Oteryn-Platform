@@ -648,6 +648,7 @@ def guard_for(files, file, url, method, permission, permissions):
         "/console/monitoring/alerts/ack": ["GameOpsRead", "GameOpsWrite"],
         "/console/analytics/query-charts": ["GameAnalyticsRead"],
         "/console/worlds/daily": ["GameWorldRead"],
+        "/console/worlds/events": ["GameWorldRead"],
     }
     if path in adm3_grants and group.startswith("admin/src/console/"):
         return "public", {

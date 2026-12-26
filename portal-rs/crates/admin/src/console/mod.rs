@@ -28,6 +28,7 @@ mod character_creation;
 mod dashboard;
 mod database;
 mod economy_query_charts;
+mod event_instances;
 pub(crate) mod host_lifecycle;
 pub(crate) mod integrity;
 mod integrity_rules;
@@ -500,6 +501,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
     let world_daily = world_daily::routes(pool.clone(), enabled);
+    let event_instances = event_instances::routes(pool.clone(), enabled);
     let world_ops = world_ops::routes(enabled, pool.clone(), &channel);
     let integrity = integrity::routes(pool.clone(), enabled);
     let commands = commands::routes(enabled, &channel);
@@ -570,6 +572,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(query_charts)
     .merge(capabilities)
     .merge(world_daily)
+    .merge(event_instances)
     .merge(world_ops)
     .merge(rules)
 }
@@ -642,7 +645,8 @@ async fn navigation<P: Permissions>(
             ..link
         });
     }
-    world_daily::with_link(links, permissions, context, language).await
+    let links = world_daily::with_link(links, permissions, context, language).await;
+    event_instances::with_link(links, permissions, context, language).await
 }
 
 async fn landing<P: Permissions, C: Channel>(

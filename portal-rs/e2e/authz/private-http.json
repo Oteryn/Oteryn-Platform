@@ -334,6 +334,15 @@
   },
   {
     "method": "POST",
+    "path": "/internal/v1/game-auth/native-event-instances",
+    "peer": "bootstrap-intents",
+    "status": 401,
+    "source": "crates/gameauth/src/event_instances.rs:441",
+    "authorizedPeer": "runtime-status",
+    "authorizedInvalidBodyStatus": 400
+  },
+  {
+    "method": "POST",
     "path": "/internal/v1/game-auth/native-runtime-status",
     "peer": "bootstrap-intents",
     "status": 401,

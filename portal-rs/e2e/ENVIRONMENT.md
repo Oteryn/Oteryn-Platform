@@ -467,6 +467,7 @@ The full-shell harness enables every literal `*_ENABLED` switch discovered in cr
 | `GAME_AUTH_DEVICE_SESSIONS_ENABLED` | `true` |
 | `GAME_AUTH_NATIVE_EVIDENCE_ENABLED` | `true` |
 | `GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED` | `true` |
+| `GAME_AUTH_NATIVE_EVENT_INSTANCES_ENABLED` | `true` |
 | `GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED` | `true` |
 | `GATEWAY_NATIVE_LOGIN_ENABLED` | `true` |
 | `OTERYN_ACCOUNT_BADGES_ENABLED` | `true` |

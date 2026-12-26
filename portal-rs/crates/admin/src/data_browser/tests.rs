@@ -358,6 +358,7 @@ const READ_ONLY: &[&str] = &[
     "community_ingest_budgets",
     "dashboard_login_failures",
     "league_*",
+    "native_event_instance_observations",
     "native_runtime_status_reports",
     "operations_daily_statistics",
     "pd_bank_continuations",

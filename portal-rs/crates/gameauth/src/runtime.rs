@@ -498,9 +498,9 @@ pub(crate) fn observe(
 }
 
 #[derive(Debug, Clone)]
-struct Runtime {
-    pool: PgPool,
-    settings: Settings,
+pub(crate) struct Runtime {
+    pub(crate) pool: PgPool,
+    pub(crate) settings: Settings,
     peer_maps: Vec<(Peer, Router)>,
     throttle: Arc<Throttle>,
     group_guard: Router,
@@ -541,6 +541,21 @@ pub fn router<S: Clone + Send + Sync + 'static>(
     settings: Settings,
     identities: Arc<IdentityMap>,
 ) -> Router<S> {
+    let routes = Router::new().route("/internal/v1/game-auth/native-runtime-status", post(handle));
+    guarded(routes, pool, settings, identities, 2048, 2)
+}
+
+/// Mounts a publication route behind the runtime-status peer identity, its
+/// per-peer budget and the native HTTP envelope rules. The handler reads
+/// `Runtime`, the admitted `Peer` and the decoded `Value` from extensions.
+pub(crate) fn guarded<S: Clone + Send + Sync + 'static>(
+    routes: Router<S>,
+    pool: PgPool,
+    settings: Settings,
+    identities: Arc<IdentityMap>,
+    max_body_bytes: usize,
+    max_json_depth: usize,
+) -> Router<S> {
     let peer_maps = settings
         .peers
         .iter()
@@ -560,8 +575,8 @@ pub fn router<S: Clone + Send + Sync + 'static>(
     let policy = RoutePolicy {
         enabled: settings.enabled && settings.valid(),
         group: "native-runtime-status".into(),
-        max_body_bytes: 2048,
-        max_json_depth: 2,
+        max_body_bytes,
+        max_json_depth,
         json: JsonRule::Object,
     };
     let state = Runtime {
@@ -572,9 +587,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         group_guard: authorization_probe(identities.clone(), "native-runtime-status"),
     };
     guard::protect(
-        Router::new()
-            .route("/internal/v1/game-auth/native-runtime-status", post(handle))
-            .route_layer(middleware::from_fn(http_bounds)),
+        routes.route_layer(middleware::from_fn(http_bounds)),
         identities,
         policy,
     )
@@ -643,7 +656,7 @@ async fn handle(
     }
 }
 
-/// Mounts the two default-off routes. The TLS adapter alone supplies VerifiedClient.
+/// Mounts the default-off native observation routes. The TLS adapter alone supplies VerifiedClient.
 /// Environment configuration contains purpose-specific certificate SANs, never keys.
 pub fn routes<S: Clone + Send + Sync + 'static>(pool: PgPool) -> Router<S> {
     configured_routes(pool, |key| std::env::var(key).ok())
@@ -652,9 +665,19 @@ pub fn configured_routes<S: Clone + Send + Sync + 'static>(
     pool: PgPool,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Router<S> {
+    let events_enabled = crate::event_instances::enabled(&lookup);
     let (runtime, evidence, locator, identities) = configuration(lookup).unwrap_or_default();
     let identities = Arc::new(identities);
+    let events = crate::event_instances::router(
+        pool.clone(),
+        Settings {
+            enabled: runtime.enabled && events_enabled,
+            ..runtime.clone()
+        },
+        identities.clone(),
+    );
     router(pool.clone(), runtime, identities.clone())
+        .merge(events)
         .merge(crate::evidence::router(
             pool.clone(),
             evidence,

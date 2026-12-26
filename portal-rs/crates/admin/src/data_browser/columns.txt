@@ -235,6 +235,7 @@ media: id alt_text mime_type width height created_at updated_at original_name
 media_references: media_id consumer created_at updated_at
 mutation_commit_deadlines [read-only]: transaction_id expires_at
 native_assignment_epoch_locks [read-only]: id
+native_event_instance_observations [read-only]: world_id channel_id assignment_epoch scope_ownership_generation readiness_source_revision node_identity observed_at_ms observation_json created_at updated_at
 native_game_signing_trust_key_versions [read-only]: profile_id trusted trusted_at revoked_at created_at updated_at
 native_game_signing_trust_profiles [read-only]: id issuer profile profile_version issuer_revision revoked_at created_at updated_at
 native_play_generations [read-only]: account_id generation updated_at

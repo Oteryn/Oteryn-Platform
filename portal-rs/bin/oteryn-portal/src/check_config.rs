@@ -82,6 +82,7 @@ impl Diagnostics {
             "OTERYN_TURNSTILE_ENABLED",
             "PORTAL_ADMIN_CONTROL_ENABLED",
             "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED",
+            oteryn_gameauth::event_instances::ENABLED,
             "GAME_AUTH_NATIVE_EVIDENCE_ENABLED",
             "OTERYN_LCFA_ENABLED",
             "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED",
@@ -123,6 +124,13 @@ impl Diagnostics {
             let runtime = oteryn_gameauth::runtime::configured_settings(|k| std::env::var(k).ok());
             self.require(runtime.enabled && !runtime.peers.is_empty(),
                 "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES GAME_AUTH_NATIVE_RUNTIME_STATUS_FRESHNESS_SECONDS GAME_AUTH_NATIVE_RUNTIME_STATUS_CLOCK_UNCERTAINTY_SECONDS GAME_AUTH_NATIVE_RUNTIME_STATUS_REQUESTS_PER_MINUTE");
+        }
+        if enabled(oteryn_gameauth::event_instances::ENABLED) {
+            // Observations are accepted only against the runtime status they name.
+            self.require(
+                enabled("GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED"),
+                "GAME_AUTH_NATIVE_EVENT_INSTANCES_ENABLED GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED",
+            );
         }
         if let Some(db) = db {
             self.issuer(&db);

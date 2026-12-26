@@ -291,6 +291,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
             : has('game.ops.logs.read') ? 'logs' : null;
           if (report) tabs.push(`/console/reports/${report}?lang=${lang}`);
           if (has('game.world.read')) tabs.push(`/console/worlds/daily?lang=${lang}`);
+          if (has('game.world.read')) tabs.push(`/console/worlds/events?lang=${lang}`);
           if (has('game.world.read') || has('game.node.read')) tabs.push(`/${lang}/admin/console/worlds`);
           if (has('admin.integrity.manage')) tabs.push(`/console/integrity?lang=${lang}`);
           if (has('game.analytics.player')) tabs.push(`/console/integrity/rules?lang=${lang}`);
