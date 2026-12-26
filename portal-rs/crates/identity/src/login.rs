@@ -62,7 +62,7 @@ pub fn recovery_completion(
         .into_response())
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Credentials {
     pub email: String,
@@ -137,12 +137,17 @@ pub(crate) async fn confirm_authorized(
         .map(|(proof, _)| proof))
 }
 
-async fn verify_authorized(
+pub(crate) struct VerifiedPassword {
+    pub account: crate::accounts::Account,
+    pub replacement: Option<String>,
+}
+
+pub(crate) async fn verify_password(
     pool: &PgPool,
     gate: &password::HashGate,
     input: Credentials,
     upgrade_hash: bool,
-) -> Result<Option<(Authorization, String)>, sqlx::Error> {
+) -> Result<Option<VerifiedPassword>, sqlx::Error> {
     if !input.valid() {
         return Ok(None);
     }
@@ -153,15 +158,16 @@ async fn verify_authorized(
         .as_ref()
         .map_or(DUMMY_HASH, |a| a.password_hash.as_str())
         .to_owned();
-    let original = hash.clone();
     // The password verifier compares derived hashes in constant time. Missing accounts
     // perform the same policy-cost verification in the same queue; CPU work never blocks
     // the async executor.
     let (verified, replacement) = gate
         .run(move || {
             let verified = password::verify(&input.password, &hash);
-            let replacement = if upgrade_hash && verified && password::needs_rehash(&hash) {
-                Some(password::hash(&input.password))
+            let replacement = if upgrade_hash && verified {
+                password::PasswordConfig::default()
+                    .upgrade(&hash)
+                    .map(|(config, length)| config.hash_with_length(&input.password, length))
             } else {
                 None
             };
@@ -172,6 +178,26 @@ async fn verify_authorized(
         return Ok(None);
     };
     let replacement = replacement.transpose().map_err(sqlx::Error::Protocol)?;
+    Ok(Some(VerifiedPassword {
+        account,
+        replacement,
+    }))
+}
+
+async fn verify_authorized(
+    pool: &PgPool,
+    gate: &password::HashGate,
+    input: Credentials,
+    upgrade_hash: bool,
+) -> Result<Option<(Authorization, String)>, sqlx::Error> {
+    let Some(VerifiedPassword {
+        account,
+        replacement,
+    }) = verify_password(pool, gate, input, upgrade_hash).await?
+    else {
+        return Ok(None);
+    };
+    let original = account.password_hash;
     let current_hash = replacement.clone().unwrap_or_else(|| original.clone());
     // Compare-and-swap prevents a concurrent password change from being overwritten.
     // Recheck authorization after hashing, including the explicit MFA import guard.

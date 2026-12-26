@@ -3295,3 +3295,209 @@ async fn postgres_due_worker_runs_due_work_when_reconciliation_fails() -> TestRe
     assert!(finalized);
     db.close().await
 }
+
+#[test]
+fn closure_receipt_language_deadline_and_reference() -> TestResult {
+    let mut receipt = receipts::Receipt {
+        termination_id: Uuid::now_v7(),
+        kind: "requested".into(),
+        scheduled_for: OffsetDateTime::from_unix_timestamp(14 * 86400)?,
+        created_at: OffsetDateTime::UNIX_EPOCH,
+    };
+    for (lang, scheduled, cancelled, finished) in [
+        ("en", "We scheduled", "We cancelled", "We closed"),
+        ("pl", "Zaplanowaliśmy", "Anulowaliśmy", "Zamknęliśmy"),
+    ] {
+        for (kind, title) in [
+            ("requested", scheduled),
+            ("cancelled", cancelled),
+            ("finalized", finished),
+        ] {
+            receipt.kind = kind.into();
+            let body = receipt.message(lang)?;
+            assert!(body.starts_with(title));
+            assert!(body.contains(&receipt.termination_id.to_string()));
+            assert_eq!(body.contains("1970-01-15 00:00 UTC"), kind == "requested");
+        }
+    }
+    receipt.kind = "other".into();
+    assert!(matches!(receipt.message("en"), Err(Error::InvalidInput)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_closure_receipts_follow_commits_and_disposal() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let other = db.account().await?;
+    let original: String =
+        sqlx::query_scalar("UPDATE accounts SET mail_locale='pl' WHERE id=$1 RETURNING email")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO editorial_media_upload_receipts(account_id,upload_key,fingerprint)
+        SELECT id,uuidv7(),sha256(id::text::bytea) FROM accounts WHERE id IN ($1,$2)",
+    )
+    .bind(account)
+    .bind(other)
+    .execute(&db.pool)
+    .await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let proof = ActorProof(account.to_string());
+    assert!(matches!(
+        service.request(account, &proof, "wrong", "TERMINATE").await,
+        Err(Error::Unauthorized)
+    ));
+    let first = request(&service, account).await?;
+    assert_eq!(request(&service, account).await?.id, first.id);
+    service
+        .cancel(account, &proof, "termination test password")
+        .await?;
+    assert!(matches!(
+        service
+            .cancel(account, &proof, "termination test password")
+            .await,
+        Err(Error::NoPending)
+    ));
+    let last = request(&service, account).await?;
+    db.due(last.id).await?;
+    assert!(service.finalize(account).await?);
+    assert!(!service.finalize(account).await?);
+    let capture = oteryn_notify::CaptureSender::default();
+    let send = || receipts::dispatch(&db.pool, &capture, "https://portal.example.test");
+    tokio::try_join!(send(), send())?;
+    send().await?;
+    let emails = capture.emails.lock().map_err(|_| "mail capture")?.clone();
+    assert_eq!(emails.len(), 4);
+    let mut kinds = Vec::new();
+    for email in emails {
+        assert_eq!(email.recipient, original);
+        let (_, code) = email
+            .text
+            .rsplit_once("/pl/closure-receipt?code=")
+            .ok_or("receipt link")?;
+        let receipt = receipts::read(&db.pool, code).await?.ok_or("receipt")?;
+        assert!(receipt.message("pl")?.starts_with(&email.subject));
+        assert!(email.text.contains(&receipt.termination_id.to_string()));
+        assert!(email.html.contains(code));
+        sqlx::query("UPDATE email_outbox SET delivered_at=now()-interval '31 days' WHERE id=$1")
+            .bind(email.id)
+            .execute(&db.pool)
+            .await?;
+        assert!(receipts::read(&db.pool, code).await?.is_none());
+        kinds.push(receipt.kind);
+    }
+    kinds.sort();
+    assert_eq!(kinds, ["cancelled", "finalized", "requested", "requested"]);
+    assert!(matches!(
+        receipts::read(&db.pool, "bad").await,
+        Err(Error::InvalidInput)
+    ));
+    assert!(receipts::read(&db.pool, &"0".repeat(64)).await?.is_none());
+    make_disposal_due(&db, last.id).await?;
+    let retention = retention::Retention(db.pool.clone());
+    tokio::try_join!(retention.run(10), retention.run(10))?;
+    let remaining: Vec<Uuid> =
+        sqlx::query_scalar("SELECT account_id FROM editorial_media_upload_receipts")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(remaining, [other]);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM email_outbox WHERE account_id=$1")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(count, 0);
+    db.close().await
+}
+
+#[derive(Debug, Default)]
+struct RefusingSender(std::sync::atomic::AtomicUsize);
+impl oteryn_notify::EmailSender for RefusingSender {
+    fn send<'a>(&'a self, _: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err("refused address".into()) })
+    }
+}
+
+#[derive(Debug, Default)]
+struct StalledSender(std::sync::Mutex<Vec<String>>);
+impl oteryn_notify::EmailSender for StalledSender {
+    fn send<'a>(&'a self, email: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(async {
+            self.0
+                .lock()
+                .map_err(|_| "mail capture")?
+                .push(email.text.clone());
+            std::future::pending().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_refused_closure_mail_waits_and_is_given_up() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    request(&service, account).await?;
+    let refusing = RefusingSender::default();
+    let attempts = || refusing.0.load(std::sync::atomic::Ordering::SeqCst);
+    let send = || receipts::dispatch(&db.pool, &refusing, "https://portal.example.test");
+    assert!(send().await.is_err());
+    // The address rests, so the shared cleanup job succeeds again.
+    send().await?;
+    assert_eq!(attempts(), 1);
+    sqlx::query("UPDATE email_outbox SET created_at=created_at-interval '2 hours',updated_at=now()-interval '61 minutes'")
+        .execute(&db.pool)
+        .await?;
+    assert!(send().await.is_err());
+    assert_eq!(attempts(), 2);
+    sqlx::query("UPDATE email_outbox SET created_at=now()-interval '8 days',updated_at=now()-interval '2 hours'")
+        .execute(&db.pool)
+        .await?;
+    send().await?;
+    assert_eq!(attempts(), 2);
+    // The wait doubles after every attempt.
+    sqlx::query("UPDATE email_outbox SET created_at=now()-interval '3 hours',updated_at=now()-interval '119 minutes'")
+        .execute(&db.pool)
+        .await?;
+    send().await?;
+    assert_eq!(attempts(), 2);
+    sqlx::query("UPDATE email_outbox SET updated_at=now()-interval '121 minutes'")
+        .execute(&db.pool)
+        .await?;
+    let sender = StalledSender::default();
+    let stalled = receipts::dispatch(&db.pool, &sender, "https://portal.example.test");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(20), stalled)
+            .await?
+            .is_err()
+    );
+    // The mail server may still deliver that mail, and a later attempt succeeds.
+    sqlx::query("UPDATE email_outbox SET updated_at=now()-interval '5 hours'")
+        .execute(&db.pool)
+        .await?;
+    let capture = oteryn_notify::CaptureSender::default();
+    receipts::dispatch(&db.pool, &capture, "https://portal.example.test").await?;
+    let mut texts = sender.0.lock().map_err(|_| "mail capture")?.clone();
+    texts.extend(
+        capture
+            .emails
+            .lock()
+            .map_err(|_| "mail capture")?
+            .iter()
+            .map(|email| email.text.clone()),
+    );
+    assert_eq!(texts.len(), 2);
+    for text in texts {
+        let (_, code) = text.rsplit_once("?code=").ok_or("receipt link")?;
+        assert!(receipts::read(&db.pool, code).await?.is_some());
+    }
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT delivered_at IS NOT NULL AND cardinality(closure_receipt_hashes)=4 FROM email_outbox",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(recorded);
+    db.close().await
+}

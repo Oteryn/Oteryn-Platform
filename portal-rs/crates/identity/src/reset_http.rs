@@ -439,6 +439,18 @@ async fn submit_reset(
         tx.commit().await.map_err(unavailable)?;
         return Ok(redirect(language, ""));
     }
+    if input.valid()
+        && let Err(response) = oteryn_identity::abuse::http::budget(
+            &pool,
+            "identity-reset-email",
+            &oteryn_identity::accounts::normalize_email(&input.email),
+            10,
+            60,
+        )
+        .await
+    {
+        return Ok(*response);
+    }
     let retry = if reset::valid_token(&input.token) {
         format!("reset-password/{}", input.token)
     } else {

@@ -31,6 +31,20 @@
       {% endfor %}
     </ul>
   </section>
+  <section class="op-panel op-stack" aria-labelledby="delivery">
+    <h2 id="delivery">{{ self.tr("mail-delivery-summary") }}</h2>
+    <p>{% if signup_configured %}{{ self.tr("mail-signup-configured") }}{% else %}{{ self.tr("mail-signup-off") }}{% endif %}</p>
+    <p>{% if changes_ready %}{{ self.tr("mail-address-ready") }}{% else %}{{ self.tr("mail-address-off") }}{% endif %}</p>
+    <p>{% if worker_recent %}{{ self.tr("mail-worker-recent") }}{% else %}{{ self.tr("mail-worker-quiet") }}{% endif %}</p>
+    <p>{% if changes_recent %}{{ self.tr("mail-changes-recent") }}{% else %}{{ self.tr("mail-changes-quiet") }}{% endif %}</p>
+    <p class="op-muted">{{ self.tr("mail-delivery-note") }}</p>
+    <ul>
+      {% for delivery in deliveries %}
+      <li>{{ self.kind_label(delivery.kind) }} · {{ self.state_label(delivery.state) }} · {{ delivery.total }}
+      {% if delivery.aged > 0 %}({{ self.tr("mail-aged") }} · {{ delivery.aged }}){% endif %}</li>
+      {% endfor %}
+    </ul>
+  </section>
   <section class="op-panel op-stack" aria-labelledby="jobs">
     <h2 id="jobs">{{ self.tr("mail-jobs") }}</h2>
     <form class="op-stack" method="get" action="/admin/mail-outbox">

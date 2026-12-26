@@ -3666,7 +3666,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:871",
+          "source": "crates/identity/src/account_lifecycle_http.rs:931",
           "guard": {
             "kind": "staff",
             "all": [
@@ -3683,7 +3683,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:871",
+          "source": "crates/identity/src/account_lifecycle_http.rs:931",
           "guard": {
             "kind": "staff",
             "all": [
@@ -24607,6 +24607,33 @@
       "registrations": [
         {
           "source": "crates/community/src/profiles.rs:210",
+          "guard": {
+            "kind": "anonymous"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/closure-receipt",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/identity/src/account_lifecycle_http.rs:274",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/closure-receipt",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/identity/src/account_lifecycle_http.rs:274",
           "guard": {
             "kind": "anonymous"
           },

@@ -444,14 +444,49 @@ pub async fn complete_with(
         Err(crate::breach::BreachError::Breached) => return Ok(Completion::Breached),
         Err(crate::breach::BreachError::Unavailable) => return Ok(Completion::Unavailable),
     }
-    let hash = password::hash_blocking(input.password).await?;
+    // A live link admits bounded work independently of the sign-in budget.
+    // No connection is held while waiting for Argon2. Recheck under lock below.
+    let email = normalize_email(&input.email);
+    let candidate: Option<(AccountId, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT a.id,r.token_hash,a.password_hash FROM accounts a
+         JOIN account_password_resets r ON r.account_id=a.id
+         WHERE a.status IN ('active','pending_verification')
+           AND (lower(a.email)=$1 OR EXISTS (SELECT FROM account_backup_emails b
+               WHERE b.account_id=a.id AND lower(b.email)=$1 AND b.verified_at<=clock_timestamp()))
+           AND (r.recovery_email IS NULL OR r.recovery_email=$1)
+           AND r.used_at IS NULL AND r.expires_at>clock_timestamp()",
+    )
+    .bind(&email)
+    .fetch_optional(pool)
+    .await?;
+    let Some((owner, _, previous)) =
+        candidate.filter(|(_, stored, _)| bool::from(stored.ct_eq(&token_hash(&input.token))))
+    else {
+        refusal(pool, "identity.password_reset_refused").await?;
+        return Ok(Completion::Refused);
+    };
+    let (count, _) =
+        crate::abuse::http::charge(pool, "identity-reset-account", &owner.to_string(), 10, 60)
+            .await?;
+    if count > 10 {
+        refusal(pool, "identity.password_reset_refused").await?;
+        return Ok(Completion::Refused);
+    }
+    let profile = previous.clone();
+    let hash = password::run_blocking(move || {
+        password::PasswordConfig::default().reset(&profile, &input.password)
+    })
+    .await?
+    .map_err(sqlx::Error::Protocol)?;
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
-    let id = lock_reset_owner(&mut tx, &normalize_email(&input.email)).await?;
+    let id = lock_reset_owner(&mut tx, &email)
+        .await?
+        .filter(|id| *id == owner);
     let mut accepted = false;
     if let Some(id) = id {
-        let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM account_password_resets WHERE account_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp() AND (recovery_email IS NULL OR recovery_email=$2) AND (backup_verified_at IS NULL OR EXISTS(SELECT 1 FROM account_backup_emails b WHERE b.account_id=$1 AND lower(b.email)=recovery_email AND b.verified_at=backup_verified_at)) FOR UPDATE")
-            .bind(id).bind(normalize_email(&input.email)).fetch_optional(&mut *tx).await?;
+        let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM account_password_resets WHERE account_id=$1 AND EXISTS(SELECT FROM accounts WHERE id=$1 AND password_hash=$3) AND used_at IS NULL AND expires_at>clock_timestamp() AND (recovery_email IS NULL OR recovery_email=$2) AND (backup_verified_at IS NULL OR EXISTS(SELECT 1 FROM account_backup_emails b WHERE b.account_id=$1 AND lower(b.email)=recovery_email AND b.verified_at=backup_verified_at)) FOR UPDATE")
+            .bind(id).bind(&email).bind(previous).fetch_optional(&mut *tx).await?;
         if stored.is_some_and(|s| bool::from(s.ct_eq(&token_hash(&input.token)))) {
             sqlx::query("UPDATE accounts SET password_hash=$2,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
                 .bind(id)

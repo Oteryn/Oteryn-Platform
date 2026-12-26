@@ -163,10 +163,10 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/live_worlds.html:46` · `POST /{lang}/admin/console/worlds` · `next`, `operation`
 - `templates/admin/live_worlds.html:66` · `POST /{lang}/admin/console/worlds/drain` · `{{ field.name }}`
 - `templates/admin/log_search.html:22` · `POST /console/monitoring/logs` · `lang`, `target`
-- `templates/admin/mail_outbox.html:36` · `GET /admin/mail-outbox` · `from`, `kind`, `lang`, `recipient`, `state`, `to`
-- `templates/admin/mail_outbox.html:80` · `POST /admin/mail-outbox/retry-kind` · `filters`, `kind`, `request_id`
-- `templates/admin/mail_outbox.html:116` · `POST /admin/mail-outbox/cancel` · `attempts`, `filters`, `id`
-- `templates/admin/mail_outbox.html:116` · `POST /admin/mail-outbox/retry` · `attempts`, `filters`, `id`
+- `templates/admin/mail_outbox.html:50` · `GET /admin/mail-outbox` · `from`, `kind`, `lang`, `recipient`, `state`, `to`
+- `templates/admin/mail_outbox.html:94` · `POST /admin/mail-outbox/retry-kind` · `filters`, `kind`, `request_id`
+- `templates/admin/mail_outbox.html:130` · `POST /admin/mail-outbox/cancel` · `attempts`, `filters`, `id`
+- `templates/admin/mail_outbox.html:130` · `POST /admin/mail-outbox/retry` · `attempts`, `filters`, `id`
 - `templates/admin/newsletter/index.html:17` · `POST /admin/newsletter` · `audience`, `body_en`, `body_pl`, `request_key`, `subject_en`, `subject_pl`
 - `templates/admin/newsletter/preview.html:38` · `POST /admin/newsletter/{id}/test` · `locale`
 - `templates/admin/newsletter/preview.html:52` · `POST /admin/newsletter/{id}/send` · `current_password`
@@ -277,14 +277,14 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/account/reset/page.html:7` · `POST /{lang}/reset-password/reissue/start` · `email`, `password`, `password_confirmation`, `token`
 - `templates/account/reset/reissue.html:15` · `POST /{lang}/reset-password/reissue/confirm` · `current_password`, `grant`, `recovery_key`
 - `templates/identity/email_change.html:2` · `POST /{lang}/account/security/email/manage` · `action`, `current_password`, `proof`, `recovery`, `target`
-- `templates/identity/email_change.html:24` · `POST /account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /{lang}/account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /{lang}/account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /{lang}/email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /{lang}/email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /{lang}/email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
 
 ## web
 

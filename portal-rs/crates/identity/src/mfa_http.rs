@@ -19,7 +19,7 @@ use oteryn_admin::rbac::{SessionProof, durable_session_in};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
-    mfa::{Authenticated, ManagementAction, ManagementResult, Mfa},
+    mfa::{Authenticated, Login, ManagementAction, ManagementResult, Mfa},
     mutation_actor::MutationActor,
     navigation::SudoReturn,
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
@@ -32,7 +32,7 @@ use oteryn_web::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, types::time::OffsetDateTime};
+use sqlx::PgPool;
 use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
 const STAFF_CHALLENGE_RETURN_KEY: &str = "identity.staff_challenge_return";
@@ -228,6 +228,9 @@ fn compose_with_snapshot(
         .route_layer(axum::middleware::from_fn_with_state(
             (sessions, panel),
             mfa_session,
+        ))
+        .layer(axum::middleware::from_fn(
+            oteryn_identity::sessions::alert_browser,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
         .with_state(context);
@@ -1274,8 +1277,14 @@ async fn login(
             return Ok(error.response(language, false));
         }
     };
-    let challenge = match context.mfa.begin_login_for(&input, actor.as_ref()).await {
-        Ok(challenge) => challenge,
+    let (challenge, authorization) = match context
+        .mfa
+        .browser_login(input, actor.as_ref(), step_up)
+        .await
+    {
+        Ok(Some(Login::Challenge(challenge))) => (Some(challenge), None),
+        Ok(Some(Login::Password(session))) => (None, Some(session)),
+        Ok(None) => (None, None),
         Err(error) => {
             limiter.release_unanswered_login(charge, &error).await;
             record_password_submission(&pool, source, None).await?;
@@ -1371,14 +1380,6 @@ async fn login(
     if step_up.is_some() {
         return refusal(language, &session, &retry).await;
     }
-    let authorization = match context.mfa.password_session(input).await {
-        Ok(authorization) => authorization,
-        Err(error) => {
-            limiter.release_unanswered_login(charge, &error).await;
-            record_password_submission(&pool, source, None).await?;
-            return Err(unavailable(error));
-        }
-    };
     let refused = authorization.is_none();
     if refused {
         crate::login_http::record_failure(&pool).await;
@@ -2020,9 +2021,11 @@ async fn revoke_native(
     if active.is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let until: Option<OffsetDateTime> = sqlx::query_scalar("SELECT sudo_until FROM web_sessions WHERE id_hash=$1 AND account_id=$2 AND sudo_until>clock_timestamp() AND sudo_until<=clock_timestamp()+interval '15 minutes' AND least(idle_expires_at,absolute_expires_at)>clock_timestamp()")
-        .bind(hash).bind(request.id).fetch_optional(&mut *tx).await.map_err(unavailable)?;
-    let until = until.ok_or(StatusCode::FORBIDDEN)?;
+    let (_, until) = oteryn_identity::credentials::player_sudo(&mut *tx, &hash)
+        .await
+        .map_err(unavailable)?
+        .filter(|(owner, _)| *owner == request.id)
+        .ok_or(StatusCode::FORBIDDEN)?;
     let revoked =
         oteryn_gameauth::devices::revoke_remembered_for_owner(&mut tx, request.id, input.family)
             .await
@@ -2043,6 +2046,13 @@ async fn revoke_native(
         .map_err(unavailable)?
     {
         tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if oteryn_identity::credentials::player_sudo(&mut *tx, &hash)
+        .await
+        .map_err(unavailable)?
+        != Some((request.id, until))
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     let rotation = session::rotate_in_transaction(&request.session, &mut tx, until)

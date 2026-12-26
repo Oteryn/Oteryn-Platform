@@ -1,3 +1,7 @@
 {% if recovery_links.password %}<p><a href="/{{ lang }}/forgot-password">{{ language.text("identity-forgot-password") }}</a></p>{% endif %}
 {% if recovery_links.key %}<p><a href="/{{ lang }}/recovery-key">{{ language.text("identity-recover-with-key") }}</a></p>{% endif %}
 {% if recovery_links.email %}<p><a href="/{{ lang }}/email-change/recover">{{ language.text("identity-recover-email") }}</a></p>{% endif %}
+{%- if failed && registration_available && !staff %}
+<p><a href="/{{ lang }}/verify-email/resend">{{ language.text("verify-resend") }}</a></p>
+{% if recovery_links.correction %}<p><a href="/{{ lang }}/verify-email/correct">{% if lang == "pl" %}Popraw adres e-mail podany przy rejestracji{% else %}Correct your signup email{% endif %}</a></p>{% endif %}
+{% endif %}

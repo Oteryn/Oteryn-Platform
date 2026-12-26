@@ -1,6 +1,6 @@
 //! Platform-local MFA. Callers must charge the public T04a policies before mutations.
 //! SOURCE: app/Identity/Mfa/MfaCodeConsumer.php and PendingMfaLogin.php (behavior).
-use crate::{AccountId, accounts::Accounts, login::Credentials, password};
+use crate::{AccountId, login::Credentials, password};
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -31,6 +31,18 @@ pub struct SessionAuthorization {
     security_generation: i64,
     grant: Option<String>,
 }
+#[derive(Debug)]
+pub enum Login {
+    Challenge(Challenge),
+    Password(SessionAuthorization),
+}
+
+enum LoginMode {
+    PasswordOnly,
+    ChallengeOnly,
+    Browser { step_up: Option<AccountId> },
+}
+
 impl SessionAuthorization {
     pub fn generation(&self) -> i64 {
         self.security_generation
@@ -221,45 +233,13 @@ impl Mfa {
         &self,
         input: Credentials,
     ) -> Result<Option<SessionAuthorization>, sqlx::Error> {
-        let Some((proof, proven)) = crate::login::authenticate_with_hash(&self.pool, input).await?
-        else {
-            return Ok(None);
-        };
-        let id = proof.account;
-        let mut transaction = self.pool.begin().await?;
-        let current = Self::lock(&mut transaction, id).await?;
-        let required: bool =
-            sqlx::query_scalar("SELECT login_mfa_required FROM accounts WHERE id=$1")
-                .bind(id)
-                .fetch_one(&mut *transaction)
-                .await?;
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT native_security_generation=$2 FROM accounts WHERE id=$1",
-        )
-        .bind(id)
-        .bind(proof.generation)
-        .fetch_one(&mut *transaction)
-        .await?
-            || required
-            // The hash that proved the password must still be the stored one.
-            || current.as_ref() != Some(&proven)
+        match self
+            .password_login(input, None, LoginMode::PasswordOnly)
+            .await?
         {
-            Self::refuse(transaction, Some(id)).await?;
-            return Ok(None);
+            Some(Login::Password(session)) => Ok(Some(session)),
+            _ => Ok(None),
         }
-        Self::audit(&mut transaction, Some(id), "mfa.password_login").await?;
-        let security_generation =
-            sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
-                .bind(id)
-                .fetch_one(&mut *transaction)
-                .await?;
-        transaction.commit().await?;
-        Ok(Some(SessionAuthorization {
-            security_generation,
-            account: id,
-            password_hash: proven,
-            grant: None,
-        }))
     }
     pub async fn record_http_refusal(&self, account: AccountId) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
@@ -346,12 +326,6 @@ impl Mfa {
             return tx.rollback().await;
         }
         tx.commit().await
-    }
-    async fn password(plain: &str, hash: &str) -> Result<bool, sqlx::Error> {
-        if plain.len() > 1024 {
-            return Ok(false);
-        }
-        Ok(password::verify_blocking(plain.to_owned(), hash.to_owned()).await?)
     }
     /// Password hashing may queue, so callers run this before their transaction
     /// and compare the proof with the hash they then lock.
@@ -889,45 +863,92 @@ impl Mfa {
         input: &Credentials,
         actor: Option<&crate::mutation_actor::MutationActor>,
     ) -> Result<Option<Challenge>, sqlx::Error> {
-        if !input.valid() {
-            let tx = self.pool.begin().await?;
-            Self::refuse(tx, None).await?;
-            return Ok(None);
+        match self
+            .password_login(input.clone(), actor, LoginMode::ChallengeOnly)
+            .await?
+        {
+            Some(Login::Challenge(challenge)) => Ok(Some(challenge)),
+            _ => Ok(None),
         }
-        let account = Accounts {
-            pool: self.pool.clone(),
-        }
-        .find_by_email(&input.email)
-        .await?;
-        let hash = account
-            .as_ref()
-            .map_or(DUMMY_PASSWORD_HASH, |a| a.password_hash.as_str())
-            .to_owned();
-        let verified = Self::password(&input.password, &hash).await?;
-        let mut tx = self.pool.begin().await?;
-        let Some(account) = account.filter(|_| verified) else {
-            Self::refuse(tx, None).await?;
-            return Ok(None);
-        };
-        if actor.is_some_and(|actor| actor.account != account.id) {
-            return Ok(None);
-        }
-        let current = Self::lock(&mut tx, account.id).await?;
-        let generation_current: bool =
-            sqlx::query_scalar("SELECT native_security_generation=$2 FROM accounts WHERE id=$1")
-                .bind(account.id)
-                .bind(account.native_security_generation)
-                .fetch_one(&mut *tx)
+    }
+
+    pub async fn browser_login(
+        &self,
+        input: Credentials,
+        actor: Option<&crate::mutation_actor::MutationActor>,
+        step_up: Option<AccountId>,
+    ) -> Result<Option<Login>, sqlx::Error> {
+        self.password_login(input, actor, LoginMode::Browser { step_up })
+            .await
+    }
+
+    async fn password_login(
+        &self,
+        input: Credentials,
+        actor: Option<&crate::mutation_actor::MutationActor>,
+        mode: LoginMode,
+    ) -> Result<Option<Login>, sqlx::Error> {
+        // Confirmations by an existing actor must retain that actor's session.
+        let proof =
+            crate::login::verify_password(&self.pool, password::gate(), input, actor.is_none())
                 .await?;
-        let state = Self::state(&mut tx, account.id).await?;
-        let Some(state) = state.filter(|s| {
-            generation_current && s.confirmed && current.as_deref() == Some(hash.as_str())
-        }) else {
+        let mut tx = self.pool.begin().await?;
+        let Some(proof) = proof else {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
-        let token = Self::token(&mut tx, account.id, &state, &hash, "challenge", None, 300).await?;
-        Self::audit(&mut tx, Some(account.id), "mfa.challenge_started").await?;
+        let account = proof.account;
+        let id = account.id;
+        if actor.is_some_and(|actor| actor.account != id) {
+            return Ok(None);
+        }
+        if proof.replacement.is_some() {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
+        let required: Option<bool> = sqlx::query_scalar(
+            "SELECT login_mfa_required FROM accounts WHERE id=$1 AND password_hash=$2
+             AND native_security_generation=$3 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE"
+        ).bind(id).bind(&account.password_hash).bind(account.native_security_generation).fetch_optional(&mut *tx).await?;
+        let Some(required) = required else {
+            Self::refuse(tx, None).await?;
+            return Ok(None);
+        };
+        let state = Self::state(&mut tx, id)
+            .await?
+            .filter(|state| state.confirmed);
+        let allowed = match mode {
+            LoginMode::ChallengeOnly => state.is_some(),
+            LoginMode::PasswordOnly => !required && state.is_none(),
+            LoginMode::Browser {
+                step_up: Some(owner),
+            } => owner == id && state.is_some(),
+            LoginMode::Browser { step_up: None } => !required || state.is_some(),
+        };
+        if !allowed {
+            Self::refuse(tx, None).await?;
+            return Ok(None);
+        }
+        let (hash, security_generation) = if let Some(hash) = proof.replacement {
+            // Credential triggers retire old tokens and advance the generation.
+            let generation = sqlx::query_scalar("UPDATE accounts SET password_hash=$2,updated_at=now() WHERE id=$1 RETURNING native_security_generation")
+                .bind(id).bind(&hash).fetch_one(&mut *tx).await?;
+            (hash, generation)
+        } else {
+            (account.password_hash, account.native_security_generation)
+        };
+        let login = if let Some(state) = state {
+            let token = Self::token(&mut tx, id, &state, &hash, "challenge", None, 300).await?;
+            Self::audit(&mut tx, Some(id), "mfa.challenge_started").await?;
+            Login::Challenge(Challenge { token, account: id })
+        } else {
+            Self::audit(&mut tx, Some(id), "mfa.password_login").await?;
+            Login::Password(SessionAuthorization {
+                account: id,
+                security_generation,
+                password_hash: hash,
+                grant: None,
+            })
+        };
         if let Some(actor) = actor
             && !actor.live_before_commit(&mut tx).await?
         {
@@ -935,10 +956,7 @@ impl Mfa {
             return Ok(None);
         }
         tx.commit().await?;
-        Ok(Some(Challenge {
-            token,
-            account: account.id,
-        }))
+        Ok(Some(login))
     }
     async fn valid(
         tx: &mut Tx<'_>,
