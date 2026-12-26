@@ -451,6 +451,7 @@ async fn run_configured(
                     .merge(analytics)
                     .merge(oteryn_admin::control_http::configured_router(db.clone())?)
                     .merge(oteryn_admin::host_lifecycle::configured_router(db.clone())?)
+                    .merge(oteryn_admin::ip_bans::configured_router(db.clone())?)
                     .merge(oteryn_admin::operations::configured_router(db.clone())?)
                     .merge(oteryn_admin::console::access::configured_router(
                         db.clone(),

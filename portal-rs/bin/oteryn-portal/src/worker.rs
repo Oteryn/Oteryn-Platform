@@ -1077,6 +1077,14 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             }),
         )?;
     }
+    let ip_bans = oteryn_admin::ip_bans::Settings::from_lookup(&|key| std::env::var(key).ok())?;
+    if ip_bans.is_some() {
+        registry.cleanup(
+            "support.ip-bans.expire",
+            10,
+            Arc::new(oteryn_admin::ip_bans::ExpiryJob { pool: pool.clone() }),
+        )?;
+    }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
         if worker.service.ready() {
             registry.email_change_origin = Some(worker.service.origin.clone());

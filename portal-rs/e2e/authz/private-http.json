@@ -721,6 +721,42 @@
   },
   {
     "method": "POST",
+    "path": "/internal/v2/support/enforcement-commands/commands/read",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/ip_bans.rs:537",
+    "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:726"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v2/support/enforcement-commands/reconcile/read",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/ip_bans.rs:538",
+    "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:726"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v2/support/enforcement-commands/results",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/ip_bans.rs:543",
+    "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:726"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v2/support/enforcement-commands/stream/read",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/ip_bans.rs:536",
+    "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:726"
+  },
+  {
+    "method": "POST",
     "path": "/internal/v2/coins/intents",
     "peer": "bootstrap-intents",
     "source": "crates/wallet/src/native_intent.rs:81",

@@ -245,6 +245,10 @@ devices, also supply its native HTTPS listener address and trust roots.
 | `GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED` | Game runtime-status ingress switch | Boolean | Owner and Game coordinator |
 | `GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES` | Runtime-status peer grants | One-line JSON object mapping DNS SANs to arrays of `<world UUID>/<channel UUID>` | Game coordinator and peer certificate SANs |
 | `GAME_AUTH_NATIVE_EVENT_INSTANCES_ENABLED` | Active event observation ingress switch. Requires the runtime-status switch and uses its peer grants | Boolean | Owner and Game coordinator |
+| `OTERYN_IP_BANS_ENABLED` | IP ban staff page, expiry job and v2 command routes switch. A ban has no effect until the game confirms it | Boolean | Owner and Game coordinator |
+| `OTERYN_IP_BANS_POLICY_REVISION` | Revision of the IP ban policy written into new commands; optional, default 1 | Whole number from 1 | Owner |
+| `OTERYN_IP_BANS_READER_IDENTITY` | Peer that reads IP ban commands | Single DNS SAN | Game peer certificate SAN |
+| `OTERYN_IP_BANS_RESULTS_IDENTITY` | Peer that returns IP ban results. Must differ from the reader | Single DNS SAN | Game peer certificate SAN |
 
 `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` is not a key of this file, so
 staging uses the default of 600 game login requests a minute. The

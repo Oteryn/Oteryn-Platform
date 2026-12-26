@@ -3247,6 +3247,67 @@
     ]
   },
   {
+    "template": "templates/admin/ip_bans.html",
+    "line": 19,
+    "action": "/{lang}/admin/console/ip-bans",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/ip-bans",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "address",
+      "days",
+      "note",
+      "reason_code"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/ip_bans.html",
+    "line": 41,
+    "action": "/{lang}/admin/console/ip-bans/step-up",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/ip-bans/step-up",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "code"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/ip_bans.html",
+    "line": 70,
+    "action": "/{lang}/admin/console/ip-bans",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/ip-bans",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "ban",
+      "days",
+      "note",
+      "reason_code",
+      "revision"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "replace"
+      },
+      {
+        "name": "action",
+        "value": "revoke"
+      }
+    ]
+  },
+  {
     "template": "templates/admin/live_worlds.html",
     "line": 22,
     "action": "/{lang}/admin/console/worlds",

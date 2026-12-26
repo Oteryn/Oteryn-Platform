@@ -218,6 +218,7 @@ system-flag-oteryn-collection-pvp-enabled = Shows PvP collection information.
 system-flag-oteryn-collection-sets-enabled = Shows equipment sets in the collection.
 system-flag-oteryn-daily-puzzles-enabled = Enables daily puzzles.
 system-flag-oteryn-downloads-enabled = Shows the client downloads page.
+system-flag-oteryn-ip-bans-enabled = Enables the IP ban page and the ban commands the game reads.
 system-flag-oteryn-journal-reports-enabled = Enables the journal reports view.
 system-flag-oteryn-lcfa-enabled = Enables the character portfolio feed.
 system-flag-oteryn-league-enabled = Enables the League module.

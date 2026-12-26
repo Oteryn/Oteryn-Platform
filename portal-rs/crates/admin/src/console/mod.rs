@@ -32,6 +32,7 @@ mod event_instances;
 pub(crate) mod host_lifecycle;
 pub(crate) mod integrity;
 mod integrity_rules;
+pub(crate) mod ip_bans;
 mod monitoring;
 mod nodes;
 mod world_daily;

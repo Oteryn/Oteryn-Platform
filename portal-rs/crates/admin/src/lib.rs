@@ -6,6 +6,7 @@ pub mod create_receipt;
 pub mod downloads;
 mod errors;
 pub mod host_lifecycle;
+pub mod ip_bans;
 pub mod rbac;
 
 mod hireling_status;

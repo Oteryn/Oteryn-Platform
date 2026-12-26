@@ -215,6 +215,10 @@ identity_security_revocation_counter [read-only]: singleton position
 identity_security_revocation_suspensions [read-only]: sanction_id created_at
 identity_security_revocations [read-only]: position revocation_id account_id native_security_generation cause effective_at_ms created_at
 invoices [read-only]: id intent_id account_id amount currency created_at updated_at
+ip_ban_commands [read-only]: position operation_id sanction_stream_id decision_revision intent command_digest created_at
+ip_ban_counter [read-only]: singleton stream_epoch position
+ip_ban_results [read-only]: operation_id recovery_generation receipt_revision state result_code accepted_decision_revision stream_state effective_until_ms terminal result_digest received_at
+ip_bans [read-only]: sanction_stream_id state decision_revision policy_revision effective_at_ms expires_at_ms reason_code decided_by decided_at_ms audit_ref
 journal_export_requests [read-only]: account_id request_id limited_from
 league_audit [read-only]: envelope_id authority family world_id subject_id epoch revision recovery_generation received_at occurred_at_unix_ms
 league_event_questions [read-only]: authority world_id subject_id last_nonterminal

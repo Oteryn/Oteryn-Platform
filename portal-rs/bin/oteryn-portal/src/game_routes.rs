@@ -21,6 +21,8 @@
 //! | `playerdata/progress/{record,watermark}` (G-11) | `PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED` | `PORTAL_PLAYERDATA_JOURNAL_PROGRESS_SAN` |
 //! | `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_READER_IDENTITY` |
 //! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
+//! | v2 `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` (IP bans) | `OTERYN_IP_BANS_ENABLED` | `OTERYN_IP_BANS_READER_IDENTITY` |
+//! | v2 `support/enforcement-commands/results` (IP bans) | `OTERYN_IP_BANS_ENABLED` | `OTERYN_IP_BANS_RESULTS_IDENTITY` |
 //!
 //! With restore enabled, enforcement results also require the reconciliation
 //! participant, a qualified environment, a mounted restore route and dedicated
@@ -58,7 +60,7 @@ use oteryn_internal_api::{
 };
 use oteryn_playerdata::{journal, sessions};
 use oteryn_store::{delivery, loyalty, premium, premium::profile_b, purchase};
-use oteryn_support::sanctions::enforcement;
+use oteryn_support::sanctions::{enforcement, ip_bans};
 use sqlx::PgPool;
 use std::{collections::BTreeMap, sync::Arc};
 use tower::ServiceExt;
@@ -721,6 +723,11 @@ impl Routes {
         let enforcement_exchange_available =
             guarded_route_configured(&enforcement, enforcement::COMMAND_PATH).await
                 && guarded_route_configured(&enforcement, enforcement::RESULTS_PATH).await;
+        let ip_bans = ip_bans::router(
+            pool.clone(),
+            valid && ip_bans::enabled(get),
+            identities.clone(),
+        );
         // G-4 character families: ingest only on this listener; the T24
         // prerequisite and APP_ENV are checked in `ingest_config`.
         let mut g4 = families::ingest_config(get);
@@ -773,6 +780,7 @@ impl Routes {
                 .merge(replay_commands)
                 .merge(purchase)
                 .merge(enforcement)
+                .merge(ip_bans)
                 .merge(online)
                 .merge(character_families),
             diverted: Diverted {
@@ -866,9 +874,13 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
                 journal::PROGRESS_IDENTITY => journal::PROGRESS_GROUP,
                 enforcement::READER_IDENTITY => enforcement::READER_GROUP,
                 enforcement::RESULTS_IDENTITY => enforcement::RESULTS_GROUP,
+                ip_bans::READER_IDENTITY => ip_bans::READER_GROUP,
+                ip_bans::RESULTS_IDENTITY => ip_bans::RESULTS_GROUP,
                 other => other,
             };
-            if group.starts_with("support-enforcement-") && !dns_name(raw) {
+            let dns_only =
+                group.starts_with("support-enforcement-") || group.starts_with("support-ip-ban-");
+            if dns_only && !dns_name(raw) {
                 return Err(ConfigError);
             }
             // Keep valid analytics SANs reserved for overlap checks even with ingest off.

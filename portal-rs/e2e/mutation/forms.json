@@ -1301,6 +1301,65 @@
       ]
     },
     {
+      "source": "templates/admin/ip_bans.html:19",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/ip-bans",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "address",
+        "days",
+        "reason_code",
+        "note"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "issue"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/ip_bans.html:41",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/ip-bans/step-up",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "code"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/ip_bans.html:70",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/ip-bans",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "ban",
+        "revision",
+        "days",
+        "reason_code",
+        "note",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "replace"
+        },
+        {
+          "name": "action",
+          "value": "revoke"
+        }
+      ]
+    },
+    {
       "source": "templates/admin/live_worlds.html:46",
       "ordinal": 1,
       "action": "{{ action }}",
@@ -7173,7 +7232,7 @@
       "route": "/console/agents",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:714",
+          "source": "crates/admin/src/console/mod.rs:715",
           "handler": "submit::"
         }
       ]
@@ -7183,7 +7242,7 @@
       "route": "/console/analytics-catalog",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:718",
+          "source": "crates/admin/src/console/mod.rs:719",
           "handler": "submit::"
         }
       ]
@@ -7273,7 +7332,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:698",
+          "source": "crates/admin/src/console/mod.rs:699",
           "handler": "submit::"
         }
       ]
@@ -7283,7 +7342,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:710",
+          "source": "crates/admin/src/console/mod.rs:711",
           "handler": "submit::"
         }
       ]
@@ -7433,7 +7492,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:706",
+          "source": "crates/admin/src/console/mod.rs:707",
           "handler": "submit::"
         }
       ]
@@ -7453,7 +7512,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:702",
+          "source": "crates/admin/src/console/mod.rs:703",
           "handler": "submit::"
         }
       ]
@@ -8234,6 +8293,26 @@
       "sources": [
         {
           "source": "crates/admin/src/console/host_lifecycle.rs:67",
+          "handler": "step_up"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/ip-bans",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/ip_bans.rs:69",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/ip-bans/step-up",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/ip_bans.rs:70",
           "handler": "step_up"
         }
       ]

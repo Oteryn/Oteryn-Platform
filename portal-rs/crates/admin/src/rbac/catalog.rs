@@ -848,6 +848,12 @@ pub const ADMIN_PANEL_SECTIONS: &[(&str, &str, Permission, Option<&str>)] = &[
         Some("OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED"),
     ),
     (
+        "/{lang}/admin/console/ip-bans",
+        "panel-ip-bans",
+        Permission::GameSanctionRead,
+        Some("OTERYN_IP_BANS_ENABLED"),
+    ),
+    (
         "/admin/{lang}/bazaar",
         "panel-bazaar",
         Permission::ManageMarketplace,

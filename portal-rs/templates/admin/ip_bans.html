@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.t("ip-ban-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav><a href="/admin?lang={{ lang }}">{{ self.t("commands-staff") }}</a></nav>
+  <h1>{{ self.t("ip-ban-title") }}</h1>
+  <p role="note"><strong>{{ self.t("ip-ban-not-enforced") }}</strong></p>
+  {% if may_change %}
+  <section class="op-card op-stack">
+    <h2>{{ self.t("ip-ban-new") }}</h2>
+    {% if stepped_up %}
+    <form method="post" action="/{{ lang }}/admin/console/ip-bans" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="action" value="issue">
+      <label>{{ self.t("ip-ban-address") }}
+        <input class="op-input" name="address" maxlength="45" autocomplete="off" spellcheck="false" aria-describedby="ip-ban-address-help" required>
+      </label>
+      <p id="ip-ban-address-help">{{ self.t("ip-ban-address-help") }}</p>
+      <label>{{ self.t("ip-ban-days") }}
+        <input class="op-input" type="number" name="days" min="1" max="{{ max_days }}" value="7" required>
+      </label>
+      <label>{{ self.t("ip-ban-reason") }}
+        <select class="op-input" name="reason_code" required>
+          {% for (code, label) in reasons %}<option value="{{ code }}">{{ label }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>{{ self.t("ip-ban-note") }}
+        <input class="op-input" name="note" maxlength="{{ max_note }}" required>
+      </label>
+      <button class="op-button">{{ self.t("ip-ban-issue") }}</button>
+    </form>
+    {% else %}
+    <p>{{ self.t("ip-ban-step-up-required") }}</p>
+    <form method="post" action="/{{ lang }}/admin/console/ip-bans/step-up" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label>{{ self.t("ip-ban-step-up-code") }}
+        <input class="op-input" name="code" inputmode="numeric" autocomplete="one-time-code" required>
+      </label>
+      <button class="op-button">{{ self.t("ip-ban-step-up-confirm") }}</button>
+    </form>
+    {% endif %}
+  </section>
+  {% endif %}
+  <section class="op-stack">
+    <h2>{{ self.t("ip-ban-list") }}</h2>
+    {% if rows.is_empty() %}<p>{{ self.t("ip-ban-empty") }}</p>{% endif %}
+    {% for row in rows %}
+    <article class="op-card op-stack">
+      <h3><code>{{ row.address }}</code></h3>
+      <dl>
+        <dt>{{ self.t("ip-ban-state") }}</dt><dd>{{ row.state }}</dd>
+        <dt>{{ self.t("ip-ban-server") }}</dt><dd>{{ row.server }}</dd>
+        <dt>{{ self.t("ip-ban-from") }}</dt><dd>{{ row.from }}</dd>
+        <dt>{{ self.t("ip-ban-until") }}</dt><dd>{{ row.until }}</dd>
+        <dt>{{ self.t("ip-ban-reason") }}</dt><dd>{{ row.reason }}</dd>
+        <dt>{{ self.t("ip-ban-note") }}</dt><dd>{{ row.note }}</dd>
+        <dt>{{ self.t("ip-ban-staff") }}</dt><dd>{{ row.staff }}</dd>
+        <dt>{{ self.t("ip-ban-id") }}</dt><dd><code>{{ row.id }}</code> · {{ row.revision }}</dd>
+      </dl>
+      {% if may_change && stepped_up && (row.replaceable || row.revocable) %}
+      <details>
+        <summary>{{ self.t("ip-ban-change") }}</summary>
+        <form method="post" action="/{{ lang }}/admin/console/ip-bans" class="op-stack">
+          <input type="hidden" name="_csrf" value="{{ csrf }}">
+          <input type="hidden" name="ban" value="{{ row.id }}">
+          <input type="hidden" name="revision" value="{{ row.revision }}">
+          <label>{{ self.t("ip-ban-days") }}
+            <input class="op-input" type="number" name="days" min="1" max="{{ max_days }}" value="7" required>
+          </label>
+          <label>{{ self.t("ip-ban-reason") }}
+            <select class="op-input" name="reason_code" required>
+              {% for (code, label) in reasons %}<option value="{{ code }}">{{ label }}</option>{% endfor %}
+            </select>
+          </label>
+          <label>{{ self.t("ip-ban-note") }}
+            <input class="op-input" name="note" maxlength="{{ max_note }}" required>
+          </label>
+          {% if row.replaceable %}<button class="op-button" name="action" value="replace">{{ self.t("ip-ban-replace") }}</button>{% endif %}
+          {% if row.revocable %}<button class="op-button" name="action" value="revoke">{{ self.t("ip-ban-revoke") }}</button>{% endif %}
+        </form>
+      </details>
+      {% endif %}
+    </article>
+    {% endfor %}
+    {% if let Some(before) = next %}
+    <a href="/{{ lang }}/admin/console/ip-bans?before={{ before }}">{{ self.t("ip-ban-older") }}</a>
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

@@ -23,7 +23,7 @@
 | [ADMIN-19](#admin-19) | Agent health, streams and rollups have storage without consumers | important | M | Game yes for versioned data shape. Owner decides audience and retention. | `portal-rs/crates/admin/src/control/http.rs:599`<br>`portal-rs/crates/admin/src/control/http.rs:673` |
 | [ADMIN-20](#admin-20) | Accepted analytics lacks end-to-end release qualification | important | L | Game yes. Owner approves source coverage and privacy/retention. | `docs/contracts/OTERYN_V2_ADMIN_ANALYTICS_CONTRACT_PROPOSAL.md:161`<br>`docs/contracts/OTERYN_V2_ADMIN_ANALYTICS_CONTRACT_PROPOSAL.md:176` |
 | [ADMIN-21](#admin-21) | Admin-only analytics routes are composed onto the shared public router | important | M | Game no for router separation. Owner no. | `portal-rs/crates/admin/src/analytics/mod.rs:68`<br>`portal-rs/crates/admin/src/analytics/mod.rs:192` |
-| [ADMIN-22](#admin-22) | IP bans have no policy and v2 command implementation | important | L | Game yes. Owner approved wire; rollout prerequisites still apply. | `docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:5`<br>`docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:24` |
+| [ADMIN-22](#admin-22) | IP bans: Platform policy and v2 command wire are in place, default off; Game qualification remains | important | L | Game yes. Owner approved wire; rollout prerequisites still apply. | `docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:5`<br>`docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:24` |
 | [ADMIN-23](#admin-23) | IP-ban trusted ingress and issuer checks are absent | important | L | Game yes for bootstrap and direct resume. Owner approved wire; rollout prerequisites still apply. | `docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:15`<br>`portal-rs/crates/gateway/src/lib.rs:195` |
 | [ADMIN-24](#admin-24) | Typed MUTE/JAIL missing from player history and appeal entry | blocker-for-launch | M | Game no for Platform page. Game yes for receipt qualification. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:786`<br>`docs/contracts/OTERYN_V2_ENFORCEMENT_AND_ENTITLEMENT_WIRE_CONTRACT_PROPOSAL.md:332` |
 | [ADMIN-25](#admin-25) | Generic account restriction is a record without defined effect | important | M | Game and owner decide restriction types and policy. | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:786`<br>`portal-rs/crates/admin/src/support.rs:174` |
@@ -240,6 +240,8 @@ Own portal-rs/crates/admin/src/analytics/mod.rs and portal-rs/bin/oteryn-portal/
 
 <a id="admin-22"></a>
 ### ADMIN-22 · IP bans have no policy and v2 command implementation
+
+**Status.** The Platform part is implemented behind `OTERYN_IP_BANS_ENABLED`, off by default: private policy and command journal in `portal-rs/crates/admin/src/ip_bans/`, staff page `/{lang}/admin/console/ip-bans`, routes A1 to A4 in `portal-rs/crates/support/src/sanctions/ip_bans.rs`, fixtures in `docs/contracts/fixtures/game-enforcement-wire-v2/`. Qualification with Game and [ADMIN-23](#admin-23) remain open, so a ban is not enforced yet. The text below is the original finding.
 
 **Evidence.** `docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:5`, `docs/contracts/OTERYN_V2_IP_BAN_OWNERSHIP_AMENDMENT_2026-11-29.md:24`, `portal-rs/crates/support/src/sanctions/enforcement.rs:33`, `portal-rs/crates/support/src/sanctions/enforcement.rs:83`, `portal-rs/crates/support/src/sanctions/enforcement_decisions.rs:310`, `portal-rs/bin/oteryn-portal/src/game_routes.rs:510`.
 
