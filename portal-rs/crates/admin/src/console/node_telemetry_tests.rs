@@ -78,6 +78,38 @@ fn adm3_node_refuses_receipts_for_changed_scope() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+#[test]
+fn adm3_series_uses_the_admitted_world() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture: Value = serde_json::from_str(FIXTURE)?;
+    let node = NodeRef {
+        world: None,
+        node: "node-1",
+    };
+    let mut target = node.target();
+    target.world_id = Some("world-a".into());
+    let admitted = node.admitted(&target).ok_or("missing admitted scope")?;
+    let url = selection_url("en", admitted, Some(Uuid::now_v7()))?;
+    assert!(url.contains("world=world-a"));
+    let series = |at| {
+        scoped_series(
+            at,
+            &target,
+            &fixture["request"]["params"],
+            &fixture["result"],
+        )
+    };
+    assert!(series(admitted).is_some());
+    let other = NodeRef {
+        world: Some("world-b"),
+        ..node
+    };
+    assert!(other.admitted(&target).is_none());
+    assert!(series(other).is_none());
+    target.node_id = Some("node-2".into());
+    assert!(node.admitted(&target).is_none());
+    Ok(())
+}
+
 struct Grants(&'static [Permission]);
 
 impl Permissions for Grants {
@@ -277,19 +309,66 @@ async fn postgres_adm3_node_outage_keeps_the_selected_receipt_timestamp()
     let selected = Uuid::now_v7();
     let receipt = OffsetDateTime::parse("2026-11-05T11:59:00Z", &Rfc3339)?;
     let topology = receipt + time::Duration::minutes(5);
-    record_observation(&db.pool, actor, selected, node, receipt).await?;
-    let topology_request = Uuid::now_v7();
-    record_observation(&db.pool, actor, topology_request, node, topology).await?;
+    let at = NodeRef { world: None, node };
+    record_console_view(
+        &db.pool,
+        actor,
+        selected,
+        OBSERVATION,
+        json!({"node":node,"verified_at":receipt.unix_timestamp()}),
+    )
+    .await?;
+    let scoped = NodeRef {
+        world: Some("world-a"),
+        node,
+    };
+    assert_eq!(last_verified(&db.pool, actor, scoped, None).await, None);
+    record_observation(
+        &db.pool,
+        actor,
+        Uuid::now_v7(),
+        scoped,
+        topology + time::Duration::minutes(1),
+    )
+    .await?;
     assert_eq!(
-        last_verified(&db.pool, actor, node, None).await,
+        last_verified(&db.pool, actor, scoped, None).await,
+        Some(topology + time::Duration::minutes(1))
+    );
+    assert_eq!(
+        last_verified(
+            &db.pool,
+            actor,
+            NodeRef {
+                world: Some("world-b"),
+                node
+            },
+            None
+        )
+        .await,
+        None
+    );
+    let topology_request = Uuid::now_v7();
+    record_observation(&db.pool, actor, topology_request, at, topology).await?;
+    assert_eq!(
+        last_verified(&db.pool, actor, at, None).await,
         Some(topology)
     );
     assert_eq!(
-        last_verified(&db.pool, actor, node, Some(selected)).await,
+        last_verified(&db.pool, actor, at, Some(selected)).await,
         Some(receipt)
     );
     assert_eq!(
-        last_verified(&db.pool, actor, "other-node", Some(selected)).await,
+        last_verified(
+            &db.pool,
+            actor,
+            NodeRef {
+                world: None,
+                node: "other-node"
+            },
+            Some(selected)
+        )
+        .await,
         None
     );
     assert_eq!(
@@ -299,7 +378,7 @@ async fn postgres_adm3_node_outage_keeps_the_selected_receipt_timestamp()
                 account: Uuid::now_v7(),
                 ..actor
             },
-            node,
+            at,
             Some(selected)
         )
         .await,

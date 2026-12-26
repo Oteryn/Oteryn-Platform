@@ -67,8 +67,23 @@ fn email_change_enabled() -> bool {
     crate::email_change::readiness::configured_web_origin(|key| std::env::var(key).ok()).is_some()
 }
 
+pub fn device_sections() -> (bool, bool, bool) {
+    (
+        enabled("OTERYN_ACCOUNT_SESSIONS"),
+        mfa_enabled(),
+        sudo_enabled(),
+    )
+}
+
 fn action_sections(registry: &mut Registry, pending_closure: bool) {
+    let (sessions, browsers, game) = device_sections();
     for (enabled, section, label, path) in [
+        (
+            sessions || browsers || game,
+            "account-devices",
+            "shell-account-devices",
+            "account/devices",
+        ),
         (
             sudo_enabled(),
             "account-security",

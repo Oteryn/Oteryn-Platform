@@ -12,9 +12,9 @@
   <header>
     <nav class="op-panel" aria-label="{{ page.title }}">
       <ul class="op-tabs">
-        <li><a href="/admin/console/players?lang={{ page.lang }}">{{ page.players }}</a></li>
+        {% if page.can_open_players %}<li><a href="/admin/console/players?lang={{ page.lang }}">{{ page.players }}</a></li>{% endif %}
         <li><a href="{{ page.path }}?lang={{ page.lang }}" aria-current="page">{{ page.audit }}</a></li>
-        <li><a href="/admin/console/access?lang={{ page.lang }}">{{ page.access }}</a></li>
+        {% if page.can_open_access %}<li><a href="/admin/console/access?lang={{ page.lang }}">{{ page.access }}</a></li>{% endif %}
         {% if let Some(label) = page.approvals %}<li><a href="/admin/console/approvals?lang={{ page.lang }}">{{ label }}</a></li>{% endif %}
       </ul>
     </nav>

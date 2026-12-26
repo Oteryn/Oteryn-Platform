@@ -23,7 +23,15 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 pub(super) fn router(db: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let guard = |router, permission| web::configured_guard(router, db.clone(), permission);
+    router_from(db, &|key| std::env::var(key).ok())
+}
+
+pub(super) fn router_from(
+    db: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let guard =
+        |router, permission| web::configured_guard_from(router, db.clone(), permission, lookup);
     Ok(guard(
         Router::new()
             .route("/admin/status", get(page))
@@ -51,6 +59,7 @@ pub(super) fn router(db: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     .merge(guard(
         Router::new()
             .route("/admin/status/maintenance", post(schedule))
+            .route("/admin/status/maintenance/{id}", post(revise))
             .with_state(db.clone()),
         Permission::StatusMaintenanceSchedule,
     )?))
@@ -174,7 +183,7 @@ async fn publish(
     let anchor = match command {
         Command::Create(_) | Command::Transition(_, Transition::Update, _) => "incident",
         Command::Transition(_, Transition::Resolve, _) => "resolved",
-        Command::Schedule(_) => "maintenance",
+        Command::Schedule(_) | Command::Revise(..) => "maintenance",
     };
     match store::mutate(&db, context, &authorization, publication_key, command).await {
         Ok(_) if anchor == "resolved" => {
@@ -238,6 +247,26 @@ async fn schedule(
         authorization,
         form.publication_key,
         Command::Schedule(form.input),
+        query.language(&headers),
+    )
+    .await
+}
+
+async fn revise(
+    State(db): State<PgPool>,
+    Extension(context): Extension<CheckContext>,
+    Extension(authorization): Extension<MutationAuthorization>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<LanguageQuery>,
+    headers: HeaderMap,
+    Form(form): Form<store::MaintenanceChange>,
+) -> Response {
+    publish(
+        db,
+        context,
+        authorization,
+        form.publication_key,
+        Command::Revise(id, form),
         query.language(&headers),
     )
     .await

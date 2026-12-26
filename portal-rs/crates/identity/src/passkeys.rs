@@ -60,6 +60,14 @@ impl std::fmt::Debug for Completion {
         f.write_str("Completion([redacted])")
     }
 }
+#[derive(Debug, sqlx::FromRow)]
+pub struct ListedPasskey {
+    pub id: Uuid,
+    pub label: Option<String>,
+    pub created: String,
+    pub used: Option<String>,
+}
+
 impl Passkeys {
     /// RP identity comes only from deployment configuration, never request headers.
     pub fn new(pool: PgPool, rp_id: &str, origin: &str) -> Result<Self, Error> {
@@ -414,17 +422,53 @@ impl Passkeys {
         self.pool.clone()
     }
     pub async fn list(&self, account: Uuid) -> Result<Vec<Uuid>, Error> {
+        Ok(self
+            .entries(account)
+            .await?
+            .into_iter()
+            .map(|key| key.id)
+            .collect())
+    }
+
+    pub async fn entries(&self, account: Uuid) -> Result<Vec<ListedPasskey>, Error> {
         let mut tx = self.pool.begin().await?;
         eligible(&mut tx, account).await?;
-        let ids = sqlx::query_scalar(
-            "SELECT id FROM account_passkeys WHERE account_id=$1 ORDER BY created_at,id",
-        )
-        .bind(account)
-        .fetch_all(&mut *tx)
-        .await?;
+        // Only a successful assertion updates the credential timestamp.
+        let entries = sqlx::query_as(
+            "SELECT id,label,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI') AS created,
+             CASE WHEN updated_at>created_at THEN to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI') END AS used
+             FROM account_passkeys WHERE account_id=$1 ORDER BY created_at,id",
+        ).bind(account).fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        Ok(ids)
+        Ok(entries)
     }
+
+    pub async fn rename(
+        &self,
+        actor: crate::mutation_actor::MutationActor,
+        id: Uuid,
+        name: &str,
+    ) -> Result<(), Error> {
+        let label = crate::mfa::device_label(name).ok_or(Error::Refused)?;
+        let account = actor.account;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        eligible(&mut tx, account).await?;
+        if !actor.live(&mut tx).await? {
+            return Err(Error::Refused);
+        }
+        let changed = sqlx::query("UPDATE account_passkeys SET label=$3 WHERE account_id=$1 AND id=$2 AND label IS DISTINCT FROM $3")
+            .bind(account).bind(id).bind(label).execute(&mut *tx).await?.rows_affected();
+        if changed != 1 {
+            return Err(Error::Refused);
+        }
+        audit_tx(&mut tx, Some(account), "passkey.renamed").await?;
+        if !actor.live_before_commit(&mut tx).await? {
+            return Err(Error::Refused);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Removes a passkey of an account without TOTP or a confirmed recovery
     /// key; otherwise use [`Self::remove_with_step_up`].
     pub async fn remove_authorized(

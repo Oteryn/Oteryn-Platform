@@ -757,3 +757,137 @@ fn initial_approver_audit_displays_the_requesting_administrator() {
         assert!(changes("en", "rbac.role.granted", &target, &Value::Null, &after).is_empty());
     }
 }
+
+#[test]
+fn staff_changes_use_typed_case_and_shop_fields() {
+    let actor = Uuid::now_v7();
+    for lang in ["en", "pl"] {
+        for (action, before, after, expected) in [
+            (
+                "support.ticket_replied",
+                json!({"lock_version":1,"status":"open"}),
+                json!({"lock_version":2,"status":"waiting_user","body":"private"}),
+                2,
+            ),
+            (
+                "support.ticket_assigned",
+                json!({}),
+                json!({"assigned_to":actor,"assigned_by":"private"}),
+                1,
+            ),
+            (
+                "support.enforcement_sanction_revoked",
+                json!({"status":"active"}),
+                json!({"status":"revoked","public_reason_sha256":"private"}),
+                1,
+            ),
+            (
+                "support.enforcement_appeal_submitted",
+                json!({"version":1,"status":"none"}),
+                json!({"version":2,"status":"requested","outcome":"private"}),
+                2,
+            ),
+            (
+                "support.enforcement_appeal_updated",
+                json!({"appeal_status":"requested"}),
+                json!({"appeal_status":"accepted","moderator_notes":"private"}),
+                1,
+            ),
+            (
+                "sanctions.apply_review_approved",
+                json!({"revision":1}),
+                json!({"revision":2,"authority":"platform_review","kind":"mute"}),
+                3,
+            ),
+            (
+                "commerce.denied",
+                Value::Null,
+                json!({"command":{"kind":"refund"},"details":{"allowed":false,"reason":"private"}}),
+                2,
+            ),
+            (
+                "commerce.approved",
+                json!({"pending":true}),
+                json!({"command":{"kind":"adjust"},"details":{"pending":false,"requested_by":actor,"result":{"coins":-5,"reason_sha256":"private"}}}),
+                4,
+            ),
+        ] {
+            let diff = changes(lang, action, "", &before, &after);
+            assert_eq!(diff.len(), expected, "{action}: {diff:?}");
+            assert!(
+                diff.iter()
+                    .all(|v| !v.field.is_empty() && !v.after.is_empty() && v.after.len() <= 128)
+            );
+            assert!(!format!("{diff:?}").contains("private"));
+        }
+        let malformed = changes(
+            lang,
+            "commerce.approved",
+            "",
+            &Value::Null,
+            &json!({"command":"private".repeat(2000),"requested_by":"private","coins":1.2,"result":{"days":-4},"pending":"true"}),
+        );
+        assert_eq!(malformed.len(), 1);
+        assert_eq!(malformed[0].after, tr(lang, "audit-diff-unknown"));
+    }
+}
+
+#[tokio::test]
+async fn postgres_shop_decision_diff_reaches_audit_page() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = with_db().await?.ok_or("PostgreSQL required")?;
+    let request = Uuid::now_v7();
+    let (app, actor) = app(
+        &pool,
+        BackendFixture {
+            platform: true,
+            game: false,
+            request,
+            binding_alarms: false,
+            ledger_error: false,
+        },
+    )
+    .await?;
+    use crate::commerce::audit_change::{CommerceAudit, ValueDecision};
+    let proposer = Uuid::now_v7();
+    let (action, target, before, after) = CommerceAudit::ValueDecision {
+        id: request,
+        target: Uuid::now_v7(),
+        proposer,
+        change: ValueDecision::WalletApproved {
+            coins: 417,
+            ledger: Uuid::now_v7(),
+        },
+    }
+    .project();
+    let mut tx = pool.begin().await?;
+    crate::audit::append(
+        &mut tx,
+        crate::audit::Entry {
+            context: crate::audit::AuditContext {
+                actor: Some(actor),
+                request_id: request,
+            },
+            action,
+            target: &target.to_string(),
+            before,
+            after,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    for lang in ["pl", "en"] {
+        let (status, html) = get(
+            &app,
+            &format!("/admin/console/audit?lang={lang}&request_id={request}"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&tr(lang, "audit-field-coins")));
+        assert!(html.contains("417") && html.contains(&proposer.to_string()));
+        assert!(
+            !html.contains("/admin/console/access") && !html.contains("/admin/console/players")
+        );
+    }
+    cleanup(pool, root, schema).await
+}

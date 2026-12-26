@@ -1075,6 +1075,31 @@ async fn browser_flow(
             .fetch_one(&db.pool)
             .await?;
     let device = mfa.devices(id).await?.pop().ok_or("remembered device")?;
+    let rename = axum::http::Request::post("/en/mfa/devices/rename")
+        .header(header::COOKIE, authenticated_cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+        .body(axum::body::Body::from(format!(
+            "_csrf={authenticated_csrf}&device={device}&label=%3CHome%3E"
+        )))?;
+    assert_eq!(
+        app.clone().oneshot(rename).await?.status(),
+        StatusCode::FOUND
+    );
+    let settings = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/en/mfa")
+                .header(header::COOKIE, authenticated_cookie)
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    let html = String::from_utf8(
+        axum::body::to_bytes(settings.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(html.contains("Home") && !html.contains("<Home>"));
     let remove_request = || -> Result<_, Box<dyn std::error::Error>> {
         Ok(axum::http::Request::post("/en/mfa/devices")
             .header(header::COOKIE, authenticated_cookie)
@@ -3642,6 +3667,11 @@ async fn postgres_enrolled_owner_replaces_recovery_codes_in_both_locales()
             .body(axum::body::Body::from(body))
     };
     for (step, lang) in ["en", "pl"].into_iter().enumerate() {
+        sqlx::query("UPDATE accounts SET mail_locale=$2 WHERE id=$1")
+            .bind(id)
+            .bind(lang)
+            .execute(&db.pool)
+            .await?;
         // The owner signs in with a saved recovery code and replaces the set.
         let page = app
             .clone()
@@ -3739,6 +3769,11 @@ async fn postgres_enrolled_owner_replaces_recovery_codes_in_both_locales()
     .bind(id)
     .fetch_one(&db.pool)
     .await?;
+    let notices: Vec<String> = sqlx::query_scalar(
+        "SELECT e.subject FROM email_outbox e JOIN outbox o ON o.kind='notify.email' AND o.payload=to_jsonb(e.id::text)
+         WHERE e.account_id=$1 AND e.category='security' AND e.subject IN ('New backup codes','Nowe kody zapasowe') ORDER BY e.subject",
+    ).bind(id).fetch_all(&db.pool).await?;
+    assert_eq!(notices, ["New backup codes", "Nowe kody zapasowe"]);
     assert_eq!(audits, 2);
     db.close().await
 }
@@ -4246,5 +4281,17 @@ async fn postgres_closed_connection_does_not_lose_a_trusted_device()
             .await?;
     assert_eq!(signed_in, 1);
     pool.close().await;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_mfa_delivers_confirmed_rotations() -> Result<(), Box<dyn std::error::Error>> {
+    let mut db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (lost, relay) = crate::login_http::tests::exercise_rotation_commits(&mut db.pool).await?;
+    browser_flow(&db, BrowserFlow::Standard).await?;
+    assert!(lost.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    relay.abort();
     db.close().await
 }

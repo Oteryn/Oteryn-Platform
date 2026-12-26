@@ -76,7 +76,20 @@
 <section aria-labelledby="remembered-devices">
 <h2 id="remembered-devices">{{ self.text("mfa-devices") }}</h2>
 {% if devices.is_empty() %}<p>{{ self.text("mfa-devices-empty") }}</p>{% endif %}
-{% for device in devices %}<form method="post" action="/{{ lang }}/mfa/devices"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="device" value="{{ device }}"><button class="op-button">{{ self.text("mfa-remove") }} {{ loop.index }}</button></form>{% endfor %}
+{% for device in devices %}
+<div class="op-stack">
+{% include "account/mfa/browser.html" %}
+<form method="post" action="/{{ lang }}/mfa/devices/rename">
+<input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="device" value="{{ device.id }}">
+<label>{% if lang == "pl" %}Nazwa przeglądarki{% else %}Browser name{% endif %} <input class="op-input" name="label" maxlength="48" required value="{{ device.label.as_deref().unwrap_or_default() }}"></label>
+<button class="op-button">{% if lang == "pl" %}Zapisz nazwę{% else %}Save name{% endif %}</button>
+</form>
+<form method="post" action="/{{ lang }}/mfa/devices">
+<input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="device" value="{{ device.id }}">
+<button class="op-button">{{ self.text("mfa-remove") }} {{ loop.index }}</button>
+</form>
+</div>
+{% endfor %}
 </section>
 {% if native_enabled %}
 <h2>{{ self.text("panel-identity-native-devices") }}</h2>

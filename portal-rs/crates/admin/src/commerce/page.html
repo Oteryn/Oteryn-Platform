@@ -52,7 +52,7 @@
 {% endif %}
 <button class="op-button" type="submit">{{submit}}</button></form></section>
 {% endfor %}
-{% if refund_provider_unavailable %}<p>{{ locale.text("refund-provider-unavailable") }}</p>{% endif %}{% if reconciliation %}
+{% if let Some(notice) = refund_notice %}<p>{{ locale.text(notice) }}</p>{% endif %}{% if reconciliation %}
 <nav>
   <a href="/admin/commerce/reconcile?lang={{ lang }}">{{ locale.text("reconcile") }}</a>
   <a href="/admin/commerce/reconciliation">{{ locale.text("reconciliation-title") }}</a>

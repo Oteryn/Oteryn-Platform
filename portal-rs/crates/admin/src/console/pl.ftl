@@ -699,6 +699,7 @@ host-step-up-code = Kod z aplikacji uwierzytelniającej
 host-step-up-confirm = Potwierdź tożsamość
 host-history = Historia poleceń
 host-history-empty = Brak poleceń.
+host-history-node = Węzeł
 host-history-time = Zlecono
 host-history-action = Działanie
 host-history-requester = Zlecający

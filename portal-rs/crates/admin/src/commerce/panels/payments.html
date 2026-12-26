@@ -27,6 +27,13 @@
 <button class="op-button">{{ chrome.text("commerce-search") }}</button>
 </form>
 {% if refunds %}<a href="/admin/commerce">{{ chrome.text("commerce-payment-actions") }}</a>{% endif %}
+{% if !history.is_empty() %}
+<section><h2>{{ locale.text("account-payment-history") }}</h2>
+<ul>{% for entry in history %}<li>{{ entry.recorded_at }} UTC · {% if entry.reviewed %}{{ locale.text("account-payment-reviewed") }}{% else %}{{ locale.text("reason-refund-requested") }}{% endif %}
+{% if entry.checkout %}{{ locale.text("checkout-review-order-id") }}{% else %}{{ chrome.text("commerce-payment-id") }}{% endif %}
+<a href="?lang={{ chrome.lang }}&amp;{% if entry.checkout %}order{% else %}id{% endif %}={{ entry.subject }}">{{ entry.subject }}</a> · {{ locale.text("request") }} {{ entry.id }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
 {% for row in rows %}
 {% match row %}
 {% when ReviewRow::Payment with (p) %}

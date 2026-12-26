@@ -233,6 +233,29 @@ async fn page(
     response
 }
 
+pub fn settings_links(
+    lang: &str,
+    eligibility: &Option<(String, bool, bool)>,
+    delivery: impl FnOnce() -> bool,
+) -> Vec<(String, String)> {
+    let mut links = Vec::new();
+    let mut add = |path: &str, key: &str| {
+        links.push((format!("/{lang}/{path}"), oteryn_ui::text(lang, key)));
+    };
+    if std::env::var("OTERYN_SECURITY_WIZARD_ENABLED").as_deref() == Ok("true") {
+        add("account/security/wizard", "shell-account-wizard");
+    }
+    if let Some((status, verified, _)) = eligibility {
+        if !verified && delivery() {
+            add("verify-email/resend", "verify-resend");
+        }
+        if status == "active" && *verified && crate::recovery_key::Enabled::for_browser(None).0 {
+            add("account/recovery-key", "shell-account-recovery-key");
+        }
+    }
+    links
+}
+
 fn render(
     lang: &str,
     assessment: &Assessment,
@@ -273,6 +296,12 @@ fn render(
         assessment.completed,
         text("explanation")?
     );
+    let mounted = |section: &str| {
+        chrome
+            .as_ref()
+            .filter(|c| c.signed_in())
+            .and_then(|c| c.entries.iter().find(|link| link.section == section))
+    };
     for (id, state) in ["email", "mfa", "key", "backup"]
         .into_iter()
         .zip(assessment.steps)
@@ -282,14 +311,31 @@ fn render(
             Evidence::Missing => "missing",
             Evidence::Unknown => "unknown",
         };
-        if id == "key" && recovery_key_available {
+        let path = match id {
+            "email"
+                if state == Evidence::Missing
+                    && chrome.as_ref().is_some_and(|c| c.registration_mounted) =>
+            {
+                Some("verify-email/resend")
+            }
+            "mfa" if mounted("account-mfa").is_some() => Some("mfa"),
+            "backup" if mounted("account-email-change").is_some() => Some("account/security/email"),
+            "key" if recovery_key_available => Some("account/recovery-key"),
+            _ => None,
+        };
+        let mut label = text(id)?;
+        if let Some(path) = path {
+            label = format!("<a href=\"/{lang}/{path}\">{label}</a>");
+        }
+        html.push_str(&format!("<li>{label}: {}</li>", text(status)?));
+    }
+    for section in ["account-passkeys", "account-devices"] {
+        if let Some(link) = mounted(section) {
             html.push_str(&format!(
-                "<li><a href=\"/{lang}/account/recovery-key\">{}</a>: {}</li>",
-                text(id)?,
-                text(status)?
+                "<li><a href=\"{}\">{}</a></li>",
+                escape(&link.url),
+                escape(&link.label)
             ));
-        } else {
-            html.push_str(&format!("<li>{}: {}</li>", text(id)?, text(status)?));
         }
     }
     let date = assessment

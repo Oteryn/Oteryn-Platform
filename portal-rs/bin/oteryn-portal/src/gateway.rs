@@ -10,7 +10,7 @@ use std::{
 const RELEASE_PATH: &str = "/release/health";
 const RELEASE_BUDGET: Duration = Duration::from_secs(2);
 
-fn release_address() -> io::Result<SocketAddrV4> {
+pub(crate) fn release_address() -> io::Result<SocketAddrV4> {
     let port = match std::env::var("GATEWAY_RELEASE_PORT") {
         Err(std::env::VarError::NotPresent) => 8082,
         Ok(raw) => raw
@@ -79,9 +79,79 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         native_protocol3_enabled = config.protocol3,
         "gateway serving"
     );
+    let (stop, receiver) = tokio::sync::watch::channel(());
+    let listeners = async {
+        tokio::try_join!(
+            oteryn_gateway::serve_until(listener, app, crate::drain::stopped(receiver.clone())),
+            oteryn_gateway::serve_until(release_listener, release, crate::drain::stopped(receiver)),
+        )
+    };
+    tokio::pin!(listeners);
     tokio::select! {
-        result = oteryn_gateway::serve_until(listener, app, shutdown) => result?,
-        result = axum::serve(release_listener, release) => result?,
+        result = &mut listeners => { result?; }
+        () = shutdown => {
+            drop(stop);
+            listeners.await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn gateway_role_stops_both_ports_on_container_signals()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::net::{TcpListener, TcpStream};
+    const CHILD: &str = "PORTAL_TEST_GATEWAY_DRAIN";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(
+            crate::check_config::command(&["gateway".into()]),
+            std::process::ExitCode::SUCCESS
+        );
+        return run().await;
+    }
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), b"synthetic-test-credential")?;
+    for signal in [Signal::TERM, Signal::INT] {
+        let public = TcpListener::bind("127.0.0.1:0")?;
+        let private = TcpListener::bind("127.0.0.1:0")?;
+        let addresses = [public.local_addr()?, private.local_addr()?];
+        drop((public, private));
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .env_clear()
+            .args([
+                "--exact",
+                "gateway::gateway_role_stops_both_ports_on_container_signals",
+            ])
+            .env(CHILD, "1")
+            .env("GATEWAY_LISTEN_ADDR", addresses[0].to_string())
+            .env("GATEWAY_RELEASE_PORT", addresses[1].port().to_string())
+            .env("OTERYN_PLATFORM_BASE_URL", "http://127.0.0.1:1")
+            .env("OTERYN_PLATFORM_SERVICE_TOKEN_FILE", file.path())
+            .spawn()?;
+        let result = tokio::time::timeout(Duration::from_secs(8), async {
+            while !addresses.iter().all(|a| TcpStream::connect(a).is_ok()) {
+                if child.try_wait()?.is_some() {
+                    return Err(io::Error::other("gateway exited before binding"));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            kill_process(Pid::from_child(&child), signal)?;
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok::<_, io::Error>(status.success());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if !matches!(result, Ok(Ok(true))) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("gateway did not drain".into());
+        }
+        assert!(addresses.iter().all(|a| TcpStream::connect(a).is_err()));
     }
     Ok(())
 }

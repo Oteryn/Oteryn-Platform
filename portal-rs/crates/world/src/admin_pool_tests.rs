@@ -622,6 +622,19 @@ async fn postgres_showing_a_kind_keeps_refusals_and_unpublishable_records_hidden
     )
     .execute(&db.pool)
     .await?;
+    // A BEFORE trigger sees attempts even when ON CONFLICT skips the insert.
+    sqlx::raw_sql(
+        "CREATE TABLE visibility_attempts (key text);
+         CREATE FUNCTION track_visibility_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO visibility_attempts VALUES (NEW.key);
+             RETURN NEW;
+         END; $$;
+         CREATE TRIGGER track_visibility BEFORE INSERT ON world_visibility
+         FOR EACH ROW EXECUTE FUNCTION track_visibility_attempt();",
+    )
+    .execute(&db.pool)
+    .await?;
     let panel = |enabled| Panel {
         pool: db.pool.clone(),
         auth: Arc::new(Authorizer::new(db.pool.clone(), Active)),
@@ -690,6 +703,11 @@ async fn postgres_showing_a_kind_keeps_refusals_and_unpublishable_records_hidden
         mutate(&panel(true), db.actor, request(version, Some("creatures"))).await,
         Ok(())
     );
+    let attempts: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM visibility_attempts ORDER BY key")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(attempts, ["bat", "rat"]);
     let after: Vec<(String, String, bool)> = sqlx::query_as(decisions).fetch_all(&db.pool).await?;
     assert_eq!(
         after,

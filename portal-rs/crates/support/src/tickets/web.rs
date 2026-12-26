@@ -364,6 +364,7 @@ struct Page {
     subject: String,
     draft_body: String,
     selected_category: String,
+    bug_fields: Vec<(&'static str, String)>,
     status: String,
     version: i64,
     id: Uuid,
@@ -430,6 +431,7 @@ impl Page {
             subject: String::new(),
             draft_body: String::new(),
             selected_category: String::new(),
+            bug_fields: Vec::new(),
             status: String::new(),
             version: 0,
             id: Uuid::nil(),
@@ -499,7 +501,12 @@ async fn index(
     }
     page.response()
 }
+#[derive(Deserialize)]
+struct Entry {
+    entry: Option<String>,
+}
 async fn new_ticket(
+    Query(entry): Query<Entry>,
     State(t): State<Tickets>,
     Path(language): Path<String>,
     Extension(session): Extension<BrowserSession>,
@@ -507,13 +514,23 @@ async fn new_ticket(
     if let Err(e) = lang(&language) {
         return e.into_response();
     }
+    if session.account_id().await.is_none() && oteryn_identity::login::enabled() {
+        return axum::response::Redirect::to(&format!("/{language}/login")).into_response();
+    }
     if let Err(e) = account(&t, &session, None).await {
         return e.into_response();
     }
     let mut page = Page::new(&language, false);
     page.creating = true;
+    if entry.entry.as_deref() == Some("bug") {
+        page.selected_category = "technical".into();
+        page.bug_fields = ["steps", "expected", "actual"]
+            .map(|k| (k, text::text(&language, k)))
+            .to_vec();
+    }
     match session.get(DRAFT).await {
         Ok(Some(Some(draft))) => {
+            page.bug_fields.clear();
             page.error = true;
             page.request_key = draft.request_key;
             page.subject = draft.subject;
@@ -649,7 +666,30 @@ struct Create {
     request_key: Uuid,
     category: String,
     subject: String,
+    #[serde(default)]
     body: String,
+    steps: Option<String>,
+    expected: Option<String>,
+    actual: Option<String>,
+}
+impl Create {
+    fn merge_bug_fields(&mut self, lang: &str) -> bool {
+        match (self.steps.take(), self.expected.take(), self.actual.take()) {
+            (None, None, None) => true,
+            (Some(steps), Some(expected), Some(actual))
+                if self.body.is_empty()
+                    && [&steps, &expected, &actual]
+                        .iter()
+                        .all(|s| valid_text(s, 2500)) =>
+            {
+                self.body = [("steps", steps), ("expected", expected), ("actual", actual)]
+                    .map(|(k, v)| format!("{}\n{}", text::text(lang, k), v.trim()))
+                    .join("\n\n");
+                true
+            }
+            _ => false,
+        }
+    }
 }
 async fn create(
     State(t): State<Tickets>,
@@ -665,12 +705,15 @@ async fn create(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let form = match form {
+    let mut form = match form {
         Ok(Form(form)) => form,
         Err(_) => return fail(Error::Invalid, &language),
     };
     if let Err(e) = limited(&t, NamedPolicy::SupportTicketCreate, account, peer).await {
         return limiter_response(e, &language);
+    }
+    if !form.merge_bug_fields(&language) {
+        return fail(Error::Invalid, &language);
     }
     match t
         .create_with_session(
@@ -858,6 +901,32 @@ async fn mutate(
     }
 }
 
+#[test]
+fn bug_details_use_the_ticket_message_in_both_languages() {
+    for lang in ["en", "pl"] {
+        let mut form = Create {
+            request_key: Uuid::now_v7(),
+            category: "technical".into(),
+            subject: "Window".into(),
+            body: String::new(),
+            steps: Some("Open".into()),
+            expected: Some("Window".into()),
+            actual: Some("Blank".into()),
+        };
+        assert!(form.merge_bug_fields(lang));
+        for (key, value) in [
+            ("steps", "Open"),
+            ("expected", "Window"),
+            ("actual", "Blank"),
+        ] {
+            let label = text::text(lang, key);
+            assert!(!label.is_empty());
+            assert!(form.body.contains(&format!("{label}\n{value}")));
+        }
+        form.steps = Some("extra".into());
+        assert!(!form.merge_bug_fields(lang));
+    }
+}
 #[cfg(test)]
 pub(super) fn test_render(language: &str) -> std::result::Result<String, askama::Error> {
     let mut page = Page::new(language, false);

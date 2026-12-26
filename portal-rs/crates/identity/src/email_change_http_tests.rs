@@ -1298,6 +1298,9 @@ async fn postgres_owner_cancels_confirmed_pending_change_with_csrf_and_fresh_pro
     let owner = html(app.clone().oneshot(req("GET", page, &cookie, "")?).await?).await?;
     assert!(owner.contains("blocked@example.invalid"));
     assert!(owner.contains("Confirmed. Waiting for the change to take effect."));
+    let deadline: String = sqlx::query_scalar("SELECT to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') FROM account_email_changes WHERE id=$1")
+        .bind(change).fetch_one(&db.pool).await?;
+    assert!(owner.contains(&format!("Deadline: {deadline} UTC")));
     assert!(owner.contains("Cancel this change"));
     let staff = html(
         app.clone()
@@ -1415,7 +1418,8 @@ async fn postgres_owner_removes_expired_backup_and_invalidates_pending_backup_li
     let path = "/pl/account/security/email/manage";
     let response = app.clone().oneshot(req("GET", page, &cookie, "")?).await?;
     let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
-    assert!(html.contains("verified@example.invalid"));
+    assert!(html.contains("v•••@example.invalid"));
+    assert!(!html.contains("verified@example.invalid"));
     assert!(html.contains("Usuń zapasowy adres e-mail"));
     let version: String = sqlx::query_scalar(
         "SELECT extract(epoch FROM verified_at)::text FROM account_backup_emails WHERE account_id=$1",
@@ -1447,6 +1451,7 @@ async fn postgres_owner_removes_expired_backup_and_invalidates_pending_backup_li
     let response = app.clone().oneshot(req("GET", page, &cookie, "")?).await?;
     let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
     assert!(html.contains("Zapasowy adres e-mail został usunięty."));
+    assert!(!html.contains("v•••@example.invalid"));
     assert!(!html.contains("verified@example.invalid"));
     let response = app
         .oneshot(req(
@@ -1761,4 +1766,11 @@ async fn postgres_closed_connection_does_not_lose_a_counted_email_cancellation()
     assert!(cancelled);
     pool.close().await;
     db.close().await
+}
+
+#[test]
+fn backup_address_masks_short_and_multibyte_names() {
+    assert_eq!(masked_address("x@example.org"), "•••@example.org");
+    assert_eq!(masked_address("żaba@example.org"), "ż•••@example.org");
+    assert_eq!(masked_address("invalid"), "•••");
 }

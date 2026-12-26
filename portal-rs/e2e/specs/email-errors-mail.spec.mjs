@@ -18,8 +18,8 @@ const copy = {
     ['New device', 'Device login:'],
   ],
   password: [
-    ['Zmieniono hasło', 'Hasło Twojego konta zostało zmienione. Zakończono wszystkie inne logowania, a Twoje klucze dostępu i klucz odzyskiwania zostały unieważnione. Zaloguj się i utwórz nowy klucz odzyskiwania w ustawieniach bezpieczeństwa. Jeśli ta zmiana nie pochodzi od Ciebie, zresetuj hasło i skontaktuj się z pomocą.'],
-    ['Password changed', 'Your account password has been changed. All other sign-ins were ended, and your passkeys and account recovery key were revoked. Sign in and set up a new recovery key in your security settings. If you did not make this change, reset your password and contact support.'],
+    ['Zmieniono hasło', 'Hasło Twojego konta zostało zmienione. Zakończono wszystkie inne logowania. Po zmianie hasła na koncie lub użyciu klucza odzyskiwania Twoje klucze dostępu i klucz odzyskiwania zostały unieważnione. Po zmianie hasła przez e-mail klucze dostępu usunięto, ale klucz odzyskiwania może nadal działać. Sprawdź ustawienia bezpieczeństwa i w razie potrzeby utwórz nowy klucz. Jeśli ta zmiana nie pochodzi od Ciebie, zresetuj hasło i skontaktuj się z pomocą.'],
+    ['Password changed', 'Your account password has been changed. All other sign-ins were ended. If you changed your password while signed in or used a recovery key, your passkeys and account recovery key were revoked. After an email reset, your passkeys were removed but your recovery key may still work. Check your security settings and set up a new key if needed. If you did not make this change, reset your password and contact support.'],
   ],
   confirm: [
     ['Bezpieczeństwo adresu e-mail', 'Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.'],

@@ -306,7 +306,10 @@ impl Backend for StaffSupport {
         self.available(command.area())?;
         let mut atlas_report = false;
         let owner: Uuid = match command {
-            Command::Reply { .. } | Command::TicketStatus { .. } | Command::AssignTicket { .. } => {
+            Command::Reply { .. }
+            | Command::TicketStatus { .. }
+            | Command::TicketPriority { .. }
+            | Command::AssignTicket { .. } => {
                 sqlx::query_scalar("SELECT account_id FROM tickets WHERE id=$1")
                     .bind(id)
                     .fetch_optional(&mut **tx)
@@ -355,9 +358,10 @@ impl Backend for StaffSupport {
             oteryn_admin::web::PortalIdentity::configured(self.pool.clone()),
         );
         let resource_query = match command {
-            Command::Reply { .. } | Command::TicketStatus { .. } | Command::AssignTicket { .. } => {
-                "SELECT id FROM tickets WHERE id=$1 FOR UPDATE"
-            }
+            Command::Reply { .. }
+            | Command::TicketStatus { .. }
+            | Command::TicketPriority { .. }
+            | Command::AssignTicket { .. } => "SELECT id FROM tickets WHERE id=$1 FOR UPDATE",
             Command::Moderate { .. } if atlas_report => {
                 "SELECT id FROM atlas_map_reports WHERE id=$1 FOR UPDATE"
             }
@@ -460,9 +464,16 @@ impl Backend for StaffSupport {
         filter: &TicketFilter,
     ) -> std::result::Result<Vec<Record>, StaffError> {
         self.available(area)?;
+        if !filter.valid() {
+            return Err(StaffError::Invalid);
+        }
         let query = match area {
             Area::Tickets => {
-                "SELECT id,lock_version,subject,status,NULL::text FROM tickets WHERE ($2 = '' OR status=$2) AND ($3 = '' OR category=$3) ORDER BY last_message_at DESC,id DESC LIMIT 30 OFFSET $1"
+                "SELECT id,lock_version,subject,status,NULL::text FROM tickets WHERE ($2 = '' OR status=$2) AND ($3 = '' OR category=$3)
+                 AND ($4='' OR priority=$4) AND ($5='' OR ($5='unassigned' AND assigned_to IS NULL) OR assigned_to=$8)
+                 AND created_at <= now()-make_interval(days => $6)
+                 AND ($7='' OR id::text=lower($7) OR account_id::text=lower($7) OR strpos(lower(subject),lower($7))>0 OR EXISTS (SELECT FROM accounts a WHERE a.id=tickets.account_id AND lower(a.email::text)=lower($7)))
+                 ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,staff_wait_since ASC NULLS LAST,created_at,id LIMIT 30 OFFSET $1"
             }
             Area::Reports => {
                 "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
@@ -483,7 +494,14 @@ impl Backend for StaffSupport {
             sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(i64::from(page.saturating_sub(1)) * 30);
         let rows_query = match area {
             Area::Reports => rows_query.bind(self.reports_enabled),
-            Area::Tickets => rows_query.bind(&filter.status).bind(&filter.category),
+            Area::Tickets => rows_query
+                .bind(&filter.status)
+                .bind(&filter.category)
+                .bind(&filter.priority)
+                .bind(&filter.assignee)
+                .bind(filter.age.parse::<i32>().unwrap_or_default())
+                .bind(filter.q.trim())
+                .bind(filter.assignee.parse::<Uuid>().ok()),
             Area::Enforcement => rows_query,
         };
         let rows: Vec<(Uuid, i64, String, String, Option<String>)> = rows_query
@@ -514,26 +532,31 @@ impl Backend for StaffSupport {
         self.available(area)?;
         let query = match area {
             Area::Tickets => {
-                "SELECT assigned_to,NULL::uuid,false FROM tickets WHERE id=$1 AND lock_version=$2"
+                "SELECT assigned_to,NULL::uuid,false,priority FROM tickets WHERE id=$1 AND lock_version=$2"
             }
             Area::Reports => {
-                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id,p.registered_sanction_id),p.verified_target_account_id,q.report_type='player'
+                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id,p.registered_sanction_id),p.verified_target_account_id,q.report_type='player',NULL::text
                  FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
                  WHERE q.id=$1 AND q.lock_version=$2"
             }
             Area::Enforcement => return Ok(Details::default()),
         };
-        let (reference, verified_target, player_report): (Option<Uuid>, Option<Uuid>, bool) =
-            sqlx::query_as(query)
-                .bind(record.id)
-                .bind(record.version)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|_| StaffError::Unavailable)?
-                .ok_or(StaffError::Conflict)?;
+        let (reference, verified_target, player_report, priority): (
+            Option<Uuid>,
+            Option<Uuid>,
+            bool,
+            Option<String>,
+        ) = sqlx::query_as(query)
+            .bind(record.id)
+            .bind(record.version)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| StaffError::Unavailable)?
+            .ok_or(StaffError::Conflict)?;
         Ok(match area {
             Area::Tickets => Details {
                 assigned_to: reference,
+                priority,
                 ..Details::default()
             },
             _ => Details {
@@ -584,6 +607,36 @@ impl Backend for StaffSupport {
         self.available(command.area())?;
         let notifications = self.notifications.as_deref();
         match command {
+            Command::TicketPriority { priority } => {
+                let (before, status, current): (String, String, i64) = sqlx::query_as(
+                    "SELECT priority,status,lock_version FROM tickets WHERE id=$1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?
+                .ok_or(StaffError::NotFound)?;
+                if current != version {
+                    return Err(StaffError::StaleTicketVersion);
+                }
+                command.transition(&status)?;
+                if &before == priority {
+                    return Err(StaffError::Conflict);
+                }
+                let next: i64 = sqlx::query_scalar(
+                    "UPDATE tickets SET priority=$2,lock_version=lock_version+1,updated_at=clock_timestamp()
+                     WHERE id=$1 RETURNING lock_version",
+                )
+                .bind(id)
+                .bind(priority)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+                Ok((
+                    serde_json::json!({"lock_version":version,"priority":before}),
+                    serde_json::json!({"lock_version":next,"priority":priority}),
+                ))
+            }
             Command::AssignTicket { assignee } => {
                 let (status, current, before): (String, i64, Option<Uuid>) = sqlx::query_as(
                     "SELECT status,lock_version,assigned_to FROM tickets WHERE id=$1 FOR UPDATE",

@@ -22,10 +22,15 @@
 <article class="op-panel status-card" id="maintenance-{{ window.id }}">
   <h3>{% call scope(window.world, "all-worlds") %}{% endcall %}</h3>
   <p class="status-meta">
-    {% if window.active %}{{ labels.get("maintenance-active") }}{% else %}{{ labels.get("maintenance-scheduled") }}{% endif %}
+    {% if window.cancelled %}{{ labels.get("maintenance-cancelled") }}{% else if window.active %}{{ labels.get("maintenance-active") }}{% else %}{{ labels.get("maintenance-scheduled") }}{% endif %}
     · {% call time(window.starts_at) %}{% endcall %} – {% call time(window.ends_at) %}{% endcall %}
   </p>
-  <p class="status-message">{{ window.message }}</p>
+  {% if !window.cancelled %}<p class="status-message">{{ window.message }}</p>{% endif %}
+  {% if !window.previous_starts.is_empty() %}
+  <details><summary>{{ labels.get("maintenance-rescheduled") }}</summary><ul>
+    {% for (start, end) in window.history() %}<li>{{ labels.get("previous-window") }} · {% call time(start) %}{% endcall %} – {% call time(end) %}{% endcall %}</li>{% endfor %}
+  </ul></details>
+  {% endif %}
 </article>
 {% endmacro %}
 {% macro incident_row(incident, history) %}

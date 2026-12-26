@@ -512,3 +512,74 @@ async fn audit02_password_history_includes_reset_and_recovery()
     );
     db.close().await
 }
+
+#[test]
+fn wizard_actions_follow_mounted_sections() -> Result<(), StatusCode> {
+    use oteryn_ui::{Account, Group, Registry};
+    let assessment = assess(None, Facts::default(), OffsetDateTime::now_utc())?;
+    for lang in ["pl", "en"] {
+        for enabled in [true, false] {
+            let mut registry = Registry::default();
+            registry.registration = enabled;
+            for (section, path, key) in [
+                ("account-mfa", "mfa", "shell-account-mfa"),
+                (
+                    "account-email-change",
+                    "account/security/email",
+                    "shell-account-email-change",
+                ),
+                (
+                    "account-devices",
+                    "account/devices",
+                    "shell-account-devices",
+                ),
+                (
+                    "account-passkeys",
+                    "account/passkeys/manage",
+                    "shell-account-passkeys",
+                ),
+            ] {
+                registry.section(enabled, section, key, path, Group::Account, false);
+            }
+            let chrome = registry.chrome(
+                lang,
+                "/account",
+                Account::SignedIn {
+                    csrf: String::new(),
+                    passkeys_eligible: true,
+                },
+            );
+            let html = render(lang, &assessment, Some(chrome), enabled, enabled)?;
+            let steps = html
+                .split("<h1>")
+                .nth(1)
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            for path in [
+                "verify-email/resend",
+                "mfa",
+                "account/security/email",
+                "account/recovery-key",
+                "account/devices",
+                "account/passkeys/manage",
+            ] {
+                assert_eq!(
+                    steps.contains(&format!("href=\"/{lang}/{path}\"")),
+                    enabled,
+                    "{path}"
+                );
+            }
+            let actions = settings_links(
+                lang,
+                &Some(("pending_verification".into(), false, false)),
+                || enabled,
+            );
+            assert_eq!(
+                actions
+                    .iter()
+                    .any(|(url, _)| url.ends_with("/verify-email/resend")),
+                enabled
+            );
+        }
+    }
+    Ok(())
+}

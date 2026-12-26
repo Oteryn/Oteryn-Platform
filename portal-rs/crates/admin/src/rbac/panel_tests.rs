@@ -1748,7 +1748,13 @@ async fn panel_protected_revoke_requires_independent_live_approval() -> TestResu
     .bind(role)
     .fetch_one(&db.pool)
     .await?;
-    for decision in ["expire", "decline-revoke", "reassigned", "approve-revoke"] {
+    for decision in [
+        "expire",
+        "decline-revoke",
+        "withdraw-revoke",
+        "reassigned",
+        "approve-revoke",
+    ] {
         assert_eq!(
             post_role(
                 requester_app.clone(),
@@ -1830,6 +1836,24 @@ async fn panel_protected_revoke_requires_independent_live_approval() -> TestResu
                 .bind(id)
                 .execute(&db.pool)
                 .await?;
+        } else if decision == "withdraw-revoke" {
+            let body = format!(
+                "action=withdraw-revoke&grant_request={id}&version=1&reason=no_longer_needed"
+            );
+            assert_eq!(
+                post_role(
+                    approver_app.clone(),
+                    &second_cookie,
+                    &second_csrf,
+                    body.clone()
+                )
+                .await?,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                post_role(requester_app.clone(), &cookie, &csrf, body).await?,
+                StatusCode::SEE_OTHER
+            );
         } else if decision == "reassigned" {
             // The target loses the role and receives it again while the request is
             // pending; approving the old request must not remove the new assignment.
@@ -2027,6 +2051,115 @@ async fn panel_privileged_grant_stays_within_requester_and_approver() -> TestRes
         .await?;
     assert_eq!(owners, 0);
     Ok(())
+}
+
+#[tokio::test]
+async fn panel_role_request_decisions_are_final() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(5).await?;
+    let requester = db.actor.account;
+    let approver = Uuid::now_v7();
+    let target = Uuid::now_v7();
+    for account in [requester, approver, target] {
+        insert_account(&db, account, "active").await?;
+    }
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+        .fetch_one(&db.pool)
+        .await?;
+    let assign = "INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)";
+    sqlx::query(assign)
+        .bind(approver)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let enabled =
+        |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let requester_app = enabled(requester);
+    let approver_app = enabled(approver);
+    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
+    let (second_cookie, second_csrf, _) = role_page(&db, approver_app.clone(), approver).await?;
+    confirm_password(&db, requester).await?;
+    confirm_password(&db, approver).await?;
+    for action in ["decline-grant", "withdraw-grant"] {
+        assert_eq!(
+            post_role(
+                requester_app.clone(),
+                &cookie,
+                &csrf,
+                format!("action=request-grant&account={target}&role={role}&reason=role_assignment")
+            )
+            .await?,
+            StatusCode::SEE_OTHER
+        );
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM privileged_role_grants WHERE requester=$1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(requester)
+        .fetch_one(&db.pool)
+        .await?;
+        let body = |reason| format!("action={action}&grant_request={id}&version=1&reason={reason}");
+        let (right, wrong) = if action == "withdraw-grant" {
+            (
+                (&requester_app, &cookie, &csrf),
+                (&approver_app, &second_cookie, &second_csrf),
+            )
+        } else {
+            (
+                (&approver_app, &second_cookie, &second_csrf),
+                (&requester_app, &cookie, &csrf),
+            )
+        };
+        assert_eq!(
+            post_role(wrong.0.clone(), wrong.1, wrong.2, body("incorrect_request")).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_role(right.0.clone(), right.1, right.2, body("unknown")).await?,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let decide = || post_role(right.0.clone(), right.1, right.2, body("incorrect_request"));
+        let (first, second) = tokio::join!(decide(), decide());
+        let outcomes = [first?, second?];
+        assert!(outcomes.contains(&StatusCode::SEE_OTHER));
+        assert!(outcomes.contains(&StatusCode::FORBIDDEN));
+        assert_eq!(
+            post_role(
+                approver_app.clone(),
+                &second_cookie,
+                &second_csrf,
+                format!("action=approve-grant&grant_request={id}&version=1&reason=role_assignment")
+            )
+            .await?,
+            StatusCode::FORBIDDEN
+        );
+        let rows = super::privileged_grants::requests(&db.pool, None, 25, true).await?;
+        let row = rows
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or("missing decision")?;
+        assert_eq!(row.decision_reason.as_deref(), Some("incorrect_request"));
+        assert_eq!(
+            row.decision_actor,
+            Some(if action == "withdraw-grant" {
+                requester
+            } else {
+                approver
+            })
+        );
+    }
+    let response = requester_app
+        .oneshot(
+            Request::get("/admin/roles?lang=en")
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(history.contains("Rejected") && history.contains("Withdrawn"));
+    assert!(history.contains("Request entered by mistake"));
+    db.close().await
 }
 
 #[tokio::test]

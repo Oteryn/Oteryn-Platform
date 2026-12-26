@@ -130,6 +130,7 @@ pub(crate) async fn page<B: Backend>(
         _ => super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?,
     };
     let mut page = Page::new(lang, "approvals");
+    page.navigation(&state, actor).await;
     page.show_approvals();
     if matches!(uri.path(), EN_PATH | PL_PATH) {
         page.language_paths = Some((PL_PATH, EN_PATH));

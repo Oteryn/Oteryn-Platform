@@ -25,13 +25,19 @@ use std::net::SocketAddr;
 const FLASH_KEY: &str = "sessions_inactive";
 const FLASH: SessionKey<bool> = SessionKey::new(FLASH_KEY);
 pub fn configured(app: Router, pool: PgPool) -> Router {
-    if !std::env::var("OTERYN_ACCOUNT_SESSIONS").is_ok_and(|v| v == "true") {
-        return app;
-    }
+    let sections = oteryn_identity::navigation::device_sections();
     let mut layer = SessionLayer::new(pool.clone());
     layer.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
+    let app = if sections != (false, false, false) {
+        app.merge(devices_router(pool.clone(), layer.clone(), sections))
+    } else {
+        app
+    };
+    if !sections.0 {
+        return app;
+    }
     app.merge(router_with_login(
         pool.clone(),
         layer,
@@ -39,6 +45,106 @@ pub fn configured(app: Router, pool: PgPool) -> Router {
     ))
     .layer(axum::middleware::from_fn_with_state(pool, observe_login))
 }
+type DeviceSections = (bool, bool, bool);
+
+fn devices_router(pool: PgPool, layer: SessionLayer, sections: DeviceSections) -> Router {
+    let mut routes = Router::new();
+    for prefix in ["", "/pl", "/en"] {
+        routes = routes.route(
+            &format!("{prefix}/account/devices"),
+            oteryn_web::html::get(devices),
+        );
+    }
+    let routes = routes
+        .route_layer(axum::middleware::from_fn_with_state(
+            layer,
+            session::middleware,
+        ))
+        .layer(Extension(sections))
+        .with_state(pool);
+    oteryn_web::ratelimit::finish_routes(routes)
+}
+
+#[derive(Template)]
+#[template(
+    path = "account/devices.html",
+    config = "../../templates/account/mfa/askama.toml"
+)]
+struct Devices {
+    pl: bool,
+    lang: &'static str,
+    sessions: Option<Vec<oteryn_identity::sessions::ActiveSession>>,
+    browsers: Option<Vec<oteryn_identity::mfa::RememberedBrowser>>,
+    game: Option<Vec<oteryn_identity::native_devices::Device>>,
+}
+
+async fn devices(
+    State(pool): State<PgPool>,
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+    Extension(sections): Extension<DeviceSections>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    if session.account_id().await.is_none() {
+        return Ok(
+            LoginAvailable(oteryn_identity::login::enabled()).signed_out(language, Method::GET)
+        );
+    }
+    let owner = actor(&session, &headers).await?;
+    let sessions = if sections.0 {
+        Some(
+            Sessions { pool: pool.clone() }
+                .list(&owner)
+                .await
+                .map_err(|_| StatusCode::FORBIDDEN)?
+                .0,
+        )
+    } else {
+        None
+    };
+    let browsers = if sections.1 {
+        match session
+            .get(crate::mfa_http::GRANT)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        {
+            Some(grant) => oteryn_identity::mfa::Mfa::remembered_browsers(
+                &pool,
+                owner.account,
+                &grant,
+                crate::mfa_http::device_cookie(&headers).as_deref(),
+            )
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let game = if sections.2 {
+        Some(
+            oteryn_identity::native_devices::list(&pool, owner.account, None)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .0,
+        )
+    } else {
+        None
+    };
+    let mut response = oteryn_web::render(&Devices {
+        pl: language == Language::Pl,
+        lang: language.code(),
+        sessions,
+        browsers,
+        game,
+    });
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
 #[cfg(test)]
 fn router(pool: PgPool, layer: SessionLayer) -> Router {
     router_with_login(pool, layer, true)
@@ -420,9 +526,10 @@ async fn observe_login(State(pool): State<PgPool>, request: Request, next: Next)
         return response;
     };
     let account = match signed_in_account(&pool, &hash).await {
-        Err(error) if oteryn_db::reconnected(&pool, &error).await => {
-            signed_in_account(&pool, &hash).await
-        }
+        Err(error) => match oteryn_db::reconnected(&pool, &error).await {
+            Some(mut connection) => signed_in_account(&mut *connection, &hash).await,
+            None => Err(error),
+        },
         account => account,
     };
     let result = match account {
@@ -454,7 +561,10 @@ async fn observe_login(State(pool): State<PgPool>, request: Request, next: Next)
     response
 }
 
-async fn signed_in_account(pool: &PgPool, hash: &[u8]) -> Result<Option<uuid::Uuid>, sqlx::Error> {
+async fn signed_in_account(
+    pool: impl sqlx::PgExecutor<'_>,
+    hash: &[u8],
+) -> Result<Option<uuid::Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT account_id FROM web_sessions WHERE id_hash=$1 AND account_id IS NOT NULL",
     )

@@ -39,6 +39,10 @@ fn translations_and_profile_segments() {
     }
     for lang in ["en", "pl"] {
         for key in [
+            "pending-email",
+            "new-sanction",
+            "support-reply",
+            "notices-unavailable",
             "verified-through",
             "profile-observed",
             "roster-empty",
@@ -182,6 +186,7 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     let body = axum::body::to_bytes(response.into_body(), 65536).await?;
     let html = String::from_utf8(body.to_vec())?;
     assert!(html.contains("Account overview"));
+    assert!(html.contains(&text("en", "notices-unavailable")));
     assert!(html.contains("href=\"/en/account/display\""));
     assert!(html.contains("href=\"#native-login\""));
     assert!(html.contains("data-state=\"unavailable\""));
@@ -1088,5 +1093,100 @@ async fn seed_creation(
     created["projection_revision"] = serde_json::json!("1");
     sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json,receipt_json,state) VALUES($1,$1,$2,'CreateCharacter',$3,'{}','',$4,'TERMINAL')")
         .bind(create).bind(create.to_string()).bind(id).bind(created.to_string()).execute(pool).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_owner_notices_follow_visibility_and_clearing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let admin = PgPool::connect(&url).await?;
+    let schema = format!("overview_notices_{}", Uuid::now_v7().simple());
+    oteryn_db::test_support::create_fixture_schema(&admin, &schema).await?;
+    let search = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let search = search.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+    let owner = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    for account in [owner, other] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$2,'test','active',now(),'en')")
+            .bind(account).bind(format!("{account}@example.test")).execute(&pool).await?;
+    }
+    sqlx::query("INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until)
+        SELECT id,'primary',email,'next@example.test',sha256(convert_to(email,'UTF8')),sha256(convert_to('revert-'||email,'UTF8')),false,now(),now()+interval '2 days',now()+interval '3 days' FROM accounts WHERE id=$1")
+        .bind(owner).execute(&pool).await?;
+    let ticket: Uuid = sqlx::query_scalar("INSERT INTO tickets(account_id,request_key,category,subject,unread_reply) VALUES($1,$2,'account','Private subject',true) RETURNING id")
+        .bind(owner).bind(Uuid::now_v7()).fetch_one(&pool).await?;
+    let sanction: Uuid = sqlx::query_scalar("INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,created_by)
+        VALUES($1,'warning','active','Private reason',now(),now()+interval '1 day',$2) RETURNING id")
+        .bind(owner).bind(other).fetch_one(&pool).await?;
+    for lang in ["en", "pl"] {
+        let notices = notices::load(&pool, owner, lang, true, true).await;
+        assert!(!notices.unavailable);
+        assert_eq!(notices.links.len(), 3);
+        for path in [
+            "account/security/email".to_owned(),
+            format!("support/tickets/{ticket}"),
+            format!("account/sanctions/{sanction}"),
+        ] {
+            assert!(
+                notices
+                    .links
+                    .iter()
+                    .any(|link| link.url == format!("/{lang}/{path}") && !link.label.is_empty())
+            );
+        }
+        let body = show(&pool, Some(owner), lang, true, Settings::default()).await;
+        assert_eq!(body.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(body.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(&format!("/{lang}/account/sanctions/{sanction}")));
+        assert!(!html.contains("Private reason") && !html.contains("Private subject"));
+    }
+    assert!(
+        notices::load(&pool, other, "en", true, true)
+            .await
+            .links
+            .is_empty()
+    );
+    assert_eq!(
+        notices::load(&pool, owner, "en", false, false)
+            .await
+            .links
+            .len(),
+        1
+    );
+    sqlx::query("UPDATE tickets SET unread_reply=false WHERE id=$1")
+        .bind(ticket)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE account_email_changes SET cancelled_at=now() WHERE account_id=$1")
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,acknowledged_at) VALUES($1,$2,now())").bind(sanction).bind(owner).execute(&pool).await?;
+    let cleared = notices::load(&pool, owner, "en", true, true).await;
+    assert!(cleared.links.is_empty() && !cleared.unavailable);
+    pool.close().await;
+    crate::test_support::drop_migrated_schema(&admin, &schema).await?;
+    admin.close().await;
     Ok(())
 }

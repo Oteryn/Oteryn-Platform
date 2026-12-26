@@ -10,6 +10,8 @@
 <body class="op-theme">
 <main class="op-stack op-panel" data-account-overview>
 <h1>{{ title }}</h1>
+{% for notice in notices.links %}<p><a href="{{ notice.url }}">{{ notice.label }}</a></p>{% endfor %}
+{% if notices.unavailable %}<p role="status">{{ self.notice_error() }}</p>{% endif %}
 <dl>{% for row in facts %}<dt>{{ row.0 }}</dt><dd>{{ row.1 }}</dd>{% endfor %}
 </dl>
 {% if let Some(label) = game_history %}<a href="/{{ lang }}/account/game-logins">{{ label }}</a>{% endif %}

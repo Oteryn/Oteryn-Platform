@@ -148,7 +148,9 @@ pub async fn tested_connection(pool: &PgPool) -> Result<PoolConnection<Postgres>
         }
         connection.close_on_drop();
     }
-    pool.acquire().await
+    let mut connection = pool.acquire().await?;
+    connection.ping().await?;
+    Ok(connection)
 }
 
 /// [`PgPool::begin`] on a [`tested_connection`]. The transaction owns the
@@ -171,17 +173,16 @@ pub fn connection_lost(error: &sqlx::Error) -> bool {
     }
 }
 
-/// Whether work that failed with `error` may run again: its connection was lost
-/// and the database answers now. The closed connections waiting in the pool are
-/// discarded first. A database that does not answer within [`RECONNECT_PROBE`]
-/// counts as down, so an outage delays the refusal by seconds, not by the pool's
-/// acquire timeout. Only for work that is safe to repeat after an unknown result.
-pub async fn reconnected(pool: &PgPool, error: &sqlx::Error) -> bool {
-    connection_lost(error)
-        && matches!(
-            tokio::time::timeout(RECONNECT_PROBE, tested_connection(pool)).await,
-            Ok(Ok(_))
-        )
+/// Return the connection that answered within the probe deadline. Repeat only
+/// work that is safe after an unknown result, using this same connection.
+pub async fn reconnected(pool: &PgPool, error: &sqlx::Error) -> Option<PoolConnection<Postgres>> {
+    if !connection_lost(error) {
+        return None;
+    }
+    tokio::time::timeout(RECONNECT_PROBE, tested_connection(pool))
+        .await
+        .ok()?
+        .ok()
 }
 
 /// How long [`reconnected`] waits for an answer.
@@ -710,9 +711,18 @@ mod tests {
         let Err(lost) = ping(&pool).await else {
             return Err("the closed connection answered".into());
         };
-        assert!(reconnected(&pool, &lost).await);
+        let mut live = reconnected(&pool, &lost)
+            .await
+            .ok_or("missing live connection")?;
+        assert!(pool.try_acquire().is_none());
+        sqlx::query("SELECT 1").execute(&mut *live).await?;
+        drop(live);
         ping(&pool).await?;
-        assert!(!reconnected(&pool, &sqlx::Error::RowNotFound).await);
+        assert!(
+            reconnected(&pool, &sqlx::Error::RowNotFound)
+                .await
+                .is_none()
+        );
         pool.close().await;
         Ok(())
     }
@@ -726,7 +736,7 @@ mod tests {
         let lost = sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into());
         assert!(pool.options().get_acquire_timeout() > 2 * RECONNECT_PROBE);
         let answered = tokio::time::timeout(2 * RECONNECT_PROBE, reconnected(&pool, &lost)).await?;
-        assert!(!answered);
+        assert!(answered.is_none());
         Ok(())
     }
 

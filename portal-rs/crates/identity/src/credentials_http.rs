@@ -371,6 +371,11 @@ async fn security_links(
     .fetch_optional(pool)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut links = oteryn_identity::security_wizard::settings_links(
+        lang.code(),
+        &eligibility,
+        crate::registration_delivery::ready,
+    );
     let passkeys_eligible = eligibility.is_some_and(|(status, verified, mfa_required)| {
         passkeys::account_eligible(&status, verified, mfa_required)
     });
@@ -378,7 +383,6 @@ async fn security_links(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let locale = lang.code();
-    let mut links = Vec::new();
     for item in navigation::overview_actions(locale, passkeys_eligible, pending_closure) {
         let label = match item.section.as_str() {
             "account-security" => text(lang, "password-title"),

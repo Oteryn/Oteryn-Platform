@@ -688,7 +688,7 @@ async fn a_command_is_signed_once_and_its_receipt_is_idempotent() -> TestResult 
         Err(Error::Conflict)
     ));
     assert!(store::pending(&db.pool, settings).await?.is_none());
-    let overview = store::overview(&db.pool, &settings.host_id).await?;
+    let overview = store::overview(&db.pool, &settings.host_id, &settings.node_id).await?;
     assert_eq!(
         overview.observed.map(|(state, _)| state).as_deref(),
         Some("running")
@@ -941,7 +941,7 @@ async fn an_unanswered_envelope_is_served_again_and_takes_a_late_receipt() -> Te
         store::pending(&db.pool, settings).await?.as_ref(),
         Some(&first)
     );
-    let overview = store::overview(&db.pool, &settings.host_id).await?;
+    let overview = store::overview(&db.pool, &settings.host_id, &settings.node_id).await?;
     assert!(overview.open);
     assert_eq!(
         overview.history.first().map(|row| row.state.as_str()),
@@ -1005,7 +1005,7 @@ async fn a_receipt_from_the_future_does_not_hide_the_reported_state() -> TestRes
         )?;
         store::receive(&db.pool, settings, body.as_bytes()).await?;
     }
-    let overview = store::overview(&db.pool, &settings.host_id).await?;
+    let overview = store::overview(&db.pool, &settings.host_id, &settings.node_id).await?;
     assert_eq!(
         overview.observed.map(|(state, _)| state).as_deref(),
         Some("running")
@@ -1033,7 +1033,7 @@ async fn a_receipt_from_the_future_does_not_hide_the_reported_state() -> TestRes
         .bind(i64::from(lead))
         .execute(&db.pool)
         .await?;
-        let overview = store::overview(&db.pool, &settings.host_id).await?;
+        let overview = store::overview(&db.pool, &settings.host_id, &settings.node_id).await?;
         assert_eq!(
             overview.observed.map(|(state, _)| state).as_deref(),
             Some(expected),
@@ -1185,7 +1185,7 @@ async fn one_refusal_restores_a_lost_sequence_and_never_lowers_it() -> TestResul
     assert_eq!(db.state_of(&envelope).await?, "final");
     assert_eq!(db.consumed().await?, 40);
     // A refusal does not hide the state the host reported before it.
-    let overview = store::overview(&db.pool, &settings.host_id).await?;
+    let overview = store::overview(&db.pool, &settings.host_id, &settings.node_id).await?;
     assert_eq!(
         overview.observed.map(|(state, _)| state).as_deref(),
         Some("running")
@@ -1424,5 +1424,43 @@ async fn the_page_refuses_staff_without_the_permission_and_an_unready_step_up() 
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(attempts, 0);
+    db.close().await
+}
+
+#[tokio::test]
+async fn observations_follow_node_and_sequence() -> TestResult {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let config = config_of(&settings_map()?);
+    let settings = ready(&config)?;
+    let admin = db.account(true).await?;
+    let mut recorded = None;
+    for state in [HostState::Stopped, HostState::Running] {
+        db.request(settings, admin, STATUS, None).await?;
+        let envelope = db.collect(settings).await?;
+        let body = receipt_at(
+            &envelope,
+            ReceiptStatus::Succeeded,
+            None,
+            SUPERVISOR_SEED,
+            state,
+            *recorded.get_or_insert(envelope.not_before),
+        )?;
+        store::receive(&db.pool, settings, body.as_bytes()).await?;
+    }
+    sqlx::query("UPDATE admin_host_lifecycle_receipts SET received_at=recorded_at")
+        .execute(&db.pool)
+        .await?;
+    let current = store::overview(&db.pool, &settings.host_id, &settings.node_id).await?;
+    assert_eq!(current.observed.map(|r| r.0).as_deref(), Some("running"));
+    let next = store::overview(&db.pool, &settings.host_id, "another-node").await?;
+    assert!(next.observed.is_none());
+    assert_eq!(next.history.len(), 2);
+    assert!(
+        next.history
+            .iter()
+            .all(|row| row.node_id == settings.node_id)
+    );
     db.close().await
 }
