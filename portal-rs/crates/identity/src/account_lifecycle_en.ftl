@@ -46,3 +46,5 @@ closure-back-to-admin = Back to administration
 operational = Operational email
 operational-opt-in = Email me about planned downtime and events.
 preferences-conflict = These settings changed since you opened the form. Review the current values and try again.
+receipt-title = Account closure receipt
+receipt-notice = We’ll email you a receipt when we schedule, cancel or finish closing your account. You can open the receipt from the email without signing in.

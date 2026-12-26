@@ -167,7 +167,17 @@ async fn breached_missing_stale_and_malformed_ranges_deny() -> TestResult {
     db.range(password, false).await?;
     assert_eq!(check(password).await, Ok(()));
     assert_eq!(check_password(&db.pool, password).await, Ok(()));
+    let accepted = AcceptedPassword::screen(&db.pool, password).await?;
     db.range(password, true).await?;
+    ACCEPTED
+        .scope(std::cell::Cell::new(Some(accepted)), async {
+            assert_eq!(check_password(&db.pool, password).await, Ok(()));
+            assert_eq!(
+                check_password(&db.pool, password).await,
+                Err(Error::Breached)
+            );
+        })
+        .await;
     assert_eq!(check(password).await, Err(Error::Breached));
     assert_eq!(
         check_password(&db.pool, password).await,
@@ -745,4 +755,22 @@ async fn concurrent_policy_change_is_applied_before_signup_writes() -> TestResul
         .await?;
     assert!(!exists);
     db.close().await
+}
+
+#[tokio::test]
+async fn sign_in_registration_check_is_bound_to_one_submission() {
+    let password = "new registration password";
+    let proof = || std::cell::Cell::new(Some(AcceptedPassword(Sha256::digest(password).into())));
+    let (first, second) = tokio::join!(
+        ACCEPTED.scope(proof(), async {
+            tokio::task::yield_now().await;
+            assert!(!AcceptedPassword::consume("different"));
+            AcceptedPassword::consume(password)
+        }),
+        ACCEPTED.scope(proof(), async {
+            assert!(AcceptedPassword::consume(password));
+            AcceptedPassword::consume(password)
+        })
+    );
+    assert!(!first && !second && !AcceptedPassword::consume(password));
 }

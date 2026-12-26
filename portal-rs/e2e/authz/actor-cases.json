@@ -245,7 +245,7 @@
     "path": "/admin/account-closure",
     "status": 200,
     "expectation": "route-expectations.json#/543",
-    "source": "crates/identity/src/account_lifecycle_http.rs:871"
+    "source": "crates/identity/src/account_lifecycle_http.rs:931"
   },
   {
     "actor": "platform_admin",
@@ -253,7 +253,7 @@
     "path": "/admin/account-closure",
     "status": 200,
     "expectation": "route-expectations.json#/543",
-    "source": "crates/identity/src/account_lifecycle_http.rs:871"
+    "source": "crates/identity/src/account_lifecycle_http.rs:931"
   },
   {
     "actor": "platform_admin",

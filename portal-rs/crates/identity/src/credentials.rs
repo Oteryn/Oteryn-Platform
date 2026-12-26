@@ -207,7 +207,9 @@ impl Credentials {
         if !self.enabled {
             return Ok(None);
         }
-        sudo_account(&self.pool, session_hash).await
+        Ok(player_sudo(&self.pool, session_hash)
+            .await?
+            .map(|(id, _)| id))
     }
 }
 
@@ -215,6 +217,59 @@ impl Credentials {
 pub enum SudoProof {
     Password,
     PasswordAndTotp,
+}
+
+impl SudoProof {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::PasswordAndTotp => "password_totp",
+        }
+    }
+
+    /// Bind the verification to the exact rotation before committing it.
+    pub async fn record_in_session(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: AccountId,
+        rotated_hash: &[u8],
+        until: OffsetDateTime,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE web_sessions SET data=jsonb_set(data,'{sudo_proof}',jsonb_build_object(
+                'method',$4::text,'verified_at',extract(epoch FROM sudo_until - interval '15 minutes')))
+             WHERE account_id=$1 AND id_hash=$2 AND sudo_until=$3 AND sudo_until>clock_timestamp()
+             RETURNING session_id",
+        )
+        .bind(account)
+        .bind(rotated_hash)
+        .bind(until)
+        .bind(self.method())
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(())
+    }
+}
+
+/// Player operations require the enrolled factor for this exact 15-minute grant.
+/// Staff adapters have separate verification and rotation paths.
+pub async fn player_sudo<'e>(
+    db: impl PgExecutor<'e>,
+    session_hash: &[u8],
+) -> Result<Option<(AccountId, OffsetDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.account_id,s.sudo_until FROM web_sessions s JOIN accounts a ON a.id=s.account_id
+         WHERE s.id_hash=$1 AND least(s.idle_expires_at,s.absolute_expires_at)>clock_timestamp()
+           AND s.sudo_until>clock_timestamp() AND s.sudo_until<=clock_timestamp()+interval '15 minutes'
+           AND a.status='active' AND a.email_verified_at IS NOT NULL
+           AND (NOT EXISTS (SELECT FROM account_mfa_totp WHERE account_id=a.id AND confirmed)
+                OR s.data->'sudo_proof'=jsonb_build_object(
+                    'method',$2::text,'verified_at',extract(epoch FROM s.sudo_until - interval '15 minutes')))",
+    )
+    .bind(session_hash)
+    .bind(SudoProof::PasswordAndTotp.method())
+    .fetch_optional(db)
+    .await
 }
 
 /// Proof that a password matched one exact stored hash. Hashing runs before the

@@ -793,7 +793,7 @@ async fn sudo(
     } else if !service.enabled {
         return Err(StatusCode::NOT_FOUND);
     }
-    if credentials::verify_sudo(
+    let Some(verified) = credentials::verify_sudo(
         &service.pool,
         &mut tx,
         id,
@@ -804,8 +804,7 @@ async fn sudo(
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    .is_none()
-    {
+    else {
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -834,7 +833,7 @@ async fn sudo(
             path.push_str(&format!("&{key}={reference}"));
         }
         return refuse(lang, &session, &path).await;
-    }
+    };
     let until = credentials::record_sudo_confirmation(&mut tx, id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -853,6 +852,10 @@ async fn sudo(
     let rotation = session::rotate_in_transaction(&session, &mut tx, until)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    verified
+        .record_in_session(&mut tx, id, &rotation.identity_hash(), until)
+        .await
+        .map_err(unavailable)?;
     if player
         && !oteryn_db::live_browser_session(&mut tx, id, &rotation.identity_hash())
             .await

@@ -3375,7 +3375,7 @@
   },
   {
     "template": "templates/admin/mail_outbox.html",
-    "line": 36,
+    "line": 50,
     "action": "/admin/mail-outbox",
     "method": "GET",
     "route_pattern": "/admin/mail-outbox",
@@ -3394,7 +3394,7 @@
   },
   {
     "template": "templates/admin/mail_outbox.html",
-    "line": 80,
+    "line": 94,
     "action": "/admin/mail-outbox/retry-kind",
     "method": "POST",
     "route_pattern": "/admin/mail-outbox/retry-kind",
@@ -3411,7 +3411,7 @@
   },
   {
     "template": "templates/admin/mail_outbox.html",
-    "line": 116,
+    "line": 130,
     "action": "/admin/mail-outbox/cancel",
     "method": "POST",
     "route_pattern": "/admin/mail-outbox/cancel",
@@ -3428,7 +3428,7 @@
   },
   {
     "template": "templates/admin/mail_outbox.html",
-    "line": 116,
+    "line": 130,
     "action": "/admin/mail-outbox/retry",
     "method": "POST",
     "route_pattern": "/admin/mail-outbox/retry",
@@ -6557,7 +6557,7 @@
   },
   {
     "template": "templates/identity/email_change.html",
-    "line": 24,
+    "line": 27,
     "action": "/account/security/email",
     "method": "POST",
     "route_pattern": "/account/security/email",
@@ -6578,7 +6578,7 @@
   },
   {
     "template": "templates/identity/email_change.html",
-    "line": 24,
+    "line": 27,
     "action": "/email-change/confirm/{token}",
     "method": "POST",
     "route_pattern": "/email-change/confirm/{token}",
@@ -6599,7 +6599,7 @@
   },
   {
     "template": "templates/identity/email_change.html",
-    "line": 24,
+    "line": 27,
     "action": "/email-change/recover",
     "method": "POST",
     "route_pattern": "/email-change/recover",
@@ -6620,7 +6620,7 @@
   },
   {
     "template": "templates/identity/email_change.html",
-    "line": 24,
+    "line": 27,
     "action": "/email-change/revert/{token}",
     "method": "POST",
     "route_pattern": "/email-change/revert/{token}",
@@ -6641,7 +6641,7 @@
   },
   {
     "template": "templates/identity/email_change.html",
-    "line": 24,
+    "line": 27,
     "action": "/{lang}/account/security/email",
     "method": "POST",
     "route_pattern": "/{lang}/account/security/email",
@@ -6662,7 +6662,7 @@
   },
   {
     "template": "templates/identity/email_change.html",
-    "line": 24,
+    "line": 27,
     "action": "/{lang}/email-change/confirm/{token}",
     "method": "POST",
     "route_pattern": "/{lang}/email-change/confirm/{token}",
@@ -6683,7 +6683,7 @@
   },
   {
     "template": "templates/identity/email_change.html",
-    "line": 24,
+    "line": 27,
     "action": "/{lang}/email-change/recover",
     "method": "POST",
     "route_pattern": "/{lang}/email-change/recover",
@@ -6704,7 +6704,7 @@
   },
   {
     "template": "templates/identity/email_change.html",
-    "line": 24,
+    "line": 27,
     "action": "/{lang}/email-change/revert/{token}",
     "method": "POST",
     "route_pattern": "/{lang}/email-change/revert/{token}",

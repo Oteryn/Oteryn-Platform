@@ -184,19 +184,64 @@ impl Default for PasswordConfig {
     }
 }
 impl PasswordConfig {
-    fn engine(self) -> Result<Argon2<'static>, String> {
-        let params = Params::new(self.memory_kib, self.iterations, self.parallelism, Some(32))
-            .map_err(|e| e.to_string())?;
+    fn engine(self, length: usize) -> Result<Argon2<'static>, String> {
+        let params = Params::new(
+            self.memory_kib,
+            self.iterations,
+            self.parallelism,
+            Some(length),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
     }
     pub fn hash(self, password: &str) -> Result<String, String> {
+        self.hash_with_length(password, 32)
+    }
+    pub(crate) fn hash_with_length(self, password: &str, length: usize) -> Result<String, String> {
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|_| "secure randomness unavailable".to_owned())?;
-        self.engine()?
+        self.engine(length)?
             .hash_password_with_salt(password.as_bytes(), &salt)
             .map(|h| h.to_string())
             .map_err(|e| e.to_string())
     }
+    // A different profile (including PHP's stronger default) is not necessarily
+    // due for replacement. Preserve every stronger parameter when upgrading.
+    fn replacement(self, hash: &str) -> Option<(Self, usize, bool)> {
+        let h = PasswordHash::new(hash).ok()?;
+        if h.algorithm.as_str() != "argon2id" || h.version.is_some_and(|v| v > 19) {
+            return None;
+        }
+        let memory = h.params.get_decimal("m")?;
+        let iterations = h.params.get_decimal("t")?;
+        let lanes = h.params.get_decimal("p")?;
+        let length = h.hash?.len();
+        let due = memory < self.memory_kib
+            || iterations < self.iterations
+            || lanes < self.parallelism
+            || length < 32
+            || h.version != Some(19);
+        Some((
+            Self {
+                memory_kib: self.memory_kib.max(memory),
+                iterations: self.iterations.max(iterations),
+                parallelism: self.parallelism.max(lanes),
+            },
+            length.max(32),
+            due,
+        ))
+    }
+
+    pub(crate) fn upgrade(self, hash: &str) -> Option<(Self, usize)> {
+        let (config, length, due) = self.replacement(hash)?;
+        due.then_some((config, length))
+    }
+
+    pub(crate) fn reset(self, hash: &str, password: &str) -> Result<String, String> {
+        let (config, length, _) = self.replacement(hash).unwrap_or((self, 32, false));
+        config.hash_with_length(password, length)
+    }
+
     pub fn needs_rehash(self, hash: &str) -> bool {
         let Ok(h) = PasswordHash::new(hash) else {
             return true;
@@ -233,6 +278,35 @@ pub fn needs_rehash(hash: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{needs_rehash, verify};
+
+    #[test]
+    fn sign_in_upgrade_preserves_stronger_parameters() -> Result<(), String> {
+        let policy = super::PasswordConfig::default();
+        let current = super::hash("profile test")?;
+        assert!(policy.upgrade(&current).is_none());
+        assert!(policy.upgrade("invalid").is_none());
+        for stronger in ["m=65536,t=4,p=1", "m=19456,t=2,p=2"] {
+            assert!(
+                policy
+                    .upgrade(&current.replace("m=19456,t=2,p=1", stronger))
+                    .is_none()
+            );
+        }
+        let long = policy.hash_with_length("test", 48)?;
+        let reset = policy.reset(&long, "another password")?;
+        assert!(verify("another password", &reset));
+        assert_eq!(
+            policy.replacement(&reset).map(|(_, length, _)| length),
+            Some(48)
+        );
+        let mixed = current.replace("m=19456,t=2,p=1", "m=32768,t=1,p=2");
+        let (upgrade, _) = policy.upgrade(&mixed).ok_or("iteration upgrade")?;
+        assert_eq!(
+            (upgrade.memory_kib, upgrade.iterations, upgrade.parallelism),
+            (32768, 2, 2)
+        );
+        Ok(())
+    }
 
     #[test]
     fn argon2_05_hash_verifies_without_rehash() {

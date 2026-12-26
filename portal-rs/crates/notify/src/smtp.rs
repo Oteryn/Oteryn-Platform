@@ -126,6 +126,21 @@ impl AccountMail {
         Self::from_lookup(|key| std::env::var(key)).map_err(Into::into)
     }
 
+    /// Address changes use the security sender when set, with the same
+    /// origin, transport and credential checks as signup.
+    pub fn configured_for_changes() -> crate::Result<Self> {
+        Self::from_lookup(|key| {
+            if key == "OTERYN_MAIL_FROM" {
+                match std::env::var("OTERYN_SMTP_FROM") {
+                    Err(std::env::VarError::NotPresent) => (),
+                    value => return value,
+                }
+            }
+            std::env::var(key)
+        })
+        .map_err(Into::into)
+    }
+
     pub fn from_lookup(
         get: impl Fn(&str) -> Result<String, std::env::VarError>,
     ) -> Result<Self, &'static str> {

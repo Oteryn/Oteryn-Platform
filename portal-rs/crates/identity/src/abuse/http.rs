@@ -1,6 +1,6 @@
 //! HTTP adapter: mount inside the existing browser session/CSRF middleware.
 use super::turnstile::{Rejection, Verifier};
-use super::{Error, check_password, consume, issue_with_policy, load_policy};
+use super::{ACCEPTED, AcceptedPassword, Error, consume, issue_with_policy, load_policy};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -225,14 +225,17 @@ pub async fn protect(State(pool): State<PgPool>, mut request: Request, next: Nex
             field("work_nonce")?,
         )
         .await?;
-        check_password(&pool, field("password")?).await
+        AcceptedPassword::screen(&pool, field("password")?).await
     }
     .await;
-    if let Err(error) = proof {
-        return refusal(error, language);
-    }
+    let proof = match proof {
+        Ok(proof) => proof,
+        Err(error) => return refusal(error, language),
+    };
     *request.body_mut() = Body::from(bytes);
-    next.run(request).await
+    ACCEPTED
+        .scope(std::cell::Cell::new(Some(proof)), next.run(request))
+        .await
 }
 
 /// Atomic, process-independent fixed-window budget for identity-owned adapters.
@@ -243,9 +246,7 @@ pub async fn budget(
     limit: i64,
     seconds: i64,
 ) -> Result<(), Box<Response>> {
-    use sha2::{Digest, Sha256};
-    let result: Result<(i64,i64),_> = sqlx::query_as("WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS t), bucket AS (SELECT to_timestamp((floor(extract(epoch FROM t)/$3::bigint)*$3)::double precision) AS start,greatest(1,ceil($3::bigint-mod(extract(epoch FROM t),$3::bigint)))::bigint AS retry FROM clock), charged AS (INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold) SELECT $1,$2,start,1,$4 FROM bucket ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE SET count=least(web_rate_limits.count+1,$4+1),limit_threshold=coalesce(web_rate_limits.limit_threshold,EXCLUDED.limit_threshold),denied=web_rate_limits.denied OR web_rate_limits.count >= $4 RETURNING count) SELECT count,retry FROM charged CROSS JOIN bucket")
-        .bind(policy).bind(Sha256::digest(key.as_bytes()).to_vec()).bind(seconds).bind(limit).fetch_one(pool).await;
+    let result = charge(pool, policy, key, limit, seconds).await;
     match result {
         Ok((count, _)) if count <= limit => Ok(()),
         Ok((_, retry)) => {
@@ -257,4 +258,16 @@ pub async fn budget(
         }
         Err(_) => Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response())),
     }
+}
+
+pub(crate) async fn charge(
+    pool: &PgPool,
+    policy: &str,
+    key: &str,
+    limit: i64,
+    seconds: i64,
+) -> Result<(i64, i64), sqlx::Error> {
+    use sha2::{Digest, Sha256};
+    sqlx::query_as("WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS t), bucket AS (SELECT to_timestamp((floor(extract(epoch FROM t)/$3::bigint)*$3)::double precision) AS start,greatest(1,ceil($3::bigint-mod(extract(epoch FROM t),$3::bigint)))::bigint AS retry FROM clock), charged AS (INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold) SELECT $1,$2,start,1,$4 FROM bucket ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE SET count=least(web_rate_limits.count+1,$4+1),limit_threshold=coalesce(web_rate_limits.limit_threshold,EXCLUDED.limit_threshold),denied=web_rate_limits.denied OR web_rate_limits.count >= $4 RETURNING count) SELECT count,retry FROM charged CROSS JOIN bucket")
+        .bind(policy).bind(Sha256::digest(key.as_bytes()).to_vec()).bind(seconds).bind(limit).fetch_one(pool).await
 }

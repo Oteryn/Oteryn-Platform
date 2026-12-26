@@ -74,6 +74,9 @@ pub(crate) fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Rou
             limiter,
             oteryn_web::ratelimit::supply,
         ))
+        .layer(axum::middleware::from_fn(
+            oteryn_identity::sessions::alert_browser,
+        ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
         .with_state(pool);
     oteryn_web::ratelimit::finish_routes(routes)
@@ -83,6 +86,7 @@ pub(crate) struct RecoveryLinks {
     pub password: bool,
     pub email: bool,
     pub key: bool,
+    pub correction: bool,
 }
 
 impl RecoveryLinks {
@@ -93,6 +97,10 @@ impl RecoveryLinks {
     ) -> Self {
         let mut links = configured.map(|Extension(links)| links).unwrap_or_default();
         links.email &= !staff;
+        links.correction = !staff
+            && (std::env::var("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED").as_deref()
+                == Ok("true")
+                || flags.is_some_and(|flags| flags.contains("pending-signup-email-correction")));
         links.key = crate::mfa_http::recovery_enabled(flags);
         links
     }

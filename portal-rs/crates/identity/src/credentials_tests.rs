@@ -602,3 +602,9 @@ async fn postgres_sudo_refuses_a_proof_older_than_the_locked_password()
     assert!(!expired.proves(&stored));
     db.close().await
 }
+
+#[test]
+fn sudo_methods_distinguish_password_and_authenticator() {
+    assert_eq!(SudoProof::Password.method(), "password");
+    assert_eq!(SudoProof::PasswordAndTotp.method(), "password_totp");
+}

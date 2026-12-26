@@ -1168,7 +1168,7 @@ async fn rollback_worker_delivers_pending_staff_email_notices() -> TestResult {
         rows,
         [
             ("en notice", true, true, false, 0),
-            ("expired notice", false, false, false, 0),
+            ("expired notice", false, true, true, 0),
             ("pl notice", true, true, false, 0),
             ("token route", false, true, true, 0),
             ("wrong origin", false, false, false, 1),
@@ -2878,7 +2878,7 @@ async fn rollback_worker_delivers_localized_pending_staff_email_notices() -> Tes
         rows,
         [
             ("en notice", true, true, false, 0),
-            ("expired notice", false, false, false, 0),
+            ("expired notice", false, true, true, 0),
             ("pl notice", true, true, false, 0),
             ("token route", false, true, true, 0),
             ("wrong origin", false, false, false, 1),
@@ -4305,4 +4305,43 @@ async fn postgres_primary_revert_ignores_claim_on_backup_it_keeps() -> TestResul
         db.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_change_cleanup_skips_locked_mail_and_replays() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (_, revert) = tokens(&db.pool).await?;
+    assert_eq!(service.revert(&revert).await?, Outcome::Cancelled);
+    sqlx::query("UPDATE account_email_change_mail SET next_attempt_at=now()+interval '1 day'")
+        .execute(&db.pool)
+        .await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let worker = Worker {
+        service,
+        sender: sender.clone(),
+    };
+    let mut lease = db.pool.begin().await?;
+    sqlx::query(
+        "SELECT id FROM account_email_change_mail WHERE recipient='old@example.invalid' FOR UPDATE",
+    )
+    .execute(&mut *lease)
+    .await?;
+    worker.tick().await?;
+    let retired = || {
+        sqlx::query_scalar::<_,i64>(
+        "SELECT count(*) FROM account_email_change_mail WHERE body='' AND next_attempt_at='infinity' AND delivered_at IS NULL"
+    ).fetch_one(&db.pool)
+    };
+    assert_eq!(retired().await?, 1);
+    lease.rollback().await?;
+    let (a, b) = tokio::join!(worker.tick(), worker.tick());
+    a?;
+    b?;
+    assert_eq!(retired().await?, 2);
+    assert!(sender.emails.lock().unwrap().is_empty());
+    db.close().await
 }

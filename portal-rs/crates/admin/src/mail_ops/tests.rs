@@ -800,3 +800,54 @@ async fn failed_verification_mail_erases_bearer_only_at_terminal_state()
     drop_database(root, pool, database).await;
     Ok(())
 }
+
+#[test]
+fn address_change_summary_has_no_batch_action() {
+    assert_eq!(super::state_key("expired"), "mail-expired");
+    assert!(super::kind_key("email.change").is_none());
+    assert!(
+        serde_urlencoded::from_str::<Filters>("kind=email.change")
+            .is_ok_and(|mut filters| filters.validate().is_err())
+    );
+}
+
+#[tokio::test]
+async fn delivery_summary_tracks_change_retries_expiry_and_worker_progress()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (root, pool, database) = test_database().await;
+    assert_eq!(store::progress(&pool).await?, (false, false));
+    sqlx::query("WITH owner AS (
+        INSERT INTO accounts(email,password_hash,locale,status)
+        VALUES('old@example.test','fixture','en','active') RETURNING id,email
+    ), proposal AS (
+        INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+            confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until)
+        SELECT id,'primary',email,'new@example.test',sha256('confirm'::bytea),
+            sha256('revert'::bytea),false,now(),now()-interval '1 hour',now()+interval '1 day'
+        FROM owner RETURNING id,old_email,new_email
+    )
+    INSERT INTO account_email_change_mail(change_id,recipient,subject,body,delivery_attempts,created_at)
+    SELECT id,unnest(ARRAY[old_email,new_email]),'Notice','Private',3,now()-interval '8 days' FROM proposal")
+        .execute(&pool).await?;
+    let counts = store::delivery_counts(&pool).await?;
+    assert_eq!(
+        counts
+            .iter()
+            .map(|r| (r.kind.as_str(), r.state.as_str(), r.total, r.aged))
+            .collect::<Vec<_>>(),
+        [
+            ("email.change", "expired", 1, 0),
+            ("email.change", "failed", 1, 1)
+        ]
+    );
+    sqlx::query("INSERT INTO portal_worker_heartbeat(seen_at) VALUES(now())")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO outbox_schedule_success(kind,completed_at) VALUES('identity.email-change',now())").execute(&pool).await?;
+    assert_eq!(store::progress(&pool).await?, (true, true));
+    drop_database(root, pool, database).await;
+    Ok(())
+}

@@ -51,6 +51,7 @@ fn kind_key(kind: &str) -> Option<&'static str> {
 
 fn state_key(state: &str) -> &str {
     match state {
+        "expired" => "mail-expired",
         "pending" => "mail-pending",
         "running" => "mail-running",
         "sent" => "mail-sent",
@@ -249,6 +250,11 @@ struct Page {
     filters: Filters,
     jobs: Vec<store::Job>,
     counts: Vec<store::Count>,
+    deliveries: Vec<store::DeliveryCount>,
+    signup_configured: bool,
+    changes_ready: bool,
+    worker_recent: bool,
+    changes_recent: bool,
     next: Option<String>,
     return_query: String,
     csrf: String,
@@ -270,6 +276,9 @@ impl Page {
     }
 
     fn kind_label(&self, kind: &str) -> String {
+        if kind == "email.change" {
+            return self.tr("mail-address-change");
+        }
         self.tr(kind_key(kind).unwrap_or("mail-notification"))
     }
 
@@ -327,6 +336,14 @@ pub(super) async fn page<I: StaffSession, A: rbac::AccountStateReader>(
         let cancel = has(&panel.auth, actor, Permission::MailCancel).await?;
         let mut jobs = store::list(&panel.pool, &filters, reveal).await?;
         let counts = store::counts(&panel.pool).await?;
+        let deliveries = store::delivery_counts(&panel.pool).await?;
+        let changes_ready = match oteryn_notify::smtp::configured_public_origin() {
+            Some(origin) => {
+                oteryn_identity::email_change::readiness::agreed(&panel.pool, &origin).await?
+            }
+            None => false,
+        };
+        let (worker_recent, changes_recent) = store::progress(&panel.pool).await?;
         let changed = match filters.receipt.take() {
             Some(receipt) => store::changed(&panel.pool, actor.account, receipt).await?,
             None => None,
@@ -353,6 +370,11 @@ pub(super) async fn page<I: StaffSession, A: rbac::AccountStateReader>(
             filters,
             jobs,
             counts,
+            deliveries,
+            signup_configured: oteryn_notify::smtp::AccountMail::configured().is_ok(),
+            changes_ready,
+            worker_recent,
+            changes_recent,
             next,
             return_query,
             csrf,

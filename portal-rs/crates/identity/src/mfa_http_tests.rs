@@ -452,6 +452,13 @@ async fn password_login_after_verification(
     let app = login_router(&db.pool).await?;
     let password = oteryn_identity::password::hash("test password")?;
 
+    let legacy = oteryn_identity::password::PasswordConfig {
+        memory_kib: 8192,
+        iterations: 1,
+        parallelism: 1,
+    }
+    .hash("test password")?;
+
     for (index, (lang, stale)) in [("en", false), ("pl", false), ("en", true), ("pl", true)]
         .into_iter()
         .enumerate()
@@ -462,7 +469,7 @@ async fn password_login_after_verification(
              VALUES($1,$2,'active',now(),$3) RETURNING id",
         )
         .bind(&email)
-        .bind(&password)
+        .bind(if lang == "pl" { &legacy } else { &password })
         .bind(lang)
         .fetch_one(&db.pool)
         .await?;
@@ -583,11 +590,19 @@ async fn password_login_after_verification(
             .execute(&other_pool)
             .await?;
         }
+        let before = oteryn_identity::password::hash_stats().started;
         resume
             .send(())
             .map_err(|()| "login stopped before verification committed")?;
         let response = tokio::time::timeout(Duration::from_secs(8), logging_in).await???;
 
+        assert_eq!(oteryn_identity::password::hash_stats().started - before, 1);
+        let stored: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+        assert!(!oteryn_identity::password::needs_rehash(&stored));
+        assert!(oteryn_identity::password::verify("test password", &stored));
         let worker = login_router(&other_pool).await?;
         let replay = worker
             .clone()
@@ -861,7 +876,7 @@ async fn browser_flow(
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .rfind(|v| !v.contains("Max-Age=0"))
+        .rfind(|v| v.starts_with(session::COOKIE_NAME) && !v.contains("Max-Age=0"))
         .ok_or("rotated")?
         .split(';')
         .next()
@@ -3513,7 +3528,7 @@ async fn totp_login_challenge_offers_no_email_code() -> Result<(), Box<dyn std::
             .get_all(header::SET_COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .rfind(|v| !v.contains("Max-Age=0"))
+            .rfind(|v| v.starts_with(session::COOKIE_NAME) && !v.contains("Max-Age=0"))
             .ok_or("cookie")?
             .split(';')
             .next()
@@ -3635,7 +3650,7 @@ async fn postgres_enrolled_owner_replaces_recovery_codes_in_both_locales()
             .get_all(header::SET_COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .rfind(|v| !v.contains("Max-Age=0"))
+            .rfind(|v| v.starts_with(session::COOKIE_NAME) && !v.contains("Max-Age=0"))
             .and_then(|v| v.split(';').next())
             .map(str::to_owned)
             .ok_or("cookie")
@@ -4294,4 +4309,37 @@ async fn postgres_mfa_delivers_confirmed_rotations() -> Result<(), Box<dyn std::
     assert!(lost.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     relay.abort();
     db.close().await
+}
+
+#[test]
+fn sign_in_recovery_navigation() -> Result<(), askama::Error> {
+    for language in [Language::En, Language::Pl] {
+        for enabled in [false, true] {
+            for failed in [false, true] {
+                let mut page = Page::new(language, "login", false);
+                page.failed = failed;
+                page.registration_available = enabled;
+                page.recovery_links = RecoveryLinks {
+                    password: enabled,
+                    email: enabled,
+                    key: enabled,
+                    correction: enabled,
+                };
+                crate::login_http::tests::assert_recovery_links(
+                    &page.render()?,
+                    language.code(),
+                    enabled,
+                    failed,
+                );
+                page.step_up = true;
+                crate::login_http::tests::assert_recovery_links(
+                    &page.render()?,
+                    language.code(),
+                    false,
+                    failed,
+                );
+            }
+        }
+    }
+    Ok(())
 }

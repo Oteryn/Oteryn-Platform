@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 729 | 716 |
+| admin | 699 | 686 |
 | content | 153 | 153 |
 | identity | 140 | 140 |
 | web | 98 | 98 |
@@ -136,8 +136,6 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/host_lifecycle.html:34` · `POST /{lang}/admin/console/host` · `reason`, `verb`
 - `templates/admin/host_lifecycle.html:46` · `POST /{lang}/admin/console/host` · `confirmation`, `reason`, `verb`
 - `templates/admin/host_lifecycle.html:58` · `POST /{lang}/admin/console/host/step-up` · `code`
-- `templates/admin/host_lifecycle.html:88` · `POST /{lang}/admin/console/host` · `confirmation`, `preview_digest`, `preview_id`, `verb`
-- `templates/admin/host_lifecycle.html:99` · `POST /{lang}/admin/console/host` · `preview_digest`, `preview_id`, `verb`
 - `templates/admin/incidents.html:33` · `GET /admin/incidents/{id}` · `from`, `through`
 - `templates/admin/incidents.html:86` · `GET /admin/incidents` · `case_id`
 - `templates/admin/incidents.html:102` · `POST /admin/incidents` · `account_ref`, `alarm_id`, `character_id`, `investigator`, `node_id`, `request_key`, `world_id`
@@ -158,20 +156,14 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/integrity_watchlist.html:5` · `POST /console/integrity/watchlist` · `days`, `reason`, `subject`, `submission`
 - `templates/admin/integrity_watchlist.html:21` · `POST /console/integrity/watchlist/{id}` · `action`, `days`, `reason`, `submission`
 - `templates/admin/integrity_watchlist.html:30` · `POST /console/integrity/watchlist/{id}` · `action`, `reason`, `submission`
-- `templates/admin/ip_bans.html:19` · `POST /{lang}/admin/console/ip-bans` · `action`, `address`, `days`, `note`, `reason_code`
-- `templates/admin/ip_bans.html:41` · `POST /{lang}/admin/console/ip-bans/step-up` · `code`
-- `templates/admin/ip_bans.html:70` · `POST /{lang}/admin/console/ip-bans` · `action`, `ban`, `days`, `note`, `reason_code`, `revision`
 - `templates/admin/live_worlds.html:22` · `GET /{lang}/admin/console/worlds` · `agent`, `world`
 - `templates/admin/live_worlds.html:46` · `POST /{lang}/admin/console/worlds` · `next`, `operation`
 - `templates/admin/live_worlds.html:66` · `POST /{lang}/admin/console/worlds/drain` · `{{ field.name }}`
 - `templates/admin/log_search.html:22` · `POST /console/monitoring/logs` · `lang`, `target`
-- `templates/admin/mail_outbox.html:36` · `GET /admin/mail-outbox` · `from`, `kind`, `lang`, `recipient`, `state`, `to`
-- `templates/admin/mail_outbox.html:80` · `POST /admin/mail-outbox/retry-kind` · `filters`, `kind`, `request_id`
-- `templates/admin/mail_outbox.html:116` · `POST /admin/mail-outbox/cancel` · `attempts`, `filters`, `id`
-- `templates/admin/mail_outbox.html:116` · `POST /admin/mail-outbox/retry` · `attempts`, `filters`, `id`
-- `templates/admin/name_locks.html:19` · `POST /{lang}/admin/console/name-locks` · `action`, `character`, `days`, `note`, `reason`
-- `templates/admin/name_locks.html:41` · `POST /{lang}/admin/console/name-locks/step-up` · `code`
-- `templates/admin/name_locks.html:70` · `POST /{lang}/admin/console/name-locks` · `action`, `lock`, `note`, `reason`, `revision`
+- `templates/admin/mail_outbox.html:50` · `GET /admin/mail-outbox` · `from`, `kind`, `lang`, `recipient`, `state`, `to`
+- `templates/admin/mail_outbox.html:94` · `POST /admin/mail-outbox/retry-kind` · `filters`, `kind`, `request_id`
+- `templates/admin/mail_outbox.html:130` · `POST /admin/mail-outbox/cancel` · `attempts`, `filters`, `id`
+- `templates/admin/mail_outbox.html:130` · `POST /admin/mail-outbox/retry` · `attempts`, `filters`, `id`
 - `templates/admin/newsletter/index.html:17` · `POST /admin/newsletter` · `audience`, `body_en`, `body_pl`, `request_key`, `subject_en`, `subject_pl`
 - `templates/admin/newsletter/preview.html:38` · `POST /admin/newsletter/{id}/test` · `locale`
 - `templates/admin/newsletter/preview.html:52` · `POST /admin/newsletter/{id}/send` · `current_password`
@@ -282,14 +274,14 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/account/reset/page.html:7` · `POST /{lang}/reset-password/reissue/start` · `email`, `password`, `password_confirmation`, `token`
 - `templates/account/reset/reissue.html:15` · `POST /{lang}/reset-password/reissue/confirm` · `current_password`, `grant`, `recovery_key`
 - `templates/identity/email_change.html:2` · `POST /{lang}/account/security/email/manage` · `action`, `current_password`, `proof`, `recovery`, `target`
-- `templates/identity/email_change.html:24` · `POST /account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /{lang}/account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
-- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /{lang}/account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /{lang}/email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /{lang}/email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:27` · `POST /{lang}/email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
 
 ## web
 
