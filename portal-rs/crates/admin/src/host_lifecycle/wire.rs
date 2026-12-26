@@ -16,8 +16,6 @@ pub const MAX_NUMBER: u64 = 9_007_199_254_740_991;
 pub const MAX_TTL_SECONDS: u64 = 120;
 /// How old a requester's step-up may be when an R4 command starts to be valid.
 const STEP_UP_SECONDS: u64 = 300;
-/// How old the second administrator's approval may be at the same time.
-const APPROVAL_SECONDS: u64 = 1800;
 /// The longest lifetime of an impact preview.
 pub const PREVIEW_SECONDS: u64 = 120;
 
@@ -408,8 +406,8 @@ pub fn is_direct(envelope: &Envelope) -> bool {
 }
 
 /// Whether the envelope carries every control its action needs. `stop` and
-/// `restart` always need a fresh step-up. A real run also names one approval by
-/// another administrator, the preview and the node; a dry run names none of them.
+/// `restart` always need a fresh step-up and never carry an approval: one administrator
+/// decides. A real run also names the preview and the node; a dry run names neither.
 pub fn is_controlled(envelope: &Envelope) -> bool {
     let controls = &envelope.controls;
     let recent = |at: u64, limit: u64| {
@@ -424,15 +422,11 @@ pub fn is_controlled(envelope: &Envelope) -> bool {
             controls
                 .step_up_at
                 .is_some_and(|at| recent(at, STEP_UP_SECONDS))
+                && controls.approvals.is_empty()
                 && if envelope.dry_run {
-                    controls.approvals.is_empty()
-                        && controls.preview_digest.is_none()
-                        && controls.target_confirmation.is_none()
+                    controls.preview_digest.is_none() && controls.target_confirmation.is_none()
                 } else {
-                    matches!(controls.approvals.as_slice(), [approval]
-                        if approval.admin_id != controls.requester
-                            && recent(approval.approved_at, APPROVAL_SECONDS))
-                        && controls.preview_digest.is_some()
+                    controls.preview_digest.is_some()
                         && controls.target_confirmation.as_deref()
                             == Some(envelope.node_id.as_str())
                 }

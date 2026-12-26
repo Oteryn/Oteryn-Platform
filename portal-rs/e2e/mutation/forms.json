@@ -994,7 +994,7 @@
       ]
     },
     {
-      "source": "templates/admin/host_lifecycle.html:88",
+      "source": "templates/admin/host_lifecycle.html:86",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/host",
       "actionVariants": [],
@@ -1004,21 +1004,6 @@
         "preview_id",
         "preview_digest",
         "confirmation"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "templates/admin/host_lifecycle.html:99",
-      "ordinal": 1,
-      "action": "/{{ lang }}/admin/console/host",
-      "actionVariants": [],
-      "fields": [
-        "_csrf",
-        "verb",
-        "preview_id",
-        "preview_digest"
       ],
       "submits": [
         {}

@@ -34,10 +34,6 @@ pub enum Error {
     DrainReceipt,
     #[error("the preview is no longer current")]
     PreviewStale,
-    #[error("another administrator must approve this preview first")]
-    ApprovalMissing,
-    #[error("a requester cannot approve their own command")]
-    OwnApproval,
     #[error("the document is malformed or not authentic")]
     Malformed,
     #[error("the receipt does not match a signed command")]
@@ -52,14 +48,13 @@ pub enum Error {
 impl Error {
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::Denied | Self::StepUp | Self::OwnApproval => StatusCode::FORBIDDEN,
+            Self::Denied | Self::StepUp => StatusCode::FORBIDDEN,
             Self::Reason | Self::Confirmation | Self::Malformed => StatusCode::BAD_REQUEST,
             Self::Busy
             | Self::NotWithdrawable
             | Self::Unresolved
             | Self::DrainReceipt
             | Self::PreviewStale
-            | Self::ApprovalMissing
             | Self::Conflict => StatusCode::CONFLICT,
             Self::Mismatch => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unavailable | Self::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,

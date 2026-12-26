@@ -30,3 +30,8 @@ commit `810d2cb9878a05ad1eea9de1904350c8c152da65` on the Game `main`.
 | `restart-valid.json` | `50b157cb89a0328fa00bd7ba31a7b840a9428574148482f25b477dbfac00bbe4` |
 | `same-admin-twice-invalid.json` | `4b1a74104f5d316dc4e7395ae264e6cb92e68edb8a56524f7d4f7c6c7421abfe` |
 | `stop-valid.json` | `a6ac2e22c8bcfe84b6e1d820d934903b8ca031d1aea7f3aedefa2570fb38c03c` |
+
+These vectors predate the owner's decision of 2026-12-26 that one administrator stops
+or restarts a node. Their `expected` member is therefore not used for approvals: an
+envelope with an approval is refused and `missing-second-approval-invalid.json` has the
+accepted form. Replace them when the Game `main` has the new vectors.

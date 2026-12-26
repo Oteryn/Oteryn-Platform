@@ -129,18 +129,16 @@ ordinary envelopes, each with its own command id and sequence:
    end at most 120 seconds after `recorded_at`. It stops using the preview at that end, or
    120 seconds after the receipt arrived if that is earlier.
 2. **Real run.** `dry_run` is `false`, with the same action and reason. The envelope names
-   the requester with a step-up, exactly one approval, the preview's digest and the node
-   confirmation. `expires_at` is never after the end of the preview, so the lifetime can be
+   the requester with a step-up, an empty `approvals` list, the preview's digest and the
+   node confirmation. `expires_at` is never after the end of the preview, so the lifetime can be
    shorter than 120 seconds.
 
-The approval is given on the newest preview by another account with the same permissions
-and its own fresh step-up, and it is valid for that preview only. An account cannot
-approve its own request; the database refuses it as well. One preview allows one real
-run, by its requester.
+One administrator decides (owner decision 2026-12-26, which replaces the two-person rule):
+the requester confirms the newest preview. One preview allows one real run. A non-empty
+`approvals` list is never signed, and the supervisor refuses it.
 
-When a command is signed, the Platform checks again both accounts, the node, the switch, the end
-of the preview, a step-up of at most 300 seconds and an approval of at most 1800 seconds
-before `not_before`. If one fails, the command is withdrawn, audited, and nothing is
+When a command is signed, the Platform checks again the account, the node, the switch, the end
+of the preview and a step-up of at most 300 seconds before `not_before`. If one fails, the command is withdrawn, audited, and nothing is
 signed.
 
 ## Open points
@@ -150,7 +148,7 @@ signed.
   and `saved_at`. Until a Game contract carries the digest, the page shows both actions as
   unavailable, and the Platform refuses to request them. A digest is never taken from a
   form.
-- A preview lives for at most 120 seconds, and the approval, the confirmation and the
+- A preview lives for at most 120 seconds, and the confirmation and the
   collection by the relay have to fit in that time.
 - The supervisor sends no receipt for a refusal that is not final or not
   provable: a retryable error, a command that is not valid yet, an idempotency

@@ -60,10 +60,9 @@ stop or restart takes these steps:
 1. The game drains and saves the node and issues a drain receipt.
 2. An administrator confirms their identity and asks for a preview. The host answers with
    the affected world, the number of active sessions and an end time of at most two minutes.
-3. Another administrator confirms their own identity and approves that preview.
-4. The first administrator types the node identifier and confirms.
+3. The same administrator types the node identifier and confirms.
 
-If the preview ends first, start again from step 2. Nobody can approve their own command.
+If the preview ends first, start again from step 2.
 
 Today the page shows both actions as unavailable, also with the switch on: no contract
 between the game and the portal carries the drain receipt of step 1 yet, and the portal does

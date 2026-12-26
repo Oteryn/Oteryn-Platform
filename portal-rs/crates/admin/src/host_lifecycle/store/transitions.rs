@@ -1,6 +1,6 @@
-//! `stop` and `restart` after their dry run: the host's preview, the approval by a
-//! second administrator and the real command. The host's preview lives for at most
-//! 120 seconds, so all of it happens within that time or starts again.
+//! `stop` and `restart` after their dry run: the host's preview, its confirmation by
+//! the administrator who asked for it and the real command. The host's preview lives
+//! for at most 120 seconds, so all of it happens within that time or starts again.
 use super::{
     CheckContext, Error, MutationCheck, Permission, PgConnection, PgPool, Postgres, Settings,
     Transaction, Uuid, enforcement_step_up, expire, json, lock_host, now, open_command, rbac,
@@ -20,9 +20,6 @@ pub struct Preview {
     pub affected_world_id: Option<String>,
     pub active_sessions: i64,
     pub expires_at: i64,
-    pub approval_id: Option<String>,
-    pub approver: Option<Uuid>,
-    pub approved_at: Option<i64>,
 }
 
 /// Keep a preview from a verified receipt. It ends when the host says so, and at
@@ -63,8 +60,7 @@ pub(super) async fn current(
 ) -> Result<Option<Preview>, sqlx::Error> {
     sqlx::query_as(
         "SELECT p.command_id,c.node_id,c.verb,c.drain_receipt,c.reason,p.requester,p.digest,
-                p.expected_revision,p.affected_world_id,p.active_sessions,p.expires_at,
-                p.approval_id,p.approver,p.approved_at
+                p.expected_revision,p.affected_world_id,p.active_sessions,p.expires_at
            FROM admin_host_lifecycle_previews p
            JOIN admin_host_lifecycle_commands c ON c.command_id=p.command_id
           WHERE p.host_id=$1 AND c.node_id=$2 AND p.expires_at>$3
@@ -113,55 +109,7 @@ async fn seen(
     Ok((at, step_up_at, preview))
 }
 
-/// Approve exactly the preview `digest` names. The approver is another
-/// administrator than its requester and confirms their own identity.
-pub async fn approve(
-    pool: &PgPool,
-    authority: &dyn MutationCheck,
-    context: CheckContext,
-    settings: &Settings,
-    preview_id: &str,
-    digest: &str,
-) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
-    let (at, _, preview) = seen(&mut tx, authority, context, settings, preview_id, digest).await?;
-    if preview.requester == context.account {
-        return Err(Error::OwnApproval);
-    }
-    if preview.approver.is_some() {
-        return Err(Error::Conflict);
-    }
-    let approval_id = Uuid::now_v7().to_string();
-    sqlx::query(
-        "UPDATE admin_host_lifecycle_previews SET approval_id=$2,approver=$3,approved_at=$4
-          WHERE command_id=$1",
-    )
-    .bind(preview_id)
-    .bind(&approval_id)
-    .bind(context.account)
-    .bind(at)
-    .execute(&mut *tx)
-    .await?;
-    record(
-        &mut tx,
-        Some(context.account),
-        "admin.host.preview.approved",
-        preview_id,
-        json!({
-            "host_id": settings.host_id,
-            "node_id": settings.node_id,
-            "verb": preview.verb,
-            "requester": preview.requester,
-            "preview_digest": digest,
-            "approval_id": approval_id,
-        }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// The real run of an approved preview. `confirmation` is the typed node identifier.
+/// The real run of a preview. `confirmation` is the typed node identifier.
 #[derive(Debug)]
 pub struct Execution<'a> {
     pub preview_id: &'a str,
@@ -170,7 +118,7 @@ pub struct Execution<'a> {
 }
 
 /// Record the real `stop` or `restart` under the preview's requester, action and
-/// reason. Its approval is the one of the preview; none can be named here.
+/// reason. The requester confirms it alone (owner decision 2026-12-26).
 pub async fn execute(
     pool: &PgPool,
     authority: &dyn MutationCheck,
@@ -194,9 +142,6 @@ pub async fn execute(
     if execution.confirmation != Some(settings.node_id.as_str()) {
         return Err(Error::Confirmation);
     }
-    if preview.approver.is_none() {
-        return Err(Error::ApprovalMissing);
-    }
     expire(&mut tx, &settings.host_id, at).await?;
     if open_command(&mut tx, &settings.host_id).await? {
         return Err(Error::Busy);
@@ -208,8 +153,8 @@ pub async fn execute(
     sqlx::query(
         "INSERT INTO admin_host_lifecycle_commands
            (command_id,host_id,node_id,verb,reason,requester,step_up_at,requested_at,
-            drain_receipt,preview_command_id,preview_digest,approval_id,approver,approved_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+            drain_receipt,preview_command_id,preview_digest)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
     )
     .bind(&command_id)
     .bind(&settings.host_id)
@@ -222,9 +167,6 @@ pub async fn execute(
     .bind(&preview.drain_receipt)
     .bind(&preview.command_id)
     .bind(&preview.digest)
-    .bind(&preview.approval_id)
-    .bind(preview.approver)
-    .bind(preview.approved_at)
     .execute(&mut *tx)
     .await?;
     record(
@@ -240,8 +182,6 @@ pub async fn execute(
             "drain_receipt": preview.drain_receipt,
             "preview": preview.command_id,
             "preview_digest": preview.digest,
-            "approver": preview.approver,
-            "approval_id": preview.approval_id,
             "reason": preview.reason,
         }),
     )

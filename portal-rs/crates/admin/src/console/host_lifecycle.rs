@@ -1,5 +1,5 @@
 //! Staff page for the game host: last reported state, `status`, `start`, the
-//! approval and confirmation of a previewed `stop` or `restart`, and history.
+//! confirmation of a previewed `stop` or `restart`, and history.
 use super::{commands, locale, text};
 use crate::{
     control::controls::{Refusal, http::enforcement_step_up},
@@ -93,9 +93,6 @@ fn refusal(lang: &'static str, error: &Error) -> Response {
         Error::Unresolved => "host-unresolved",
         Error::DrainReceipt => "host-transition-no-receipt",
         Error::PreviewStale => "host-preview-stale",
-        Error::ApprovalMissing => "host-preview-unapproved",
-        Error::OwnApproval => "host-preview-own",
-        Error::Conflict => "host-preview-approved-before",
         _ => "host-unavailable",
     };
     locale::error_page(lang, error.status(), text(lang, key))
@@ -115,7 +112,6 @@ struct Row {
     at: String,
     verb: String,
     requester: String,
-    approver: String,
     reason: String,
     state: String,
     outcome: String,
@@ -132,9 +128,8 @@ struct PreviewView {
     sessions: i64,
     revision: String,
     ends: String,
-    /// The viewer asked for it, so may confirm but not approve it.
+    /// The viewer asked for it, so may confirm it.
     own: bool,
-    approver: Option<String>,
 }
 
 #[derive(Template)]
@@ -210,7 +205,6 @@ async fn load(
                 text(lang, &format!("host-verb-{}", row.verb))
             },
             requester: row.requester.to_string(),
-            approver: row.approver.map(|id| id.to_string()).unwrap_or_default(),
             reason: row.reason,
             state: text(lang, &format!("host-command-{}", row.state)),
             outcome: match (row.status, row.error) {
@@ -228,7 +222,6 @@ async fn load(
             verb: text(lang, &format!("host-verb-{}", preview.verb)),
             own: preview.requester == context.account,
             requester: preview.requester.to_string(),
-            approver: preview.approver.map(|id| id.to_string()),
             ends: OffsetDateTime::from_unix_timestamp(preview.expires_at)
                 .map(|at| locale::date(lang, at))
                 .unwrap_or_default(),
@@ -278,7 +271,7 @@ struct CommandForm {
     /// Sent only by the `withdraw` form.
     #[serde(default)]
     command_id: Option<String>,
-    /// Sent only by the `approve` and `execute` forms: the preview that was shown.
+    /// Sent only by the `execute` form: the preview that was shown.
     #[serde(default)]
     preview_id: Option<String>,
     #[serde(default)]
@@ -308,10 +301,6 @@ async fn submit(
             "withdraw" => {
                 let command_id = form.command_id.as_deref().ok_or(Error::Malformed)?;
                 return store::withdraw(pool, authority, context, settings, command_id).await;
-            }
-            "approve" => {
-                let (id, digest) = form.preview()?;
-                return store::approve(pool, authority, context, settings, id, digest).await;
             }
             "execute" => {
                 let (preview_id, digest) = form.preview()?;
