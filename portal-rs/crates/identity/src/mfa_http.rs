@@ -1152,8 +1152,9 @@ async fn establish(
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    tx.commit().await.map_err(unavailable)?;
-    session::apply_rotation(session, rotation).await;
+    session::commit_rotation(session, tx, rotation)
+        .await
+        .map_err(unavailable)?;
     response
         .extensions_mut()
         .insert(crate::sessions_http::LoginRecorded);
@@ -1335,7 +1336,10 @@ async fn login(
         {
             // Nothing has run in this transaction yet, so it can start again.
             let begun = match pool.begin().await {
-                Err(error) if oteryn_db::reconnected(&pool, &error).await => pool.begin().await,
+                Err(error) => match oteryn_db::reconnected(&pool, &error).await {
+                    Some(connection) => sqlx::Transaction::begin(connection, None).await,
+                    None => Err(error),
+                },
                 begun => begun,
             };
             let mut tx = begun.map_err(unavailable)?;

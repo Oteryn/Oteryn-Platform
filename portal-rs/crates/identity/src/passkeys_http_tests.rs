@@ -1607,3 +1607,23 @@ async fn postgres_passkey_names_are_owner_scoped() -> Result<(), Box<dyn std::er
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_passkeys_delivers_confirmed_rotations() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (lost, relay) = crate::login_http::tests::exercise_rotation_commits(&mut db.pool).await?;
+    sqlx::raw_sql("CREATE FUNCTION check_destination() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN IF EXISTS (SELECT 1 FROM web_sessions WHERE session_id=NEW.session_id AND data ? 'oauth_return')
+THEN RAISE EXCEPTION 'destination still pending'; END IF; RETURN NULL; END $$;
+CREATE CONSTRAINT TRIGGER check_destination AFTER UPDATE ON web_sessions
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.account_id IS NOT NULL AND OLD.account_id IS NULL)
+EXECUTE FUNCTION check_destination()").execute(&db.pool).await?;
+    let (_, result, _) = finish_browser_login(&db, None, None).await;
+    assert_eq!(result["location"], RETURN_TARGET);
+    assert_eq!(lost.load(std::sync::atomic::Ordering::SeqCst), 1);
+    relay.abort();
+    db.close().await
+}

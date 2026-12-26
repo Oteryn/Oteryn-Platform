@@ -422,9 +422,10 @@ async fn begin_authenticate(
     if rotation.is_some() {
         response["csrf"] = binding.into();
     }
-    tx.commit().await?;
     if let Some((rotation, _)) = rotation {
-        session::apply_rotation(session, rotation).await;
+        session::commit_rotation(session, tx, rotation).await?;
+    } else {
+        tx.commit().await?;
     }
     Ok(response)
 }
@@ -487,14 +488,12 @@ async fn end_authenticate(
     )
     .await
     .map_err(|_| Error::Refused)?;
-    // The account and credential locks are held until the session is issued.
-    tx.commit().await?;
-    let session_hash = rotation.identity_hash();
-    session::apply_rotation(session, rotation).await;
-    let mut result = serde_json::json!({"ok":true});
     let target = target.or_else(|| report.as_deref().map(|report| report.path().to_owned()));
     let target =
-        crate::login_http::committed_return(&service.pool, &session_hash, target, checkout).await?;
+        crate::login_http::selected_return(&mut tx, &rotation.identity_hash(), target, checkout)
+            .await?;
+    session::commit_rotation(session, tx, rotation).await?;
+    let mut result = serde_json::json!({"ok":true});
     if let Some(target) = target {
         result["location"] = target.into();
     }

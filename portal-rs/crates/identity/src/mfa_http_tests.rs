@@ -4283,3 +4283,15 @@ async fn postgres_closed_connection_does_not_lose_a_trusted_device()
     pool.close().await;
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_mfa_delivers_confirmed_rotations() -> Result<(), Box<dyn std::error::Error>> {
+    let mut db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (lost, relay) = crate::login_http::tests::exercise_rotation_commits(&mut db.pool).await?;
+    browser_flow(&db, BrowserFlow::Standard).await?;
+    assert!(lost.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    relay.abort();
+    db.close().await
+}
