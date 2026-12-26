@@ -222,6 +222,7 @@ system-flag-oteryn-ip-bans-enabled = Włącza stronę blokad IP i polecenia blok
 system-flag-oteryn-journal-reports-enabled = Udostępnia widok raportów z dziennika.
 system-flag-oteryn-lcfa-enabled = Włącza odbiór danych o postaciach na koncie.
 system-flag-oteryn-league-enabled = Udostępnia moduł ligi.
+system-flag-oteryn-name-lock-stream-enabled = Włącza stronę blokad nazw i listę blokad odczytywaną przez grę.
 system-flag-oteryn-native-remembered-devices-enabled = Włącza zapamiętywanie urządzeń przy logowaniu w kliencie gry.
 system-flag-oteryn-payments-enabled = Włącza przetwarzanie płatności.
 system-flag-oteryn-playerdata-game-login-history-enabled = Pokazuje historię logowań do gry przy włączonym odczycie postępów.

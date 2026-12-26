@@ -249,6 +249,8 @@ devices, also supply its native HTTPS listener address and trust roots.
 | `OTERYN_IP_BANS_POLICY_REVISION` | Revision of the IP ban policy written into new commands; optional, default 1 | Whole number from 1 | Owner |
 | `OTERYN_IP_BANS_READER_IDENTITY` | Peer that reads IP ban commands | Single DNS SAN | Game peer certificate SAN |
 | `OTERYN_IP_BANS_RESULTS_IDENTITY` | Peer that returns IP ban results. Must differ from the reader | Single DNS SAN | Game peer certificate SAN |
+| `OTERYN_NAME_LOCK_STREAM_ENABLED` | Name lock staff page and stream route switch. A lock works only after the game reads it | Boolean | Owner and Game coordinator |
+| `OTERYN_NAME_LOCK_STREAM_IDENTITY` | Peer that reads name locks; used for nothing else | Single DNS SAN | Game peer certificate SAN |
 
 `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` is not a key of this file, so
 staging uses the default of 600 game login requests a minute. The

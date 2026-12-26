@@ -748,7 +748,7 @@ def guard_for(files, file, url, method, permission, permissions):
                 required = ["Access", "GameSanctionRead"] if method == "get" else re.findall(
                     r'Permission::(\w+)', policy
                 )
-            if group == "admin/src/console/ip_bans.rs" and method == "post":
+            if group in ("admin/src/console/ip_bans.rs", "admin/src/console/name_locks.rs") and method == "post":
                 required.append(section(files[file], r'async fn may_change.*?Permission::(\w+)'))
             if group == "community/src/worlds/uptime.rs":
                 required = ["Access", section(files[file], r'const NOTICE_PERMISSION: Permission = Permission::(\w+)')]

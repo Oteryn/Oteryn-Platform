@@ -86,6 +86,7 @@ impl Diagnostics {
             "GAME_AUTH_NATIVE_EVIDENCE_ENABLED",
             oteryn_admin::ip_bans::FLAG,
             "OTERYN_LCFA_ENABLED",
+            oteryn_admin::name_locks::FLAG,
             "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED",
             "PORTAL_NATIVE_ADMISSIONS_ENABLED",
             admission::GRANTS_ENABLED,
@@ -143,6 +144,15 @@ impl Diagnostics {
                     && set(oteryn_support::sanctions::ip_bans::READER_IDENTITY)
                     && set(oteryn_support::sanctions::ip_bans::RESULTS_IDENTITY),
                 "OTERYN_IP_BANS_ENABLED OTERYN_IP_BANS_POLICY_REVISION OTERYN_IP_BANS_READER_IDENTITY OTERYN_IP_BANS_RESULTS_IDENTITY OTERYN_ADMIN_PANEL OTERYN_ADMIN_CONSOLE",
+            );
+        }
+        if enabled(oteryn_admin::name_locks::FLAG) {
+            self.require(
+                enabled("OTERYN_ADMIN_PANEL")
+                    && enabled("OTERYN_ADMIN_CONSOLE")
+                    && std::env::var(oteryn_admin::name_locks::IDENTITY)
+                        .is_ok_and(|value| !value.is_empty()),
+                "OTERYN_NAME_LOCK_STREAM_ENABLED OTERYN_NAME_LOCK_STREAM_IDENTITY OTERYN_ADMIN_PANEL OTERYN_ADMIN_CONSOLE",
             );
         }
         if let Some(db) = db {

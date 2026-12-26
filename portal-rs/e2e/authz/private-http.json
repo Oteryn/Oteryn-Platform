@@ -721,12 +721,21 @@
   },
   {
     "method": "POST",
+    "path": "/internal/v1/support/character-name-locks/stream/read",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/support/src/sanctions/name_locks.rs:170",
+    "localLimit": "The standard private profile does not configure the name lock stream identity.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:732"
+  },
+  {
+    "method": "POST",
     "path": "/internal/v2/support/enforcement-commands/commands/read",
     "peer": "bootstrap-intents",
     "status": 503,
     "source": "crates/support/src/sanctions/ip_bans.rs:537",
     "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:726"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:727"
   },
   {
     "method": "POST",
@@ -735,7 +744,7 @@
     "status": 503,
     "source": "crates/support/src/sanctions/ip_bans.rs:538",
     "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:726"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:727"
   },
   {
     "method": "POST",
@@ -744,7 +753,7 @@
     "status": 503,
     "source": "crates/support/src/sanctions/ip_bans.rs:543",
     "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:726"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:727"
   },
   {
     "method": "POST",
@@ -753,7 +762,7 @@
     "status": 503,
     "source": "crates/support/src/sanctions/ip_bans.rs:536",
     "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:726"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:727"
   },
   {
     "method": "POST",

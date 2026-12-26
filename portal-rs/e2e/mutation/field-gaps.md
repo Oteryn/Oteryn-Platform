@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 718 | 705 |
+| admin | 729 | 716 |
 | content | 153 | 153 |
 | identity | 140 | 140 |
 | web | 98 | 98 |
@@ -169,6 +169,9 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/mail_outbox.html:80` · `POST /admin/mail-outbox/retry-kind` · `filters`, `kind`, `request_id`
 - `templates/admin/mail_outbox.html:116` · `POST /admin/mail-outbox/cancel` · `attempts`, `filters`, `id`
 - `templates/admin/mail_outbox.html:116` · `POST /admin/mail-outbox/retry` · `attempts`, `filters`, `id`
+- `templates/admin/name_locks.html:19` · `POST /{lang}/admin/console/name-locks` · `action`, `character`, `days`, `note`, `reason`
+- `templates/admin/name_locks.html:41` · `POST /{lang}/admin/console/name-locks/step-up` · `code`
+- `templates/admin/name_locks.html:70` · `POST /{lang}/admin/console/name-locks` · `action`, `lock`, `note`, `reason`, `revision`
 - `templates/admin/newsletter/index.html:17` · `POST /admin/newsletter` · `audience`, `body_en`, `body_pl`, `request_key`, `subject_en`, `subject_pl`
 - `templates/admin/newsletter/preview.html:38` · `POST /admin/newsletter/{id}/test` · `locale`
 - `templates/admin/newsletter/preview.html:52` · `POST /admin/newsletter/{id}/send` · `current_password`

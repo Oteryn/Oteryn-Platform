@@ -211,6 +211,22 @@ impl Operator {
                     FROM character_restore_receipts r
                     WHERE r.id=$1 AND r.operation_id=o.operation_id AND o.namelock_stream_id IS NOT NULL")
                     .bind(receipt_id).execute(&mut *tx).await?;
+                let renamed: Option<(Uuid, String)> = sqlx::query_as(
+                    "SELECT o.character_id,r.receipt_json::jsonb->>'name'
+                     FROM character_service_orders o
+                     JOIN character_restore_receipts r USING (operation_id)
+                     WHERE r.id=$1 AND r.receipt_json::jsonb->>'command'=$2
+                       AND r.receipt_json::jsonb->>'outcome'='COMMITTED'",
+                )
+                .bind(receipt_id)
+                .bind(crate::commands::services::RENAME)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((character, name)) = renamed {
+                    crate::services::namelock::renamed(&mut tx, character, &name)
+                        .await
+                        .map_err(|_| Error::Unavailable)?;
+                }
                 let reserved: Option<(Uuid, Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
                     "SELECT o.operation_id,o.account_id,o.settlement_id,o.reservation_id,
                             r.receipt_json::jsonb->>'outcome'='COMMITTED'

@@ -222,6 +222,7 @@ system-flag-oteryn-ip-bans-enabled = Enables the IP ban page and the ban command
 system-flag-oteryn-journal-reports-enabled = Enables the journal reports view.
 system-flag-oteryn-lcfa-enabled = Enables the character portfolio feed.
 system-flag-oteryn-league-enabled = Enables the League module.
+system-flag-oteryn-name-lock-stream-enabled = Enables the name lock page and the list of name locks the game reads.
 system-flag-oteryn-native-remembered-devices-enabled = Enables remembered devices for native sign-in.
 system-flag-oteryn-payments-enabled = Enables payment processing.
 system-flag-oteryn-playerdata-game-login-history-enabled = Shows Game login history when progress reads are enabled.

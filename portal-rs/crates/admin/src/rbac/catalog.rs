@@ -854,6 +854,12 @@ pub const ADMIN_PANEL_SECTIONS: &[(&str, &str, Permission, Option<&str>)] = &[
         Some("OTERYN_IP_BANS_ENABLED"),
     ),
     (
+        "/{lang}/admin/console/name-locks",
+        "panel-name-locks",
+        Permission::GameSanctionRead,
+        Some("OTERYN_NAME_LOCK_STREAM_ENABLED"),
+    ),
+    (
         "/admin/{lang}/bazaar",
         "panel-bazaar",
         Permission::ManageMarketplace,

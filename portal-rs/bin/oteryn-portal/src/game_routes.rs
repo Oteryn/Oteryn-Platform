@@ -23,6 +23,7 @@
 //! | `support/enforcement-commands/results` | `PORTAL_GAME_ENFORCEMENT_ENABLED` | `PORTAL_GAME_ENFORCEMENT_RESULTS_IDENTITY` |
 //! | v2 `support/enforcement-commands/{stream/read,commands/read,reconcile/read}` (IP bans) | `OTERYN_IP_BANS_ENABLED` | `OTERYN_IP_BANS_READER_IDENTITY` |
 //! | v2 `support/enforcement-commands/results` (IP bans) | `OTERYN_IP_BANS_ENABLED` | `OTERYN_IP_BANS_RESULTS_IDENTITY` |
+//! | `support/character-name-locks/stream/read` | `OTERYN_NAME_LOCK_STREAM_ENABLED` | `OTERYN_NAME_LOCK_STREAM_IDENTITY` |
 //!
 //! With restore enabled, enforcement results also require the reconciliation
 //! participant, a qualified environment, a mounted restore route and dedicated
@@ -60,7 +61,7 @@ use oteryn_internal_api::{
 };
 use oteryn_playerdata::{journal, sessions};
 use oteryn_store::{delivery, loyalty, premium, premium::profile_b, purchase};
-use oteryn_support::sanctions::{enforcement, ip_bans};
+use oteryn_support::sanctions::{enforcement, ip_bans, name_locks};
 use sqlx::PgPool;
 use std::{collections::BTreeMap, sync::Arc};
 use tower::ServiceExt;
@@ -728,6 +729,11 @@ impl Routes {
             valid && ip_bans::enabled(get),
             identities.clone(),
         );
+        let name_locks = name_locks::router(
+            pool.clone(),
+            valid && name_locks::enabled(get),
+            identities.clone(),
+        );
         // G-4 character families: ingest only on this listener; the T24
         // prerequisite and APP_ENV are checked in `ingest_config`.
         let mut g4 = families::ingest_config(get);
@@ -781,6 +787,7 @@ impl Routes {
                 .merge(purchase)
                 .merge(enforcement)
                 .merge(ip_bans)
+                .merge(name_locks)
                 .merge(online)
                 .merge(character_families),
             diverted: Diverted {
@@ -876,10 +883,12 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
                 enforcement::RESULTS_IDENTITY => enforcement::RESULTS_GROUP,
                 ip_bans::READER_IDENTITY => ip_bans::READER_GROUP,
                 ip_bans::RESULTS_IDENTITY => ip_bans::RESULTS_GROUP,
+                name_locks::IDENTITY => name_locks::GROUP,
                 other => other,
             };
-            let dns_only =
-                group.starts_with("support-enforcement-") || group.starts_with("support-ip-ban-");
+            let dns_only = group.starts_with("support-enforcement-")
+                || group.starts_with("support-ip-ban-")
+                || group == name_locks::GROUP;
             if dns_only && !dns_name(raw) {
                 return Err(ConfigError);
             }

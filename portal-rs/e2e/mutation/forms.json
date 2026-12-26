@@ -1450,6 +1450,61 @@
       ]
     },
     {
+      "source": "templates/admin/name_locks.html:19",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/name-locks",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "character",
+        "days",
+        "reason",
+        "note"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "issue"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/name_locks.html:41",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/name-locks/step-up",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "code"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/name_locks.html:70",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/name-locks",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "lock",
+        "revision",
+        "reason",
+        "note"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "lift"
+        },
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/newsletter/index.html:17",
       "ordinal": 1,
       "action": "/admin/newsletter",
@@ -7232,7 +7287,7 @@
       "route": "/console/agents",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:715",
+          "source": "crates/admin/src/console/mod.rs:716",
           "handler": "submit::"
         }
       ]
@@ -7242,7 +7297,7 @@
       "route": "/console/analytics-catalog",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:719",
+          "source": "crates/admin/src/console/mod.rs:720",
           "handler": "submit::"
         }
       ]
@@ -7332,7 +7387,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:699",
+          "source": "crates/admin/src/console/mod.rs:700",
           "handler": "submit::"
         }
       ]
@@ -7342,7 +7397,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:711",
+          "source": "crates/admin/src/console/mod.rs:712",
           "handler": "submit::"
         }
       ]
@@ -7492,7 +7547,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:707",
+          "source": "crates/admin/src/console/mod.rs:708",
           "handler": "submit::"
         }
       ]
@@ -7512,7 +7567,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:703",
+          "source": "crates/admin/src/console/mod.rs:704",
           "handler": "submit::"
         }
       ]
@@ -8313,6 +8368,26 @@
       "sources": [
         {
           "source": "crates/admin/src/console/ip_bans.rs:70",
+          "handler": "step_up"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/name-locks",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/name_locks.rs:61",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/name-locks/step-up",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/name_locks.rs:62",
           "handler": "step_up"
         }
       ]

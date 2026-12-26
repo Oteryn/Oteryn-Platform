@@ -10,8 +10,9 @@ pub struct Decision<'a> {
     pub expires_at: Option<&'a str>,
 }
 
-/// Called only after verifying the Game decision. Publication also serializes
-/// first insertion with owner issuance and replacement receipts.
+/// Called only after verifying the Game decision, or by [`issue`] and its siblings for
+/// a Platform decision. Publication also serializes first insertion with owner issuance
+/// and replacement receipts.
 pub async fn apply(
     tx: &mut Transaction<'_, Postgres>,
     decision: Decision<'_>,
@@ -48,6 +49,193 @@ pub async fn apply(
         if !compatible {
             return Err(Error::Conflict);
         }
+    }
+    Ok(())
+}
+
+/// The one mapping from a Platform name lock reason to the `reason_code` of
+/// `OTERYN_GAME_NAME_LOCK_STREAM_V1`; `SOURCE.md` beside its fixtures repeats it for
+/// the Game line. Numbers are never reused; add new ones at the end.
+pub const REASONS: &[(u16, &str)] = &[
+    (1, "OFFENSIVE_NAME"),
+    (2, "IMPERSONATION"),
+    (3, "NAME_RULE"),
+    (4, "APPEAL_ACCEPTED"),
+    (5, "DECIDED_BY_MISTAKE"),
+    (6, CHARACTER_RENAMED),
+];
+/// Written when a committed rename ends a lock; staff do not choose it.
+const CHARACTER_RENAMED: &str = "CHARACTER_RENAMED";
+
+/// The staff member behind a decision, with a private note.
+#[derive(Debug, Clone, Copy)]
+pub struct DecidedBy<'a> {
+    pub account: Uuid,
+    pub note: &'a str,
+}
+
+async fn lock_publication(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Apply one new Platform revision and append it to the stream the game reads, in
+/// the caller's transaction.
+async fn publish(
+    tx: &mut Transaction<'_, Postgres>,
+    decision: Decision<'_>,
+    locked_name: &str,
+    by: Option<DecidedBy<'_>>,
+) -> Result<(), Error> {
+    let reason = REASONS
+        .iter()
+        .find(|(_, code)| *code == decision.reason)
+        .map(|(number, _)| i32::from(*number))
+        .ok_or(Error::BadInput)?;
+    let stream = decision.stream;
+    apply(tx, decision).await?;
+    sqlx::query(
+        "INSERT INTO character_name_lock_revisions
+           (position,stream_id,character_id,decision_revision,state,reason_code,expires_at_ms,
+            locked_name,note,decided_by)
+         SELECT coalesce((SELECT max(position) FROM character_name_lock_revisions),0)+1,
+                stream_id,character_id,decision_revision,upper(state),$2,
+                floor(extract(epoch FROM expires_at)*1000)::bigint,$3,$4,$5
+           FROM character_namelocks WHERE stream_id=$1",
+    )
+    .bind(stream)
+    .bind(reason)
+    .bind(locked_name)
+    .bind(by.map(|by| by.note))
+    .bind(by.map(|by| by.account))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Lock the current name of a character, for whole days or without an end. A
+/// character has at most one running Platform lock. The caller authorizes and audits.
+pub async fn issue(
+    tx: &mut Transaction<'_, Postgres>,
+    (character, name): (Uuid, &str),
+    reason: &str,
+    days: Option<i32>,
+    by: DecidedBy<'_>,
+) -> Result<Uuid, Error> {
+    lock_publication(tx).await?;
+    let (locked, expires_at): (bool, Option<String>) = sqlx::query_as(
+        "SELECT EXISTS(SELECT FROM character_namelocks n WHERE n.character_id=$1
+                  AND n.state='active' AND (n.expires_at IS NULL OR n.expires_at>clock_timestamp())
+                  AND EXISTS(SELECT FROM character_name_lock_revisions r WHERE r.stream_id=n.stream_id)),
+                date_trunc('milliseconds',clock_timestamp()+make_interval(days=>$2))::text",
+    )
+    .bind(character)
+    .bind(days)
+    .fetch_one(&mut **tx)
+    .await?;
+    if locked {
+        return Err(Error::Conflict);
+    }
+    let stream = Uuid::now_v7();
+    publish(
+        tx,
+        Decision {
+            character,
+            stream,
+            revision: 1,
+            state: "active",
+            reason,
+            expires_at: expires_at.as_deref(),
+        },
+        name,
+        Some(by),
+    )
+    .await?;
+    Ok(stream)
+}
+
+/// Lift a Platform lock at the revision the staff member saw. A lifted lock stays
+/// lifted; a new decision is a new stream. Returns the character.
+pub async fn lift(
+    tx: &mut Transaction<'_, Postgres>,
+    (stream, expected): (Uuid, i64),
+    reason: &str,
+    by: DecidedBy<'_>,
+) -> Result<Uuid, Error> {
+    lock_publication(tx).await?;
+    let (character, revision, state, expires_at, name): (
+        Uuid,
+        i64,
+        String,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT n.character_id,n.decision_revision,n.state,n.expires_at::text,r.locked_name
+               FROM character_namelocks n JOIN character_name_lock_revisions r
+                 ON r.stream_id=n.stream_id AND r.decision_revision=n.decision_revision
+              WHERE n.stream_id=$1",
+    )
+    .bind(stream)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+    if state != "active" || revision != expected {
+        return Err(Error::Conflict);
+    }
+    publish(
+        tx,
+        Decision {
+            character,
+            stream,
+            revision: revision + 1,
+            state: "lifted",
+            reason,
+            expires_at: expires_at.as_deref(),
+        },
+        &name,
+        Some(by),
+    )
+    .await?;
+    Ok(character)
+}
+
+/// The game committed a rename: lift every Platform lock decided for another name.
+/// A lock already decided for the new name stays. Independent of any flag, because a
+/// lock left active would lock the new name after the game reads the stream again.
+pub async fn renamed(
+    tx: &mut Transaction<'_, Postgres>,
+    character: Uuid,
+    new_name: &str,
+) -> Result<(), Error> {
+    lock_publication(tx).await?;
+    let ended: Vec<(Uuid, i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT n.stream_id,n.decision_revision,n.expires_at::text,r.locked_name
+           FROM character_namelocks n JOIN character_name_lock_revisions r
+             ON r.stream_id=n.stream_id AND r.decision_revision=n.decision_revision
+          WHERE n.character_id=$1 AND n.state='active' AND lower(r.locked_name)<>lower($2)
+          ORDER BY n.stream_id",
+    )
+    .bind(character)
+    .bind(new_name)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (stream, revision, expires_at, name) in ended {
+        publish(
+            tx,
+            Decision {
+                character,
+                stream,
+                revision: revision + 1,
+                state: "lifted",
+                reason: CHARACTER_RENAMED,
+                expires_at: expires_at.as_deref(),
+            },
+            &name,
+            None,
+        )
+        .await?;
     }
     Ok(())
 }

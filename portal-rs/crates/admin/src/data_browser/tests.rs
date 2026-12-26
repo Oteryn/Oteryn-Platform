@@ -355,6 +355,7 @@ const READ_ONLY: &[&str] = &[
     // Written by the game or a worker: records, positions, totals and health.
     "achievement_*",
     "analytics_cache",
+    "character_name_lock_revisions",
     "community_ingest_budgets",
     "dashboard_login_failures",
     "ip_ban*",

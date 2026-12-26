@@ -23,6 +23,28 @@ pub(super) async fn project_namelock(
     {
         return Ok(());
     }
+    let failed = |error| match error {
+        oteryn_characters::commands::Error::Conflict => Error::Conflict,
+        _ => Error::Unavailable,
+    };
+    let id = |raw: Option<&str>| {
+        raw.and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or(Error::InvalidInput)
+    };
+    if request.operation == catalog::RENAME {
+        // A result that does not qualify is refused elsewhere; it renames nothing here.
+        if !result_schema::valid_operation_result(
+            &request.operation,
+            request.operation_version,
+            &request.params,
+            result,
+        ) {
+            return Ok(());
+        }
+        let name = result["name"].as_str().ok_or(Error::InvalidInput)?;
+        let character = id(request.target.character_id.as_deref())?;
+        return namelock::renamed(tx, character, name).await.map_err(failed);
+    }
     let (stream, revision, state, expiry) = match request.operation.as_str() {
         "staff.namelock" => (
             "sanction_id",
@@ -45,10 +67,6 @@ pub(super) async fn project_namelock(
     ) {
         return Err(Error::InvalidInput);
     }
-    let id = |raw: Option<&str>| {
-        raw.and_then(|value| Uuid::parse_str(value).ok())
-            .ok_or(Error::InvalidInput)
-    };
     namelock::apply(
         tx,
         namelock::Decision {
@@ -61,10 +79,7 @@ pub(super) async fn project_namelock(
         },
     )
     .await
-    .map_err(|error| match error {
-        oteryn_characters::commands::Error::Conflict => Error::Conflict,
-        _ => Error::Unavailable,
-    })
+    .map_err(failed)
 }
 
 /// Results recorded before the lock projection existed never reached it. An

@@ -735,6 +735,14 @@ impl Services {
                 .execute(&mut *tx)
                 .await?;
             }
+            if committed && wire::string(&v, "command")? == wire::RENAME {
+                namelock::renamed(
+                    &mut tx,
+                    row.try_get("character_id")?,
+                    wire::string(&v, "name")?,
+                )
+                .await?;
+            }
             if financial == "RESERVED" {
                 next = self
                     .reconcile_reserved_in(

@@ -499,6 +499,7 @@ The full-shell harness enables every literal `*_ENABLED` switch discovered in cr
 | `OTERYN_DOWNLOADS_ENABLED` | `true` |
 | `OTERYN_ENV` | `testing` |
 | `OTERYN_IP_BANS_ENABLED` | `true` |
+| `OTERYN_NAME_LOCK_STREAM_ENABLED` | `true` |
 | `OTERYN_JOURNAL_REPORTS_ENABLED` | `true` |
 | `OTERYN_LCFA_ENABLED` | `true` |
 | `OTERYN_LEAGUE_ENABLED` | `true` |

@@ -499,6 +499,7 @@ panel-accounts = Wyszukiwanie kont
 panel-bazaar = Moderacja Bazaru
 panel-host = Host gry
 panel-ip-bans = Blokady IP
+panel-name-locks = Blokady nazw
 panel-game-overview = Przegląd gry
 panel-worlds = Światy
 panel-nodes = Węzły

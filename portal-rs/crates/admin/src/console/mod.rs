@@ -34,6 +34,7 @@ pub(crate) mod integrity;
 mod integrity_rules;
 pub(crate) mod ip_bans;
 mod monitoring;
+pub(crate) mod name_locks;
 mod nodes;
 mod world_daily;
 mod world_ops;

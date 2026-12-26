@@ -7,6 +7,7 @@ pub mod downloads;
 mod errors;
 pub mod host_lifecycle;
 pub mod ip_bans;
+pub mod name_locks;
 pub mod rbac;
 
 mod hireling_status;

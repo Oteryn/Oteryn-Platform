@@ -3444,6 +3444,59 @@
     ]
   },
   {
+    "template": "templates/admin/name_locks.html",
+    "line": 19,
+    "action": "/{lang}/admin/console/name-locks",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/name-locks",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "character",
+      "days",
+      "note",
+      "reason"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/name_locks.html",
+    "line": 41,
+    "action": "/{lang}/admin/console/name-locks/step-up",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/name-locks/step-up",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "code"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/name_locks.html",
+    "line": 70,
+    "action": "/{lang}/admin/console/name-locks",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/name-locks",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "lock",
+      "note",
+      "reason",
+      "revision"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/newsletter/index.html",
     "line": 17,
     "action": "/admin/newsletter",
