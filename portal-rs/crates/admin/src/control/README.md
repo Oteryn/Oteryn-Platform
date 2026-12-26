@@ -142,6 +142,14 @@ The pinned phase-2 vectors use wire operation version 1, including
 `analytics.query`. The signed `query_id` selects its named params and result
 schemas.
 
+`PORTAL_ADMIN_ANALYTICS_OVERVIEW_ENABLED=true` also admits version 2 of an
+allowlisted `analytics.query`, the activity form pinned in
+`fixtures/analytics-forms/SOURCE.md`. It is off by default. Hello then omits a
+version 2 entry and no version 2 request can be signed or delivered. A named
+form is valid at its own version alone: `players_online`, `ccu_peak`, `dau`,
+`session_length` and `queue_drops` at version 2, every other form at version 1.
+`kills_by_creature` has a Game schema but no executor, so it is not pinned here.
+
 Trusted callers configure a store with the same allowlist and use
 `Store::enqueue_phase2` with the existing signer. The store signs a 60-second
 request and records its admission in the existing audit log. The caller owns

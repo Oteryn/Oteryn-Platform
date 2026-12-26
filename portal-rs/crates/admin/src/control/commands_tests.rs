@@ -2921,7 +2921,7 @@ fn unpinned_analytics_forms_fail_closed() -> Result<(), Box<dyn std::error::Erro
         params,
         result
     ));
-    // Game added these named forms after the earlier pin; Platform has no schema pair.
+    // The bodies carry another form's fields; `kills_by_creature` also has no schema pair here.
     for form in ["house_occupancy", "kills_by_creature"] {
         let mut params = params.clone();
         params["query_id"] = json!(form);

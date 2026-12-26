@@ -319,6 +319,7 @@ impl StoredChannel {
             risk,
             admission,
         } = query;
+        let version = control::result_schema::request_version(operation, &params);
         if !control::catalog::valid_read_target(operation, &target) {
             return Err(Error::Read(GameReadError::InvalidTarget));
         }
@@ -390,7 +391,7 @@ impl StoredChannel {
         {
             return Err(Error::Unavailable);
         }
-        let phase2 = self.phase2_enabled(operation);
+        let phase2 = self.store.phase2_query(operation, version).is_some();
         let unscoped_alerts =
             operation == "ops.alerts.list" && target.world_id.is_none() && target.node_id.is_none();
         if unscoped_alerts {
@@ -401,7 +402,7 @@ impl StoredChannel {
                 .map_err(|_| Error::Unavailable)?;
             let mut eligible = agents
                 .iter()
-                .filter(|agent| self.phase2_agent_ready(agent, operation));
+                .filter(|agent| self.phase2_agent_ready(agent, operation, version));
             if eligible.next().is_none_or(|current| {
                 current.agent_id != agent.agent_id || current.owner_epoch != agent.owner_epoch
             }) || eligible.next().is_some()
@@ -433,7 +434,7 @@ impl StoredChannel {
         .bind(agent.owner_epoch)
         .bind(&target.world_id)
         .bind(&target.node_id)
-        .bind(json!([{"operation":operation,"operation_version":1,"kind":"query"}]))
+        .bind(json!([{"operation":operation,"operation_version":version,"kind":"query"}]))
         .bind(agent_bound_search)
         .bind(phase2 || control::catalog::AGENT_CATALOG_READS.contains(&operation))
         .fetch_one(&mut *tx)
@@ -487,7 +488,7 @@ impl StoredChannel {
              JOIN audit_log admitted ON admitted.request_id=r.request_id AND admitted.actor=r.actor
                  AND admitted.action='console.query.admitted'
              WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
-                 AND r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
+                 AND r.kind='query' AND r.operation_version=$10 AND NOT r.dry_run
                  AND r.issued_at<=clock_timestamp() AND r.expires_at>clock_timestamp()
                  AND (
                      (r.status='queued' AND (NOT $7::bool OR admitted.target=$5)
@@ -510,6 +511,7 @@ impl StoredChannel {
         .bind(control::catalog::global_read(operation) || agent_bound_search || unscoped_alerts)
         .bind(agent_bound_search || unscoped_alerts || control::catalog::AGENT_CATALOG_READS.contains(&operation))
         .bind(matches!(admission, QueryAdmission::Snapshot))
+        .bind(version)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(request) = existing {
@@ -528,7 +530,7 @@ impl StoredChannel {
             request_id,
             admin_operation_id: request_id,
             operation: operation.into(),
-            operation_version: 1,
+            operation_version: version.unsigned_abs(),
             kind: signer::Kind::Query,
             target: signer::Target {
                 world_id: target.world_id.clone(),
@@ -560,7 +562,7 @@ impl StoredChannel {
             signer_key_id: key_id.clone(),
             signature: String::new(),
         };
-        let phase2 = self.phase2_enabled(operation);
+        let phase2 = self.store.phase2_query(operation, version).is_some();
         if !phase2 {
             ring.sign(&mut envelope, key_id, now.unix_timestamp())
                 .map_err(|_| Error::Unavailable)?;
@@ -583,7 +585,7 @@ impl StoredChannel {
                         request_id,
                         admin_operation_id: request_id,
                         operation: operation.into(),
-                        operation_version: 1,
+                        operation_version: version,
                         kind: control::Kind::Query,
                         target,
                         params,
