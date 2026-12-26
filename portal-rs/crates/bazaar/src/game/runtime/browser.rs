@@ -80,6 +80,8 @@ struct Card {
 }
 #[derive(Debug, sqlx::FromRow)]
 struct SaleAmounts {
+    id: Uuid,
+    gross: i64,
     commission: i64,
     seller_net: i64,
 }
@@ -161,7 +163,7 @@ struct Payment {
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/bazaar/discovery\">{{ self.text(\"discovery-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a> <a href=\"/{{ lang }}/bazaar/readiness\">{{ self.readiness_label() }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% if let Some(key) = guidance %}<p>{{ self.text(key) }}</p>{% endif %}{% endif %}{% if create %}{% if character_listings %}{% include \"bazaar/listing_deposit_quote.html\" %}{% endif %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\">{% if restricted_currency_pairs %}<input type=\"hidden\" name=\"currency\" value=\"PAIR\"><label>{{ self.text(\"auction-type\") }}<select name=\"kind\">{% if character_listings %}<option value=\"character-gold\">{{ character_label }} · {{ self.text(\"gold\") }}</option>{% endif %}<option value=\"item-coins\">{{ item_label }} · {{ self.text(\"coins\") }}</option><option value=\"item-gold\">{{ item_label }} · {{ self.text(\"gold\") }}</option></select></label>{% if character_listings %}<p>{{ self.text(\"character-coins-unavailable\") }}</p>{% endif %}{% else %}<label>{{ kind_label }}<select name=\"kind\">{% if character_listings %}<option value=\"character\">{{ character_label }}</option>{% endif %}<option value=\"item\">{{ item_label }}</option></select></label>{% endif %}<label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label>{% if !restricted_currency_pairs %}<label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">{{ self.text(\"coins\") }}</option><option value=\"GOLD\">{{ self.text(\"gold\") }}</option></select></label>{% endif %}<label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ self.text(card.currency_key) }}{% if let Some(unit) = card.unit %} · {{ unit }} {{ self.text(card.currency_key) }} {{ self.text(\"per-item\") }}{% endif %}</p>{% if card.unusual_price %}<p>{{ self.text(\"unusual-price\") }}</p>{% endif %}<p role=\"status\">{{ self.text(card.status) }}</p>{% if card.state != \"draft\" %}<p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% endif %}{% if detail && card.sign_in %}<a href=\"/{{ lang }}/login\">{{ self.text(\"login-bid\") }}</a>{% endif %}{% if card.controls.resume %}<a href=\"/{{ lang }}/account/sudo\">{{ self.text(\"verify-resume\") }}</a>{% endif %}{% include \"bazaar/auction_payment.html\" %}{% if let Some((label, amount)) = card.deposit %}<p>{{ self.text(label) }}: {{ amount }} {{ self.text(\"deposit-coins\") }}</p>{% endif %}{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if can_report %}<p><a href=\"/{{ lang }}/account/bazaar/{{ card.id }}/report\">{{ self.report_label() }}</a></p>{% endif %}{% if featured %}<p><span class=\"op-badge\">{{ self.moderation_text(\"featured\") }}</span></p>{% endif %}{% if let Some(seller) = seller %}<p><a href=\"/{{ lang }}/bazaar/sellers/{{ seller }}\">{{ self.moderation_text(\"seller-profile\") }}</a></p>{% endif %}{% if let Some(href) = feature_link %}<p><a href=\"{{ href }}\">{{ self.moderation_text(\"promote\") }}</a></p>{% endif %}{% if detail && (card.controls.resume || card.controls.can_cancel()) %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\">{% if card.controls.resume %}<button name=\"action\" value=\"resume\">{{ resume_label }}</button>{% endif %}{% if card.controls.can_cancel() %}<button name=\"action\" value=\"cancel\">{{ cancel_label }}</button>{% endif %}</form>{% endif %}{% if detail && card.can_bid %}<form method=\"post\" action=\"{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\"{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %} name=\"action\" value=\"bid\"{% endif %}>{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/bazaar/discovery\">{{ self.text(\"discovery-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> {% if crate::activity::enabled() %}<a href=\"/{{ lang }}/account/bazaar/activity?bids=true\">{{ self.bids_label() }}</a> {% endif %}<a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a> <a href=\"/{{ lang }}/bazaar/readiness\">{{ self.readiness_label() }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% if let Some(key) = guidance %}<p>{{ self.text(key) }}</p>{% endif %}{% endif %}{% if create %}{% if character_listings %}{% include \"bazaar/listing_deposit_quote.html\" %}{% endif %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\">{% if restricted_currency_pairs %}<input type=\"hidden\" name=\"currency\" value=\"PAIR\"><label>{{ self.text(\"auction-type\") }}<select name=\"kind\">{% if character_listings %}<option value=\"character-gold\">{{ character_label }} · {{ self.text(\"gold\") }}</option>{% endif %}<option value=\"item-coins\">{{ item_label }} · {{ self.text(\"coins\") }}</option><option value=\"item-gold\">{{ item_label }} · {{ self.text(\"gold\") }}</option></select></label>{% if character_listings %}<p>{{ self.text(\"character-coins-unavailable\") }}</p>{% endif %}{% else %}<label>{{ kind_label }}<select name=\"kind\">{% if character_listings %}<option value=\"character\">{{ character_label }}</option>{% endif %}<option value=\"item\">{{ item_label }}</option></select></label>{% endif %}<label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label>{% if !restricted_currency_pairs %}<label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">{{ self.text(\"coins\") }}</option><option value=\"GOLD\">{{ self.text(\"gold\") }}</option></select></label>{% endif %}<label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label>{% include \"bazaar/payout_preview.html\" %}<label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ self.text(card.currency_key) }}{% if let Some(unit) = card.unit %} · {{ unit }} {{ self.text(card.currency_key) }} {{ self.text(\"per-item\") }}{% endif %}</p>{% if card.unusual_price %}<p>{{ self.text(\"unusual-price\") }}</p>{% endif %}<p role=\"status\">{{ self.text(card.status) }}</p>{% if card.state != \"draft\" %}<p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% endif %}{% if detail && card.sign_in %}<a href=\"/{{ lang }}/login\">{{ self.text(\"login-bid\") }}</a>{% endif %}{% if card.controls.resume %}<a href=\"/{{ lang }}/account/sudo\">{{ self.text(\"verify-resume\") }}</a>{% endif %}{% include \"bazaar/auction_payment.html\" %}{% if let Some((label, amount)) = card.deposit %}<p>{{ self.text(label) }}: {{ amount }} {{ self.text(\"deposit-coins\") }}</p>{% endif %}{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if can_report %}<p><a href=\"/{{ lang }}/account/bazaar/{{ card.id }}/report\">{{ self.report_label() }}</a></p>{% endif %}{% if featured %}<p><span class=\"op-badge\">{{ self.moderation_text(\"featured\") }}</span></p>{% endif %}{% if let Some(seller) = seller %}<p><a href=\"/{{ lang }}/bazaar/sellers/{{ seller }}\">{{ self.moderation_text(\"seller-profile\") }}</a></p>{% endif %}{% if let Some(href) = feature_link %}<p><a href=\"{{ href }}\">{{ self.moderation_text(\"promote\") }}</a></p>{% endif %}{% if detail && (card.controls.resume || card.controls.can_cancel()) %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\">{% if card.controls.resume %}<button name=\"action\" value=\"resume\">{{ resume_label }}</button>{% endif %}{% if card.controls.can_cancel() %}<button name=\"action\" value=\"cancel\">{{ cancel_label }}</button>{% endif %}</form>{% endif %}{% if detail && card.can_bid %}<form method=\"post\" action=\"{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\"{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %} name=\"action\" value=\"bid\"{% endif %}>{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
     ext = "html",
     config = "src/characters/askama.toml"
 )]
@@ -231,6 +233,10 @@ fn translated_args(lang: &str, key: &str, args: Option<&fluent_bundle::FluentArg
         .unwrap_or_default()
 }
 impl<'a> Page<'a> {
+    fn bids_label(&self) -> String {
+        oteryn_ui::text(self.lang, "bazaar-activity-bids")
+    }
+
     fn readiness_label(&self) -> String {
         crate::characters::http::text(self.lang, "readiness-title")
     }
@@ -437,6 +443,7 @@ impl Runtime {
             )
             .route("/{locale}/account/bazaar", get(own))
             .route("/{locale}/account/bazaar/sell", get(new).post(create))
+            .route("/{locale}/account/bazaar/payout.js", get(payout_script))
             .route("/{locale}/bazaar/items/new", get(new))
             .route("/{locale}/bazaar/{listing}", get(detail))
             .route("/{locale}/bazaar/items/{listing}", get(detail))
@@ -642,21 +649,22 @@ impl Runtime {
                     .latest(&mut tx, row.id, Command::Unlock)
                     .await?
                     .is_some_and(|(_, receipt)| receipt.committed);
-            let sale = if completed && !finalizing && owner {
+            let sale: Option<SaleAmounts> = if completed && !finalizing && (owner || buyer) {
                 sqlx::query_as(
-                    "SELECT commission, seller_net FROM bazaar_settlements
-                     WHERE listing_id=$1 AND seller=$2 AND currency=$3 AND completed_at IS NOT NULL
+                    "SELECT id, amount AS gross, commission, seller_net FROM bazaar_settlements
+                     WHERE listing_id=$1 AND seller=$2 AND $4 IN (buyer,seller) AND currency=$3 AND completed_at IS NOT NULL
                          AND ($3='coins' OR NOT EXISTS (
                              SELECT FROM bazaar_authority_gold_sales WHERE listing_id=$1
                          ))
                      UNION ALL
-                     SELECT fee_amount AS commission, seller_amount AS seller_net
+                     SELECT id, gross_amount AS gross, fee_amount AS commission, seller_amount AS seller_net
                      FROM bazaar_authority_gold_sales
-                     WHERE listing_id=$1 AND seller=$2 AND $3='gold' AND completed_at IS NOT NULL",
+                     WHERE listing_id=$1 AND seller=$2 AND $4 IN (buyer,seller) AND $3='gold' AND completed_at IS NOT NULL",
                 )
                 .bind(row.id)
                 .bind(row.owner)
                 .bind(row.currency)
+                .bind(actor)
                 .fetch_optional(&mut *tx)
                 .await?
             } else {
@@ -720,9 +728,10 @@ impl Runtime {
             } else {
                 None
             };
-            let proceeds = if self.config.coin_maturity && owner && row.currency == Currency::Coins
+            let proceeds = if let Some(receipt) = &sale
+                && row.currency == Currency::Coins
             {
-                seller_proceeds(&mut tx, row.id, row.owner).await?
+                seller_proceeds(&mut tx, receipt.id, row.owner).await?
             } else {
                 None
             };
@@ -817,7 +826,7 @@ impl Runtime {
 }
 async fn seller_proceeds(
     db: &mut PgConnection,
-    listing: Uuid,
+    sale: Uuid,
     seller: Uuid,
 ) -> Result<Option<Proceeds>, Error> {
     // This is the net sale credit by maturity, independent of subsequent spending.
@@ -828,11 +837,11 @@ async fn seller_proceeds(
          LEFT JOIN wallet_bazaar_sale_allocations a ON a.sale_id=s.id
          LEFT JOIN wallet_purchase_lots l ON l.purchase_id=a.seller_lot_id AND l.account_id=s.seller
              AND l.matures_at>statement_timestamp()
-         WHERE s.listing_id=$1 AND s.seller=$2 AND s.completed_at IS NOT NULL
+         WHERE s.id=$1 AND s.seller=$2 AND s.completed_at IS NOT NULL
              AND s.currency='coins'
          GROUP BY s.seller_net,l.matures_at ORDER BY l.matures_at",
     )
-    .bind(listing)
+    .bind(sale)
     .bind(seller)
     .fetch_all(db)
     .await?;
@@ -2225,6 +2234,17 @@ async fn detail(
     };
     answer(page, StatusCode::OK)
 }
+async fn payout_script(Path(lang): Path<String>) -> Response {
+    if locale(&lang).is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("payout.js"),
+    )
+        .into_response()
+}
+
 async fn new(
     HttpState(runtime): HttpState<Runtime>,
     Path(lang): Path<String>,
@@ -2621,7 +2641,9 @@ async fn candidate_page(
          LEFT JOIN coin_purchase_reversals reversal ON reversal.order_id=v.order_id
          WHERE ($1::uuid IS NULL OR l.id=$1)
            AND (a.listing_id IS NOT NULL OR (l.kind='item' AND l.owner=$3 AND ($2 OR $1 IS NOT NULL)))
-           AND (NOT $2 OR l.owner=$3 OR p.buyer=$3 OR f.buyer=$3 OR purchase.payer_account_id=$3)
+           AND (NOT $2 OR l.owner=$3 OR p.buyer=$3 OR f.buyer=$3 OR purchase.payer_account_id=$3
+                OR EXISTS(SELECT FROM bazaar_settlements s WHERE s.listing_id=l.id AND s.buyer=$3)
+                OR EXISTS(SELECT FROM bazaar_authority_gold_sales s WHERE s.listing_id=l.id AND s.buyer=$3))
            AND ((l.state='active' AND p.listing_id IS NULL AND (l.ends_at>clock_timestamp() OR l.leader=$3)) OR l.owner=$3 OR p.buyer=$3 OR f.buyer=$3 OR purchase.payer_account_id=$3
                 OR EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=l.id AND s.buyer=$3)
                 OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales s WHERE s.listing_id=l.id AND s.buyer=$3))
@@ -2725,6 +2747,32 @@ mod catalogue_tests {
             assert!(!en.is_empty() && !pl.is_empty(), "{key}");
             assert_ne!(en, pl, "{key}");
         }
+    }
+
+    #[test]
+    fn payout_preview_is_localized_before_submission() -> Result<(), askama::Error> {
+        for (lang, rate, label) in [
+            ("en", "2.5%", "You receive at the starting price"),
+            (
+                "pl",
+                "2,5%",
+                "Otrzymasz przy sprzedaży po cenie wywoławczej",
+            ),
+        ] {
+            let mut page = Page::new(lang);
+            assert!(!page.render()?.contains("payout.js"));
+            page.create = true;
+            page.character_listings = true;
+            page.deposit_amount = 50;
+            for paired in [true, false] {
+                page.restricted_currency_pairs = paired;
+                let html = page.render()?;
+                assert!(html.contains(rate) && html.contains(label));
+                assert!(html.contains(&format!("/{lang}/account/bazaar/payout.js")));
+                assert!(html.contains(&format!("50 {}", translated(lang, "deposit-coins"))));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -2979,7 +3027,26 @@ mod catalogue_tests {
             assert!(html.contains(&format!("<dt>{transferable}</dt><dd>5400 {currency}</dd>")));
             assert!(html.contains(&format!("<dt>{pending}</dt><dd>3600 {currency}</dd>")));
             assert!(html.contains(&format!("<dt>{date}</dt><dd>3600 {currency}</dd>")));
-            assert!(!render(&db, Some(buyer), lang).await?.contains(pending));
+            let buyer_html = render(&db, Some(buyer), lang).await?;
+            assert!(!buyer_html.contains(pending));
+            assert!(!buyer_html.contains(date));
+            for receipt in [&html, &buyer_html] {
+                assert!(receipt.contains(&sale.to_string()));
+                for (label, amount) in [
+                    ("sale-gross", 10000),
+                    ("sale-commission", 1000),
+                    ("sale-held", 3600),
+                ] {
+                    assert!(
+                        receipt
+                            .contains(&format!("{}: {amount} {currency}", translated(lang, label)))
+                    );
+                }
+            }
+            assert!(buyer_html.contains(&format!(
+                "{}: 9000 {currency}",
+                translated(lang, "seller-receives")
+            )));
             assert!(matches!(
                 render(&db, None, lang).await,
                 Err(error) if matches!(error.downcast_ref::<Error>(), Some(Error::NotFound))

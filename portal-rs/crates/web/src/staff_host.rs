@@ -5,6 +5,10 @@ use axum::http::{
     uri::{Authority, Scheme},
 };
 
+/// Request extension of the native listener: the origin its clients call.
+#[derive(Clone, Debug)]
+pub struct NativeOrigin(pub std::sync::Arc<str>);
+
 pub const DASHBOARD_LOGIN_PATH: &str = "/login?return_to=/admin";
 
 pub fn dashboard_return_requested(query: Option<&str>, headers: &HeaderMap, host: &str) -> bool {

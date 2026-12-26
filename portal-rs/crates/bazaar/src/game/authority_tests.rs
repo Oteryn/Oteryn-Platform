@@ -6299,6 +6299,20 @@ async fn gold_bid_audit_time_across_close(reattested: bool) {
             .execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
 
+        let app = crate::activity::router(db.pool.clone(), true);
+        let cookie = character_sale_session(&db, buyer).await;
+        let path = format!("/en/account/bazaar/activity?listing={listing}&bids=true");
+        let (status, html) = character_sale_get(&app, path.clone(), &cookie).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(html.contains("Bid pending"));
+        assert!(html.contains("Bid reserve: 12000 Gold"));
+        assert!(html.contains(&request.to_string()));
+        let seller = character_sale_session(&db, uid("11")).await;
+        assert_eq!(
+            character_sale_get(&app, path, &seller).await.0,
+            axum::http::StatusCode::NOT_FOUND
+        );
+
         if reattested {
             recovery_tests::recover(&mut db).await;
         }
@@ -7035,6 +7049,19 @@ async fn assert_completed_gold_payout_panels(db: &BrowserFixture, unlocked: bool
             assert!(html.contains(&format!(r#"data-state="{state}""#)));
             assert!(html.contains(&format!(r#"href="{detail}""#)));
             assert_eq!(html.contains(&proceeds), unlocked && is_seller);
+            for (key, amount) in [
+                ("sale-gross", 100),
+                ("sale-commission", 3),
+                ("sale-held", 0),
+            ] {
+                let text = runtime::browser_text(lang, key);
+                assert_eq!(html.contains(&format!("{text}: {amount} ")), unlocked);
+            }
+            let net = runtime::browser_text(lang, "seller-receives");
+            assert_eq!(
+                html.contains(&format!("{net}: 97 ")),
+                unlocked && !is_seller
+            );
         }
     }
 }

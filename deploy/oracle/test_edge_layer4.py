@@ -24,6 +24,7 @@ CADDYFILE = HERE / 'Caddyfile'
 GAME_HOST = 'game.oteryn.com'
 GAME_ALPN = 'oteryn-game/1'
 GAME_UPSTREAM = '172.18.0.11:7172'
+NATIVE_UPSTREAM = '172.18.0.12:9444'
 
 
 PLACEHOLDER = re.compile(r'\{\$([A-Z_]+):([^{}]+)\}')
@@ -65,7 +66,7 @@ class StaticContract(unittest.TestCase):
             'OTERYN_EDGE_PORTAL_HOST': 'oteryn.com', 'OTERYN_EDGE_PORTAL_SITE': 'oteryn.com',
             'OTERYN_EDGE_WWW_SITE': 'www.oteryn.com', 'OTERYN_EDGE_API_SITE': 'api.oteryn.com',
             'OTERYN_EDGE_LOGIN_HOST': 'login.oteryn.com', 'OTERYN_EDGE_GATEWAY_HOST': 'gateway.oteryn.com',
-            'OTERYN_EDGE_GAME_HOST': 'game.oteryn.com',
+            'OTERYN_EDGE_GAME_HOST': 'game.oteryn.com', 'OTERYN_EDGE_NATIVE_HOST': 'native.invalid',
         }
         text = CADDYFILE.read_text()
         self.assertEqual(set(PLACEHOLDER.findall(text)), set(defaults.items()))
@@ -77,7 +78,8 @@ class StaticContract(unittest.TestCase):
         self.assertNotIn('OTERYN_EDGE', (HERE / 'edge.compose.yml').read_text())
         overlay = (HERE / 'edge-test.compose.yml').read_text()
         # `:?` makes Compose refuse an unset or empty name before it creates anything.
-        names = {key for key in defaults if key.endswith('_HOST')} | {'OTERYN_EDGE_API_HOST'}
+        names = {key for key in defaults if key.endswith('_HOST')} - {'OTERYN_EDGE_NATIVE_HOST'} | {'OTERYN_EDGE_API_HOST'}
+        self.assertIn('\n      OTERYN_EDGE_NATIVE_HOST: ${OTERYN_EDGE_NATIVE_HOST:-native.invalid}\n', overlay)
         self.assertEqual(set(re.findall(r'(?m)^      ([A-Z_]+): \$\{\1:\?[^}]+\}$', overlay)), names)
         self.assertEqual(set(re.findall(r'(?m)^      (\w+_SITE): (\S+)\$\{(\w+):\?[^}]+\}$', overlay)), {
             ('OTERYN_EDGE_PORTAL_SITE', 'http://', 'OTERYN_EDGE_PORTAL_HOST'),
@@ -149,7 +151,7 @@ class StaticContract(unittest.TestCase):
             def start(changes):
                 return subprocess.run(['sh', '-ec', script], capture_output=True, text=True,
                                       env={'PATH': f'{temporary}:/usr/bin:/bin', 'OTERYN_EDGE_REDIRECT_HOSTS': '',
-                                           **names, **changes})
+                                           'OTERYN_EDGE_NATIVE_HOST': 'native.invalid', **names, **changes})
 
             result = start({})
             self.assertEqual((result.returncode, result.stdout), (
@@ -167,6 +169,12 @@ class StaticContract(unittest.TestCase):
                           'Oteryn.com', 'localhost', 'oteryn.com {', 'oteryn.com\nwww.oteryn.com', '-oteryn.com'):
                 with self.subTest(redirect=value):
                     result = start({'OTERYN_EDGE_REDIRECT_HOSTS': value})
+                    self.assertEqual((result.returncode, result.stdout), (78, ''))
+            # Only the login name, whose certificate this edge keeps, can be relayed.
+            self.assertEqual(start({'OTERYN_EDGE_NATIVE_HOST': names['OTERYN_EDGE_LOGIN_HOST']}).returncode, 0)
+            for value in ('', names['OTERYN_EDGE_GATEWAY_HOST'], 'login.oteryn.com', 'other.oteryn.com'):
+                with self.subTest(native=value):
+                    result = start({'OTERYN_EDGE_NATIVE_HOST': value})
                     self.assertEqual((result.returncode, result.stdout), (78, ''))
             for other in ('test-portal.oteryn.com', 'www.test-portal.oteryn.com'):
                 result = start({'OTERYN_EDGE_API_HOST': other})
@@ -307,11 +315,13 @@ class Passthrough(unittest.TestCase):
         threading.Thread(target=serve, daemon=True).start()
         self.https, self.http = free_port(), free_port()
         block = global_block(CADDYFILE.read_text()).replace(GAME_UPSTREAM, f'127.0.0.1:{upstream}')
+        block = block.replace(NATIVE_UPSTREAM, f'127.0.0.1:{self.native_server()}')
         block = block.replace('{\n', '{\n\tadmin off\n\tskip_install_trust\n\tlocal_certs\n'
                               f'\thttp_port {self.http}\n\thttps_port {self.https}\n', 1)
         config = self.directory / 'Caddyfile'
         config.write_text(block + '\n\nsite.oteryn.test {\n\ttls internal\n\trespond "http-app"\n}\n')
-        environment = dict(os.environ, XDG_DATA_HOME=str(self.directory / 'data'),
+        environment = dict(os.environ, OTERYN_EDGE_NATIVE_HOST='site2.oteryn.test',
+                           XDG_DATA_HOME=str(self.directory / 'data'),
                            XDG_CONFIG_HOME=str(self.directory / 'config'))
         self.caddy = subprocess.Popen([os.environ['OTERYN_EDGE_CADDY'], 'run', '--config', str(config),
                                        '--adapter', 'caddyfile'], env=environment,
@@ -333,6 +343,45 @@ class Passthrough(unittest.TestCase):
                 if time.monotonic() > end:
                     raise
                 time.sleep(0.1)
+
+    def native_server(self):
+        """A second TLS 1.3 server, for the name relayed to the portal's own listener."""
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.set_alpn_protocols(['http/1.1'])
+        context.load_cert_chain(self.cert, self.key)
+        listener = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(listener.close)
+
+        def serve():
+            while True:
+                try:
+                    raw, _ = listener.accept()
+                except OSError:
+                    return
+                try:
+                    with context.wrap_socket(raw, server_side=True) as tls:
+                        tls.sendall(b'PORTAL')
+                except (OSError, ssl.SSLError):
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+        return listener.getsockname()[1]
+
+    def test_the_native_name_is_relayed_raw_except_for_certificate_challenges(self):
+        # The certificate is the upstream's own one, so the edge did not terminate TLS.
+        context = ssl.create_default_context(cafile=str(self.cert))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.check_hostname = False
+        for alpn in (['http/1.1'], ['h2', 'http/1.1'], []):
+            with self.subTest(alpn=alpn), self.connect('site2.oteryn.test', alpn, context) as tls:
+                self.assertEqual(tls.version(), 'TLSv1.3')
+                self.assertEqual(tls.recv(6), b'PORTAL')
+        for name, alpn in (('site2.oteryn.test', ['acme-tls/1']), ('site.oteryn.test', ['http/1.1'])):
+            with self.subTest(name=name), self.assertRaises((ssl.SSLError, OSError)):
+                with self.connect(name, alpn, context) as tls:
+                    tls.recv(6)
+        self.assertEqual(self.seen_alpn, [])
 
     def tearDown(self):
         self.caddy.terminate()

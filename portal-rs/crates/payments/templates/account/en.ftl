@@ -95,3 +95,10 @@ statement-change = Change in available coins
 statement-reserved = Change in reserved coins
 statement-reference = Reference
 statement-payment = Payment amount
+
+method = Payment method
+test-method = Test payment
+coin-package = Coins in the package
+save-copy = Download original receipt
+ask-payment = Ask about this payment
+ask-terms = A support ticket does not start a refund. You can request a refund for unused coins if the order offers that option.

@@ -240,7 +240,8 @@ impl IssuerClient {
             else {
                 return false;
             };
-            response.status() == 200 && read_body(response.into_body(), 4096).await.is_ok()
+            // Both private issuer probes return an empty success response.
+            response.status() == 200 && read_body(response.into_body(), 0).await.is_ok()
         })
         .await
         .unwrap_or(false)

@@ -92,7 +92,13 @@ async fn refund_checkout_link_preserves_locale() -> TestResult {
         let path = crate::coin::checkout_path(Uuid::now_v7());
         page.rows.push(Entry {
             id: Uuid::now_v7(),
-            amount: "100 PLN".into(),
+            sale: Sale {
+                amount: "100 PLN".into(),
+                order: None,
+                coins: None,
+                sandbox: true,
+                support: false,
+            },
             status: locale.text("PAID"),
             date: "2026-01-01".into(),
             receipt: None,
@@ -282,7 +288,7 @@ async fn db_own_history_and_receipt_with_session() -> TestResult {
             "private, no-store"
         );
         let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert!(html.contains("1234 PLN"));
+        assert!(html.contains("<dd>PLN 12.34</dd>"));
         assert!(html.contains(&if path.ends_with(&invoice.to_string()) {
             invoice.to_string()
         } else {
@@ -980,5 +986,101 @@ async fn postgres_statement_browser_credit_and_receipt() -> TestResult {
             assert!(text.contains("Paid") && text.contains(expected));
         }
     }
+    db.finish().await
+}
+
+#[test]
+fn sandbox_receipt_links_use_the_payment_in_both_languages() -> TestResult {
+    for lang in ["en", "pl"] {
+        let locale = Locale(lang);
+        let payment = Uuid::now_v7();
+        let mut page = Page::new(locale, "receipt");
+        page.printable = true;
+        page.rows.push(Entry {
+            id: Uuid::now_v7(),
+            sale: Sale {
+                amount: "JPY 50".into(),
+                order: Some(Uuid::now_v7()),
+                coins: Some(25),
+                sandbox: true,
+                support: true,
+            },
+            payment: Some(payment),
+            status: locale.text("refunded"),
+            date: "2026-12-01".into(),
+            receipt: None,
+            credit: None,
+            held_checkout: None,
+            refund_checkout: None,
+        });
+        let html = page.render()?;
+        assert!(html.contains(&format!("/{lang}/support/tickets/create?payment={payment}")));
+        assert!(html.contains("?download=1") && html.contains("<dd>25</dd>"));
+        page.rows[0].sale.support = false;
+        assert!(!page.render()?.contains("/support/tickets/"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_receipt_download_keeps_the_original_sale() -> TestResult {
+    let db = database().await?.ok_or("database required")?;
+    let owner = Uuid::now_v7();
+    let session = cookie(&db, owner).await?;
+    let other = cookie(&db, Uuid::now_v7()).await?;
+    let payment = Uuid::now_v7();
+    let invoice = Uuid::now_v7();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                 VALUES ($1,$2,'test','private-reference',250,'PLN','succeeded')")
+        .bind(payment).bind(owner).execute(&*db).await?;
+    let order:Uuid=sqlx::query_scalar("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+            VALUES(uuidv7(),$1,'coins',75,250,'PLN',$2) RETURNING operation_id")
+        .bind(owner).bind(payment).fetch_one(&*db).await?;
+    sqlx::query(crate::storage::ISSUE_RECEIPT)
+        .bind(invoice)
+        .bind(payment)
+        .bind(owner)
+        .bind(250_i64)
+        .bind("PLN")
+        .execute(&*db)
+        .await?;
+    let url = format!("/pl/panel/payments/receipts/{invoice}?download=1");
+    assert_eq!(
+        request(&db, &other, &url).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&db, &session, &format!("{url}&download=1"))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let download = || async {
+        let response = request(&db, &session, &url).await?;
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=receipt.txt"
+        );
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(response.into_body(), 65536).await?.to_vec(),
+        )?)
+    };
+    let original = download().await?;
+    let refused = sqlx::query("UPDATE invoices SET line_coins=1 WHERE id=$1")
+        .bind(invoice)
+        .execute(&*db)
+        .await;
+    assert!(matches!(refused,Err(sqlx::Error::Database(e)) if e.code().as_deref()==Some("23514")));
+    assert!(
+        original.contains("2,50 zł")
+            && original.contains("75")
+            && original.contains(&order.to_string())
+    );
+    assert!(!original.contains("private-reference"));
+    sqlx::query("UPDATE payment_intents SET state='refunded' WHERE id=$1")
+        .bind(payment)
+        .execute(&*db)
+        .await?;
+    assert_eq!(original, download().await?);
     db.finish().await
 }

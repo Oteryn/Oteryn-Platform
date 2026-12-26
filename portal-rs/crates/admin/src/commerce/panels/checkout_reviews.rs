@@ -73,6 +73,9 @@ const CHECKOUTS: &str = "
           SELECT 1 FROM payment_intents WHERE id=o.payment_intent_id
       ))
       AND ($1::uuid IS NULL OR o.id=$1) AND ($2::uuid IS NULL OR o.payer_account_id=$2)
+      AND ($6::timestamptz IS NULL OR o.created_at >= $6)
+      AND ($7='' OR (CASE WHEN o.environment LIKE 'stripe:%' THEN 'stripe' ELSE 'test' END)=$7)
+      AND ($8='' OR o.state=$8)
       AND (NOT $3 OR review.observed IS DISTINCT FROM version.observed)
       AND ($4::uuid IS NULL OR (o.created_at,o.id)<(SELECT created_at,id FROM payment_intents WHERE id=$4))
       AND ($5::uuid IS NULL OR (o.created_at,o.id)<(SELECT created_at,id FROM coin_purchase_orders WHERE id=$5))
@@ -85,6 +88,7 @@ pub(super) async fn load(
     queue: bool,
     before: Option<Uuid>,
     before_order: Option<Uuid>,
+    filters: (Option<OffsetDateTime>, &str, &str),
 ) -> Result<Vec<Checkout>, sqlx::Error> {
     sqlx::query_as(CHECKOUTS)
         .bind(id)
@@ -92,6 +96,9 @@ pub(super) async fn load(
         .bind(queue)
         .bind(before)
         .bind(before_order)
+        .bind(filters.0)
+        .bind(filters.1)
+        .bind(filters.2)
         .fetch_all(conn)
         .await
 }
@@ -115,10 +122,18 @@ pub(super) async fn record(
     .bind(payer)
     .execute(&mut *conn)
     .await?;
-    let observed = load(conn, Some(order), Some(payer), false, None, None)
-        .await?
-        .pop()
-        .ok_or(Error::Conflict)?;
+    let observed = load(
+        conn,
+        Some(order),
+        Some(payer),
+        false,
+        None,
+        None,
+        (None, "", ""),
+    )
+    .await?
+    .pop()
+    .ok_or(Error::Conflict)?;
     // A bound checkout has moved to the payment review surface. Once
     // eligibility is confirmed, a replay can acknowledge its earlier review.
     if replay {

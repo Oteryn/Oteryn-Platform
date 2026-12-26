@@ -39,3 +39,7 @@ reason = Powód decyzji (8–500 znaków)
 steps = Co się działo przed wystąpieniem błędu?
 expected = Co miało się wydarzyć?
 actual = Co się wydarzyło?
+
+payment-order = Zamówienie
+payment-receipt = Rachunek
+payment-question = Moje pytanie o tę płatność:

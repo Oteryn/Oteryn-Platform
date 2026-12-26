@@ -52,6 +52,8 @@ struct Filter {
     listing: Option<Uuid>,
     #[serde(default)]
     page: u16,
+    #[serde(default)]
+    bids: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -64,6 +66,9 @@ struct Record {
     state: String,
     updated_at: OffsetDateTime,
     standing: Option<String>,
+    reference: Uuid,
+    reserve: Option<i64>,
+    payment: Option<String>,
 }
 
 struct Section {
@@ -76,7 +81,7 @@ struct Section {
 #[template(path = "activity.html", config = "src/activity_askama.toml")]
 struct Page {
     lang: String,
-    sections: [Section; 3],
+    sections: Vec<Section>,
     latest: Option<OffsetDateTime>,
     previous: Option<String>,
     next: Option<String>,
@@ -89,8 +94,10 @@ impl Page {
 
     fn text(&self, key: &str) -> String {
         match key {
-            "payment-awaiting" | "payment-expired" | "payment-annulled" | "funding-failed"
-            | "funding-reversal" => crate::game::runtime::browser_text(&self.lang, key),
+            "bid-reference" | "bid-reserve" | "sale-reference" | "payment-awaiting"
+            | "payment-expired" | "payment-annulled" | "funding-failed" | "funding-reversal" => {
+                crate::game::runtime::browser_text(&self.lang, key)
+            }
             _ => oteryn_ui::text(&self.lang, &format!("bazaar-activity-{key}")),
         }
     }
@@ -128,15 +135,25 @@ async fn render_activity(
         .fetch_all(pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let page_url = |page| {
+        let mut url = match filter.listing {
+            Some(listing) => format!("?listing={listing}&page={page}"),
+            None => format!("?page={page}"),
+        };
+        if filter.bids {
+            url.push_str("&bids=true");
+        }
+        url
+    };
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| !filter.bids || row.section == 1)
+        .collect();
     if rows.is_empty() && (filter.listing.is_some() || filter.page > 0) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let page_url = |page| match filter.listing {
-        Some(listing) => format!("?listing={listing}&page={page}"),
-        None => format!("?page={page}"),
-    };
     let latest = rows.iter().map(|row| row.updated_at).max();
-    let mut sections = [
+    let mut sections = vec![
         Section {
             key: "listings",
             amount: "price",
@@ -158,6 +175,9 @@ async fn render_activity(
             .get_mut(row.section as usize)
             .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
         section.records.push(row);
+    }
+    if filter.bids {
+        sections.retain(|section| section.key == "bids");
     }
     let has_next = sections.iter_mut().fold(false, |has_next, section| {
         let more = section.records.len() > PAGE_SIZE;

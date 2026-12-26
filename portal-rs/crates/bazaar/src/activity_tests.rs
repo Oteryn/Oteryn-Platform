@@ -214,6 +214,11 @@ async fn check_activity(pool: &PgPool) -> TestResult {
     for (method, uri, expected) in [
         (
             Method::GET,
+            format!("{ROUTE}?bids=invalid"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::GET,
             format!("{ROUTE}?listing=invalid"),
             StatusCode::BAD_REQUEST,
         ),
@@ -672,6 +677,11 @@ async fn check_bid_standing(pool: &PgPool) -> TestResult {
     let (seller, seller_cookie) = signed_in(pool).await?;
     let (bidder, bidder_cookie) = signed_in(pool).await?;
     let (rival, _) = signed_in(pool).await?;
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1),($2) ON CONFLICT DO NOTHING")
+        .bind(bidder)
+        .bind(rival)
+        .execute(pool)
+        .await?;
     let app = router(pool.clone(), true);
     for (kind, currency, state, phase, leads, en, pl) in STANDINGS {
         let listing = Uuid::now_v7();
@@ -714,6 +724,37 @@ async fn check_bid_standing(pool: &PgPool) -> TestResult {
         .bind(bidder)
         .execute(pool)
         .await?;
+        if currency == "coins" && state == "active" && phase == "open" && leads == Some(true) {
+            sqlx::query("INSERT INTO bazaar_coin_holds(id,account_id,amount) VALUES($1,$2,38),($1,$3,76543)")
+                .bind(listing).bind(bidder).bind(rival).execute(pool).await?;
+            let reference: Uuid =
+                sqlx::query_scalar("SELECT id FROM bazaar_bids WHERE listing_id=$1 AND account=$2")
+                    .bind(listing)
+                    .bind(bidder)
+                    .fetch_one(pool)
+                    .await?;
+            for cookie in [&bidder_cookie, &seller_cookie] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("{ROUTE}?listing={listing}&bids=true"))
+                            .header(header::COOKIE, cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                if cookie == &seller_cookie {
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                } else {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let html =
+                        String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+                    assert!(html.contains("Bid reserve: 38 Coins"));
+                    assert!(html.contains(&reference.to_string()));
+                    assert!(!html.contains("76543 Coins"));
+                    assert!(!html.contains(r#"data-activity="settlements""#));
+                }
+            }
+        }
         // The fences refuse new bids, so they follow the bid.
         if phase.starts_with("held") {
             sqlx::query(

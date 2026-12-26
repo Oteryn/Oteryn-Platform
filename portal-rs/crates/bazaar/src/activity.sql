@@ -253,10 +253,36 @@ WITH owned_listings AS (
     AND NOT EXISTS (SELECT 1 FROM bazaar_settlements settled WHERE settled.listing_id = l.id)
     AND NOT EXISTS (SELECT 1 FROM bazaar_authority_gold_sales settled WHERE settled.listing_id = l.id)
 )
-SELECT section, listing, kind, currency, amount, state, updated_at, standing
+SELECT ranked.section, ranked.listing, ranked.kind, ranked.currency, ranked.amount,
+       ranked.state, ranked.updated_at, ranked.standing, ranked.id AS reference,
+       payment.state AS payment,
+       CASE WHEN ranked.section = 1 THEN
+           CASE WHEN ranked.currency = 'coins' THEN coin.amount ELSE gold.amount END
+       END AS reserve
 FROM (
     SELECT *, row_number() OVER (PARTITION BY section ORDER BY updated_at DESC, id DESC) AS position
     FROM activity
 ) ranked
+LEFT JOIN bazaar_listings auction ON ranked.section = 1 AND auction.id = ranked.listing
+LEFT JOIN auction_funding payment ON payment.listing_id=auction.id AND payment.buyer=$1 AND auction.state<>'completed'
+LEFT JOIN bazaar_coin_holds coin ON ranked.currency = 'coins' AND coin.id = auction.reservation
+    AND coin.account_id = $1 AND NOT coin.completed
+-- Last confirmed balance for this account only. A release or payout supersedes
+-- the original hold. Never substitute a bid maximum for missing evidence.
+LEFT JOIN LATERAL (
+    SELECT CASE WHEN h.audited_generation = issuer.recovery_generation AND r.outcome = 'COMMITTED'
+                 AND NOT EXISTS (SELECT FROM bazaar_authority_conflicts c WHERE c.operation_id=o.operation_id)
+                THEN (r.receipt::jsonb->'result_data'->>
+                    CASE o.command WHEN 'HoldBazaarGold' THEN 'held_amount' ELSE 'remaining_held' END)::bigint
+           END AS amount
+    FROM bazaar_game_outbox o
+    JOIN bazaar_command_receipt_heads h USING (operation_id)
+    JOIN bazaar_game_issuer issuer ON issuer.singleton
+    LEFT JOIN bazaar_authority_receipts r ON r.operation_id=o.operation_id
+        AND r.recovery_generation=issuer.recovery_generation
+    WHERE ranked.currency='gold' AND o.listing_id=auction.id AND o.intent::jsonb->>'buyer_account_id'=$1::uuid::text
+        AND o.command IN ('HoldBazaarGold','ReleaseBazaarGold','PayoutBazaarGold')
+    ORDER BY o.source_revision DESC LIMIT 1
+) gold ON ranked.currency='gold'
 WHERE position > $3 AND position <= $3 + $4::bigint
 ORDER BY section, position

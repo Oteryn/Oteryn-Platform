@@ -228,3 +228,8 @@ checkout-review-empty = Brak pasujących płatności lub zamówień.
 refund-coins-provider-unavailable = Obecny operator płatności nie obsługuje zwrotu wybranej liczby monet.
 account-payment-history = Ostatnie wnioski o zwrot i wyniki sprawdzeń (do 25)
 account-payment-reviewed = Zapisano wynik sprawdzenia
+
+exceptions-since = Od dnia (UTC)
+exceptions-all = Wszystkie
+exceptions-test = Operator testowy
+exceptions-events = Nierozpoznane lub odrzucone zdarzenia płatnicze

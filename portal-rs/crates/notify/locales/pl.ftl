@@ -28,3 +28,12 @@ money-recovery-hold-started-subject = Rozpoczęto blokadę po odzyskaniu konta
 money-recovery-hold-started-body = Po zmianie zabezpieczeń konta ograniczono wychodzące operacje na monetach. Pierwotny termin zakończenia blokady to { $deadline }.
 money-recovery-hold-lifted-subject = Zniesiono blokadę po odzyskaniu konta
 money-recovery-hold-lifted-body = Obsługa zniosła blokadę po odzyskaniu konta przed terminem. Inne ograniczenia konta mogą nadal obowiązywać.
+
+money-payment-paid-subject = Otrzymaliśmy płatność testową
+money-payment-paid-body = Otrzymaliśmy Twoją płatność testową { $payment }. W zakładce Płatności znajdziesz rachunek i sprawdzisz, czy monety trafiły na konto.
+money-payment-failed-subject = Płatność testowa nie powiodła się
+money-payment-failed-body = Płatność testowa { $payment } nie powiodła się. Przed kolejną próbą sprawdź zakładkę Płatności.
+money-payment-held-subject = Monety czekają na przyznanie
+money-payment-held-body = Przyznanie monet za płatność testową { $payment } zostało wstrzymane. Przed kolejnym zakupem sprawdź zakładkę Płatności.
+money-payment-refunded-subject = Zwrot płatności testowej
+money-payment-refunded-body = Odnotowaliśmy zwrot za płatność testową { $payment }. Szczegóły znajdziesz w zakładce Płatności.
