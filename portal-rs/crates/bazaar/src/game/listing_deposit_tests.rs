@@ -2922,3 +2922,5 @@ async fn legacy_coin_close_refuses_revoked_snapshot_after_projection_rebuild() {
     }
     db.end().await;
 }
+
+mod mounted;

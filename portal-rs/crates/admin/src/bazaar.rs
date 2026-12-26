@@ -12,6 +12,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
+use oteryn_bazaar::game::runtime::Runtime;
 use oteryn_bazaar::moderation::{self, StaffCommand, web::Locale};
 use serde::Deserialize;
 use serde_json::Value;
@@ -38,6 +39,7 @@ pub struct StaffBazaar<A> {
     pool: PgPool,
     auth: Authorizer<A>,
     enabled: bool,
+    runtime: Option<Runtime>,
 }
 impl<A: AccountStateReader> StaffBazaar<A> {
     pub fn new(pool: PgPool, accounts: A, enabled: bool) -> Self {
@@ -45,6 +47,7 @@ impl<A: AccountStateReader> StaffBazaar<A> {
             auth: Authorizer::new(pool.clone(), accounts),
             pool,
             enabled,
+            runtime: None,
         }
     }
     async fn check(&self, context: CheckContext) -> Result<(), Error> {
@@ -78,6 +81,14 @@ impl<A: AccountStateReader> StaffBazaar<A> {
         Ok(())
     }
     pub async fn execute(&self, context: CheckContext, command: StaffCommand) -> Result<(), Error> {
+        self.execute_selected(context, command, None).await
+    }
+    async fn execute_selected(
+        &self,
+        context: CheckContext,
+        command: StaffCommand,
+        selection: Option<policy::Selection>,
+    ) -> Result<(), Error> {
         self.check(context).await?;
         let budget = Duration::from_secs(3);
         oteryn_db::with_transaction_deadline(
@@ -85,7 +96,7 @@ impl<A: AccountStateReader> StaffBazaar<A> {
             Instant::now() + budget,
             budget,
             budget,
-            async |tx| self.execute_in(tx, context, command).await,
+            async |tx| self.execute_in(tx, context, command, selection).await,
         )
         .await
     }
@@ -95,6 +106,7 @@ impl<A: AccountStateReader> StaffBazaar<A> {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         context: CheckContext,
         command: StaffCommand,
+        selection: Option<policy::Selection>,
     ) -> Result<(), Error> {
         crate::rbac::mutation_budget(tx).await?;
         // Bazaar globally locks its exclusive staff moderation gate/target before accounts.
@@ -117,7 +129,14 @@ impl<A: AccountStateReader> StaffBazaar<A> {
         )
         .await?;
         self.check_in(tx, context).await?;
-        let before = snapshot(tx, command.target()).await?;
+        let mut before = snapshot(tx, command.target()).await?;
+        if let Some(selected) = &selection {
+            selected.check(tx, self.runtime.as_ref(), &command).await?;
+            if !selected.previous.is_nil() {
+                before["restriction"] =
+                    snapshot(tx, selected.previous).await?["restriction"].take();
+            }
+        }
         let outcome = moderation::execute_staff(tx, context.account, &command)
             .await
             .map_err(command_error)?;
@@ -126,6 +145,9 @@ impl<A: AccountStateReader> StaffBazaar<A> {
             return Ok(());
         }
         let mut after = snapshot(tx, command.target()).await?;
+        if let Some(selected) = selection {
+            after["eligibility_revision"] = Value::from(selected.revision);
+        }
         // Preserve the existing audit reason key for consumers of older events.
         after["reason"] = Value::String(command.reason().to_owned());
         audit::append_with_reason(
@@ -197,6 +219,7 @@ fn command_error(error: oteryn_bazaar::Error) -> oteryn_bazaar::Error {
     error
 }
 
+mod policy;
 mod readiness;
 
 pub fn configured_router(
@@ -210,6 +233,7 @@ pub fn configured_router(
             pool.clone(),
             web::PortalIdentity::configured(pool.clone()),
             enabled,
+            runtime.cloned(),
         ));
     }
     web::configured_guard(app, pool, Permission::ManageMarketplace)
@@ -223,7 +247,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static>(
 ) -> Router {
     let mut app = readiness::routes(pool.clone(), None);
     if enabled {
-        app = app.merge(routes(pool.clone(), accounts.clone(), enabled));
+        app = app.merge(routes(pool.clone(), accounts.clone(), enabled, None));
     }
     web::guarded(
         app,
@@ -234,12 +258,19 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static>(
         Permission::ManageMarketplace,
     )
 }
-fn routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A, enabled: bool) -> Router {
+fn routes<A: AccountStateReader + 'static>(
+    pool: PgPool,
+    accounts: A,
+    enabled: bool,
+    runtime: Option<Runtime>,
+) -> Router {
+    let mut api = StaffBazaar::new(pool, accounts, enabled);
+    api.runtime = runtime;
     Router::new()
         .route("/admin/{lang}/bazaar", get(index::<A>).post(store::<A>))
         .layer(axum::extract::DefaultBodyLimit::max(8192))
         .layer(axum::middleware::from_fn(no_store))
-        .with_state(Arc::new(StaffBazaar::new(pool, accounts, enabled)))
+        .with_state(Arc::new(api))
 }
 async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut r = next.run(req).await;
@@ -275,6 +306,9 @@ struct Input {
     production_key: String,
     revision_ref: String,
     minimum_value: String,
+    mode: String,
+    revision: String,
+    previous: String,
     accepted: String,
     #[serde(rename = "_csrf")]
     _csrf: String,
@@ -327,6 +361,30 @@ impl Input {
                 promotion_price: number(&self.promotion_price)?,
                 reason: self.reason,
             },
+            "policy" => {
+                let (denied, minimum_value) = match self.mode.as_str() {
+                    "deny" => (true, 1),
+                    "restore" => (false, 1),
+                    "minimum" => {
+                        let minimum = number(&self.minimum_value)?;
+                        if minimum < 2 {
+                            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                        }
+                        (false, minimum)
+                    }
+                    _ => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+                };
+                StaffCommand::RestrictItem {
+                    id: uuid(&self.id)?,
+                    world: uuid(&self.world)?,
+                    family: "item".into(),
+                    production_key: self.production_key,
+                    revision_ref: self.revision_ref,
+                    minimum_value,
+                    denied,
+                    reason: self.reason,
+                }
+            }
             "restrict" => StaffCommand::RestrictItem {
                 id: uuid(&self.id)?,
                 world: uuid(&self.world)?,
@@ -350,7 +408,23 @@ impl Input {
 {% for row in section.rows %}<li data-invalidation="{{ row.id }}" data-request-state="{{ row.request_state }}" data-listing-state="{{ row.listing_state }}">{{ row.id }} · {{ self.text("listing") }} {{ row.listing }} · {{ self.text(&row.request_label()) }} · {{ self.text("listing-state") }} · {{ self.text(&row.listing_label()) }}</li>{% endfor %}
 </ul>{% if let Some(next) = section.next %}<a href="/admin/{{ locale.0 }}/bazaar?pending_after={{ next }}">{{ self.text("invalidation-next") }}</a>{% endif %}</section>{% endfor %}
 <section><h2>{{ self.text("fees") }}</h2><ul class="op-stack">{% for fee in fees %}<li class="op-panel"><p>{{ fee.id }}</p><p>{{ self.text("coin-bps") }}: {{ fee.coin_bps }}</p><p>{{ self.text("gold-bps") }}: {{ fee.gold_bps }}</p><p>{{ self.text("listing-fee") }}: {{ fee.listing_fee }}</p><p>{{ self.text("promotion-price") }}: {{ fee.promotion_price }}</p></li>{% endfor %}</ul></section>
-<section><h2>{{ self.text("restrict") }}</h2><p>{{ self.text("catalog-unavailable") }}</p><ul class="op-stack">{% for item in restrictions %}<li class="op-panel"><p>{{ self.text("world") }}: {{ item.world_id }}</p><p>{{ self.text("family") }}: {{ item.family }}</p><p>{{ self.text("production-key") }}: {{ item.production_key }}</p><p>{{ self.text("revision-ref") }}: {{ item.revision_ref }}</p><p>{{ self.text("minimum-value") }}: {{ item.minimum_value }}</p><p>{{ self.text("denied") }}: {% if item.denied %}{{ self.text("yes") }}{% else %}{{ self.text("no") }}{% endif %}</p></li>{% endfor %}</ul></section>
+<section><h2>{{ self.text("restrict") }}</h2><nav>{% for world in worlds %}<a href="/admin/{{ locale.0 }}/bazaar?world={{ world }}">{{ self.text("world") }} {{ world }}</a> {% endfor %}</nav>
+{% if catalogue.is_empty() %}<p>{{ self.text("catalog-unavailable") }}</p>{% endif %}
+{% for row in catalogue %}
+<form class="op-panel op-stack" method="post">
+<h3>{{ row.item.key }} · {{ row.item.version }}</h3>
+<p>{{ self.text("world") }} {{ row.item.world }} · {{ self.text("trade-version") }} {{ row.item.revision }} · {{ self.text("trade-quantity") }} {{ row.item.max_quantity }}</p>
+<p>{% if !row.item.tradeable %}{{ self.text("game-block") }}{% else if row.denied %}{{ self.text("staff-block") }}{% else if row.minimum > 1 %}{{ self.text("minimum-value") }} {{ row.minimum }}{% else %}{{ self.text("trade-open") }}{% endif %}</p>
+<input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="policy">
+<input type="hidden" name="id" value="{{ row.request }}"><input type="hidden" name="previous" value="{{ row.previous }}">
+<input type="hidden" name="world" value="{{ row.item.world }}"><input type="hidden" name="revision" value="{{ row.item.revision }}">
+<input type="hidden" name="production_key" value="{{ row.item.key }}"><input type="hidden" name="revision_ref" value="{{ row.item.version }}">
+<label>{{ self.text("minimum-value") }} <input class="op-input" type="number" min="2" name="minimum_value"></label>
+<label>{{ self.text("reason") }} <input class="op-input" name="reason" minlength="10" maxlength="500" required></label>
+<button class="op-button" name="mode" value="deny">{{ self.text("trade-deny") }}</button>
+<button class="op-button" name="mode" value="minimum">{{ self.text("trade-minimum") }}</button>
+<button class="op-button" name="mode" value="restore">{{ self.text("trade-restore") }}</button>
+</form>{% endfor %}<h3>{{ self.text("trade-history") }}</h3><ul class="op-stack">{% for item in restrictions %}<li class="op-panel"><p>{{ self.text("world") }}: {{ item.world_id }}</p><p>{{ self.text("family") }}: {{ item.family }}</p><p>{{ self.text("production-key") }}: {{ item.production_key }}</p><p>{{ self.text("revision-ref") }}: {{ item.revision_ref }}</p><p>{{ self.text("minimum-value") }}: {{ item.minimum_value }}</p><p>{{ self.text("denied") }}: {% if item.denied %}{{ self.text("yes") }}{% else %}{{ self.text("no") }}{% endif %}</p></li>{% endfor %}</ul></section>
 {% for form in forms %}<section><h2>{{ self.text(form.action) }}</h2><form method="post" class="op-panel op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="action" value="{{ form.action }}">{% if form.action != "approve" %}<input type="hidden" name="id" value="{{ form.id }}">{% endif %}{% for field in form.fields %}<label for="{{ form.action }}-{{ field.name }}">{{ self.text(field.label) }}</label><input class="op-input" id="{{ form.action }}-{{ field.name }}" name="{{ field.name }}" type="text" value="{{ field.value }}" maxlength="500" required>{% endfor %}<button type="submit" class="op-button">{{ self.text("submit") }}</button></form></section>{% endfor %}</main></body></html>"#,
     ext = "html"
 )]
@@ -363,6 +437,8 @@ struct Page {
     forms: Vec<PanelForm>,
     fees: Vec<FeeRow>,
     restrictions: Vec<RestrictionRow>,
+    worlds: Vec<Uuid>,
+    catalogue: Vec<policy::Row>,
 }
 impl Page {
     fn text(&self, key: &str) -> String {
@@ -391,6 +467,7 @@ const INVALIDATION_PAGE_SIZE: usize = 100;
 #[derive(Deserialize)]
 struct InvalidationPage {
     pending_after: Option<Uuid>,
+    world: Option<Uuid>,
 }
 struct InvalidationSection {
     label: &'static str,
@@ -535,6 +612,27 @@ async fn index<A: AccountStateReader>(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let fees=sqlx::query_as("SELECT id,coin_bps,gold_bps,listing_fee,promotion_price FROM bazaar_fee_revisions ORDER BY created_at DESC,id DESC LIMIT 100").fetch_all(&mut *connection).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
     let restrictions=sqlx::query_as("SELECT world_id,family,production_key,revision_ref,minimum_value,denied FROM bazaar_item_restrictions ORDER BY created_at DESC,id DESC LIMIT 100").fetch_all(&mut *connection).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
+    let worlds = api
+        .runtime
+        .as_ref()
+        .map(|rt| rt.authority().config.worlds.clone())
+        .unwrap_or_default();
+    let catalogue = if let (Some(rt), Some(world)) =
+        (&api.runtime, page.world.or_else(|| worlds.first().copied()))
+    {
+        let mut tx = sqlx::Connection::begin(&mut *connection)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let rows = policy::catalogue(&mut tx, rt, world)
+            .await
+            .map_err(status)?;
+        tx.commit()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        rows
+    } else {
+        Vec::new()
+    };
     let forms = vec![
         form(
             "suspend",
@@ -577,6 +675,8 @@ async fn index<A: AccountStateReader>(
         forms,
         fees,
         restrictions,
+        worlds,
+        catalogue,
         holds,
         invalidations,
     };
@@ -598,9 +698,35 @@ async fn store<A: AccountStateReader>(
         }
         Err(error) => return Ok(error.into_response()),
     };
-    let result = async { api.execute(context, input.command()?).await.map_err(status) }.await;
+    if matches!(input.action.as_str(), "policy" | "restrict")
+        && let Some(seconds) =
+            web::charge_staff_quota(&api.pool, context.account, ("staff-bazaar-policy", 30))
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, seconds.to_string())],
+        )
+            .into_response());
+    }
+    let result = async {
+        let selected = policy::Selection::parse(&input)?;
+        let command = input.command()?;
+        let destination = match (&selected, &command) {
+            (Some(_), StaffCommand::RestrictItem { world, .. }) => {
+                format!("/admin/{lang}/bazaar?world={world}")
+            }
+            _ => format!("/admin/{lang}/bazaar"),
+        };
+        api.execute_selected(context, command, selected)
+            .await
+            .map_err(status)?;
+        Ok(destination)
+    }
+    .await;
     match result {
-        Ok(()) => Ok(Redirect::to(&format!("/admin/{lang}/bazaar")).into_response()),
+        Ok(destination) => Ok(Redirect::to(&destination).into_response()),
         Err(StatusCode::UNPROCESSABLE_ENTITY) => Ok(invalid_staff_form(&lang)),
         Err(error) => Err(error),
     }
