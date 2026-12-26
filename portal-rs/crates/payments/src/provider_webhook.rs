@@ -603,6 +603,32 @@ pub fn configured_router_with_stripe(
     })
 }
 
+/// Staff lookup keys only. Provider references and signed bodies stay private.
+#[derive(Debug, sqlx::FromRow)]
+pub struct Exception {
+    pub event_id: String,
+    pub outcome: String,
+    pub received: String,
+}
+
+pub async fn exceptions(
+    pool: &sqlx::PgPool,
+    since: Option<time::OffsetDateTime>,
+    state: &str,
+    before: Option<&str>,
+) -> Result<Vec<Exception>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT event_id,outcome,to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS received
+         FROM payment_provider_webhook_events
+         WHERE outcome IN ('unknown_order','rejected','illegal_transition')
+           AND ($1::timestamptz IS NULL OR received_at >= $1)
+           AND ($2='' OR outcome=$2)
+           AND ($3::text IS NULL OR (received_at,event_id)<(
+                SELECT received_at,event_id FROM payment_provider_webhook_events WHERE event_id=$3))
+         ORDER BY received_at DESC,event_id DESC LIMIT 26"
+    ).bind(since).bind(state).bind(before).fetch_all(pool).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

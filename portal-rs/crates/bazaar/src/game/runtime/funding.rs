@@ -57,10 +57,58 @@ async fn deadline_elapsed(
         .await
 }
 
-#[derive(sqlx::FromRow)]
+// The browser may have started confirming this operation before a restart.
+pub(super) async fn has_operation(
+    db: &mut PgConnection,
+    request: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT FROM wallet_op_authorizations WHERE operation_id=$1)")
+        .bind(request)
+        .fetch_one(db)
+        .await
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct BidFunding {
     scoped: bool,
     automatic: bool,
+}
+
+impl BidFunding {
+    // Only a consistent legacy bid can carry legacy terms. Any partial or
+    // stale binding leaves the balance for a fresh scoped confirmation.
+    fn resolve(evidence: Option<(bool, bool, bool)>) -> Self {
+        let (consistent, scoped, approved) = evidence.unwrap_or_default();
+        Self {
+            scoped: !consistent || scoped,
+            automatic: consistent && (!scoped || approved),
+        }
+    }
+}
+
+#[test]
+fn automatic_funding_requires_consistent_bid_evidence() {
+    let manual = BidFunding {
+        scoped: true,
+        automatic: false,
+    };
+    assert_eq!(BidFunding::resolve(None), manual);
+    assert_eq!(BidFunding::resolve(Some((false, false, true))), manual);
+    assert_eq!(BidFunding::resolve(Some((true, true, false))), manual);
+    assert_eq!(
+        BidFunding::resolve(Some((true, true, true))),
+        BidFunding {
+            scoped: true,
+            automatic: true
+        }
+    );
+    assert_eq!(
+        BidFunding::resolve(Some((true, false, false))),
+        BidFunding {
+            scoped: false,
+            automatic: true
+        }
+    );
 }
 
 async fn winning_bid_funding(
@@ -71,30 +119,31 @@ async fn winning_bid_funding(
     // The latest accepted maximum for the winner determines the intent.
     // Existing funded bids without a proof keep their original terms.
     let funding = sqlx::query_as(
-        "SELECT r.funding_authorization IS NOT NULL AS scoped,
-             r.funding_authorization IS NULL OR COALESCE(
-                 p.effect='bazaar_bid' AND p.consumed_at IS NOT NULL
-                  AND p.sender_id=$2 AND p.recipient_id=$3 AND p.amount=b.maximum AND p.amount >= $4
+        "SELECT b.maximum IS NOT DISTINCT FROM $5 AND b.maximum >= $4
+                  AND (r.request_id IS NULL OR (r.maximum=b.maximum AND r.listing_id=b.listing_id
+                       AND r.buyer=b.account)) AS consistent,
+             r.funding_authorization IS NOT NULL OR p.operation_id IS NOT NULL AS scoped,
+             COALESCE(r.funding_authorization=p.operation_id
+                  AND p.effect='bazaar_bid' AND p.consumed_at IS NOT NULL
+                  AND p.sender_id=$2 AND p.recipient_id=$3 AND p.amount=b.maximum
                   AND p.context=concat(b.listing_id,':',r.character_id)
-                  AND p.security_generation=a.native_security_generation,false) AS automatic
-         FROM bazaar_bids b
+                  AND p.security_generation=a.native_security_generation,false) AS approved
+         FROM (SELECT *, CASE WHEN pg_input_is_valid(idempotency_key,'uuid')
+                               THEN idempotency_key::uuid END AS operation
+               FROM bazaar_bids WHERE listing_id=$1 AND account=$2
+               ORDER BY id DESC LIMIT 1) b
          JOIN accounts a ON a.id=b.account
-         LEFT JOIN bazaar_authority_bid_requests r ON r.listing_id=b.listing_id
-              AND r.request_id::text=b.idempotency_key AND r.buyer=b.account
-         LEFT JOIN wallet_op_authorizations p ON p.operation_id=r.funding_authorization
-         WHERE b.listing_id=$1 AND b.account=$2
-         ORDER BY b.id DESC LIMIT 1",
+         LEFT JOIN bazaar_authority_bid_requests r ON r.request_id=b.operation
+         LEFT JOIN wallet_op_authorizations p ON p.operation_id=b.operation",
     )
     .bind(listing.id)
     .bind(buyer)
     .bind(listing.owner)
     .bind(listing.price)
+    .bind(listing.leader_max)
     .fetch_optional(db)
     .await?;
-    Ok(funding.unwrap_or(BidFunding {
-        scoped: false,
-        automatic: true,
-    }))
+    Ok(BidFunding::resolve(funding))
 }
 
 pub(super) async fn scoped_payment_required(
@@ -352,6 +401,7 @@ impl Runtime {
         if deadline_elapsed(&mut tx, window.deadline).await? {
             return Err(Error::Denied);
         }
+        let scoped = scoped || has_operation(&mut tx, request).await?;
         if !scoped
             && !self
                 .accounts(Some(hash))

@@ -102,6 +102,17 @@ pub fn configured_router(pool: PgPool) -> std::result::Result<Router, Box<dyn st
 }
 /// Player routes always apply session and CSRF middleware.
 pub fn router(tickets: Tickets, origin: &str) -> Router {
+    player_routes(
+        tickets,
+        origin,
+        std::env::var("PANEL_PREMIUM_PAYMENTS").as_deref() == Ok("true"),
+    )
+}
+
+#[derive(Clone)]
+struct PaymentEntry(bool);
+
+pub(super) fn player_routes(tickets: Tickets, origin: &str, payments: bool) -> Router {
     if !tickets.enabled {
         return Router::new();
     }
@@ -109,7 +120,10 @@ pub fn router(tickets: Tickets, origin: &str) -> Router {
     session.csrf.trusted_origins = vec![origin.to_owned()];
     let routes = Router::new()
         .route("/{lang}/support/tickets", get(index).post(create))
-        .route("/{lang}/support/tickets/create", get(new_ticket))
+        .route(
+            "/{lang}/support/tickets/create",
+            get(new_ticket).layer(Extension(PaymentEntry(payments))),
+        )
         .route("/{lang}/support/tickets/{id}", get(show))
         .route(
             "/{lang}/support/tickets/{id}/attachments",
@@ -504,9 +518,32 @@ async fn index(
 #[derive(Deserialize)]
 struct Entry {
     entry: Option<String>,
+    payment: Option<Uuid>,
 }
+fn payment_body(lang: &str, payment: Uuid, order: Option<Uuid>, receipt: Option<Uuid>) -> String {
+    let mut lines = vec![format!("{} {payment}", text::text(lang, "payment"))];
+    for (label, id) in [("payment-order", order), ("payment-receipt", receipt)] {
+        if let Some(id) = id {
+            lines.push(format!("{} {id}", text::text(lang, label)));
+        }
+    }
+    lines.push(text::text(lang, "payment-question"));
+    lines.join("\n")
+}
+
+#[test]
+fn payment_prefill_is_localized() {
+    let payment = Uuid::now_v7();
+    for (lang, label) in [("pl", "Rachunek"), ("en", "Receipt")] {
+        let body = payment_body(lang, payment, None, Some(payment));
+        assert!(body.contains(&format!("{label} {payment}")));
+        assert_eq!(payment_body(lang, payment, None, None).lines().count(), 2);
+    }
+}
+
 async fn new_ticket(
     Query(entry): Query<Entry>,
+    Extension(payments): Extension<PaymentEntry>,
     State(t): State<Tickets>,
     Path(language): Path<String>,
     Extension(session): Extension<BrowserSession>,
@@ -517,28 +554,50 @@ async fn new_ticket(
     if session.account_id().await.is_none() && oteryn_identity::login::enabled() {
         return axum::response::Redirect::to(&format!("/{language}/login")).into_response();
     }
-    if let Err(e) = account(&t, &session, None).await {
-        return e.into_response();
-    }
+    let (owner, _) = match account(&t, &session, None).await {
+        Ok(identity) => identity,
+        Err(e) => return e.into_response(),
+    };
     let mut page = Page::new(&language, false);
     page.creating = true;
-    if entry.entry.as_deref() == Some("bug") {
+    if let Some(payment) = entry.payment {
+        if !payments.0 || entry.entry.is_some() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let context=sqlx::query_as::<_,(Option<Uuid>,Option<Uuid>)>(
+            "SELECT CASE WHEN i.line_version=1 THEN i.line_order ELSE l.order_id END,i.id
+             FROM sandbox_payment_lines l JOIN payment_intents p ON p.id=l.intent_id
+             LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=l.account_id
+               AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback')
+             WHERE l.account_id=$1 AND l.intent_id=$2")
+            .bind(owner).bind(payment).fetch_optional(&t.pool).await;
+        let (order, receipt) = match context {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        page.selected_category = "payment".into();
+        page.subject = format!("{} {payment}", text::text(&language, "payment"));
+        page.draft_body = payment_body(&language, payment, order, receipt);
+    } else if entry.entry.as_deref() == Some("bug") {
         page.selected_category = "technical".into();
         page.bug_fields = ["steps", "expected", "actual"]
             .map(|k| (k, text::text(&language, k)))
             .to_vec();
     }
-    match session.get(DRAFT).await {
-        Ok(Some(Some(draft))) => {
-            page.bug_fields.clear();
-            page.error = true;
-            page.request_key = draft.request_key;
-            page.subject = draft.subject;
-            page.draft_body = draft.body;
-            page.selected_category = draft.category;
+    if entry.payment.is_none() {
+        match session.get(DRAFT).await {
+            Ok(Some(Some(draft))) => {
+                page.bug_fields.clear();
+                page.error = true;
+                page.request_key = draft.request_key;
+                page.subject = draft.subject;
+                page.draft_body = draft.body;
+                page.selected_category = draft.category;
+            }
+            Ok(_) => {}
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
-        Ok(_) => {}
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     match session.csrf_token().await {
         Ok(token) => page.csrf = token,

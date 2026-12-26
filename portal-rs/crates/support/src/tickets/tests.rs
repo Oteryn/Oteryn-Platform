@@ -2612,3 +2612,52 @@ async fn draft_requires_live_session_after_write_wait(clear: bool) -> TestResult
     assert_eq!(draft_key().await?, (!clear).then(|| key.to_string()));
     db.finish().await
 }
+
+#[tokio::test]
+async fn postgres_ticket_payment_context_is_owner_scoped() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("database required")?;
+    let owner = db.account("pl").await?;
+    let other = db.account("en").await?;
+    let payment = Uuid::now_v7();
+    let receipt = Uuid::now_v7();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                 VALUES ($1,$2,'test','private-reference',250,'PLN','succeeded')")
+        .bind(payment).bind(owner).execute(&db.pool).await?;
+    sqlx::query(
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES ($1,$2,$3,250,'PLN')",
+    )
+    .bind(receipt)
+    .bind(payment)
+    .bind(owner)
+    .execute(&db.pool)
+    .await?;
+    for (user, enabled, reference, status) in [
+        (owner, true, payment.to_string(), StatusCode::OK),
+        (other, true, payment.to_string(), StatusCode::NOT_FOUND),
+        (owner, false, payment.to_string(), StatusCode::NOT_FOUND),
+        (owner, true, "bad".to_owned(), StatusCode::BAD_REQUEST),
+    ] {
+        let app = web::player_routes(db.tickets(2)?, "http://localhost:3000", enabled);
+        let (cookie, _) = db.cookie(user).await?;
+        let response = app
+            .oneshot(
+                Request::get(format!("/pl/support/tickets/create?payment={reference}"))
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert_eq!(
+            html.contains(&receipt.to_string()),
+            status == StatusCode::OK
+        );
+        assert_eq!(
+            html.contains(r#"value="payment" selected"#),
+            status == StatusCode::OK
+        );
+        assert!(!html.contains("private-reference"));
+    }
+    db.finish().await
+}

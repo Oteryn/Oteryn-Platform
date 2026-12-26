@@ -119,3 +119,4 @@ valuation-select-band = Select a level band
 valuation-estimate = Estimate value
 valuation-bounds = Typical range
 valuation-insufficient = At least five matching sales are needed for an estimate.
+view-receipt = View sale receipt

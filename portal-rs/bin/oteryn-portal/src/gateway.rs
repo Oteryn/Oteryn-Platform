@@ -8,6 +8,7 @@ use std::{
 };
 
 const RELEASE_PATH: &str = "/release/health";
+const LOGIN_STATE: &str = "x-native-login";
 const RELEASE_BUDGET: Duration = Duration::from_secs(2);
 
 pub(crate) fn release_address() -> io::Result<SocketAddrV4> {
@@ -37,9 +38,15 @@ pub async fn check_release() -> io::Result<bool> {
             .body(axum::body::Body::empty())?;
         let mut transport = tokio::task::JoinSet::new();
         transport.spawn(connection);
-        Ok::<_, Box<dyn std::error::Error>>(
-            sender.send_request(request).await?.status() == StatusCode::OK,
-        )
+        let response = sender.send_request(request).await?;
+        if response
+            .headers()
+            .get(LOGIN_STATE)
+            .is_some_and(|value| value == "disabled")
+        {
+            println!("native login disabled");
+        }
+        Ok::<_, Box<dyn std::error::Error>>(response.status() == StatusCode::OK)
     })
     .await
     .is_ok_and(|result| matches!(result, Ok(true))))
@@ -54,11 +61,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         RELEASE_PATH,
         get(move || async move {
             let ready = crate::readiness::gateway(&release_issuer, enabled, protocol3).await;
-            if ready {
-                StatusCode::OK
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            let (status, state) = match (enabled, ready) {
+                (false, _) => (StatusCode::OK, "disabled"),
+                (true, true) => (StatusCode::OK, "ready"),
+                (true, false) => (StatusCode::SERVICE_UNAVAILABLE, "failed"),
+            };
+            (
+                status,
+                [(LOGIN_STATE, state), ("cache-control", "no-store")],
+            )
         }),
     );
     let app = oteryn_gateway::router_with_proxies(
@@ -70,6 +81,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         config.trusted_proxies,
     );
+    #[cfg(test)]
+    crate::record_route_registrations("gateway", &app)?;
     let shutdown = crate::shutdown_signal()?;
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
     let release_listener = tokio::net::TcpListener::bind(release_address()?).await?;

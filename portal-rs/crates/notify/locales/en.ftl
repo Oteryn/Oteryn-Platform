@@ -28,3 +28,12 @@ money-recovery-hold-started-subject = Account recovery hold started
 money-recovery-hold-started-body = Outgoing coin transactions were restricted after an account security change. The original end time for this hold is { $deadline }.
 money-recovery-hold-lifted-subject = Account recovery hold lifted
 money-recovery-hold-lifted-body = Staff lifted the account recovery hold early. Other account restrictions may still apply.
+
+money-payment-paid-subject = Test payment received
+money-payment-paid-body = We received your test payment { $payment }. Open Payments to see your receipt and check your coins.
+money-payment-failed-subject = Test payment failed
+money-payment-failed-body = Your test payment { $payment } failed. Check Payments before trying again.
+money-payment-held-subject = Your coins are on hold
+money-payment-held-body = Your coins for test payment { $payment } are on hold. Please check Payments before making another purchase.
+money-payment-refunded-subject = Test payment refund
+money-payment-refunded-body = A refund was recorded for test payment { $payment }. Open Payments for details.

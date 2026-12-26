@@ -419,13 +419,30 @@ impl Runtime {
             State::Draft => {
                 let binding: &str = row.try_get("input_binding")?;
                 let selection = binding.trim_start().starts_with('{');
-                // Preserve the original expiry rule for rows without a saved auction request.
-                let cancelling = cancelling
-                    || (!selection
-                        && sqlx::query_scalar::<_, bool>("SELECT $1<=clock_timestamp()")
-                            .bind(l.ends_at)
-                            .fetch_one(&mut *tx)
-                            .await?);
+                // A delayed publication still gets its full duration. Give the seller
+                // another day after the provisional end to renew listing permission.
+                let mut cancelling = cancelling;
+                if !cancelling {
+                    let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    if !selection {
+                        cancelling = now >= l.ends_at;
+                    } else if now - l.ends_at >= Duration::DAY
+                        && !self
+                            .accounts(Some(hash))
+                            .state(&mut tx, l.owner)
+                            .await
+                            .map_err(core_error)?
+                            .is_some_and(|state| state.allows_listing())
+                    {
+                        // Resume and advance lock the same listing. Persist the choice
+                        // with the first return intent, including while awaiting proof.
+                        sqlx::query("UPDATE bazaar_authority_assets SET cancel_requested=true WHERE listing_id=$1")
+                            .bind(id).execute(&mut *tx).await?;
+                        cancelling = true;
+                    }
+                }
                 if cancelling
                     && self
                         .authority()

@@ -204,7 +204,9 @@ async fn issuer(
             let Some(signer) = signer else {
                 return false;
             };
-            if issuer_schema(&db).await.is_err() || signer.release_ready().await.is_err() {
+            if issuer_schema(&db, recovery.is_some()).await.is_err()
+                || signer.release_ready().await.is_err()
+            {
                 return false;
             }
             match recovery {
@@ -218,7 +220,7 @@ async fn issuer(
     )
 }
 
-async fn issuer_schema(db: &PgPool) -> Result<(), sqlx::Error> {
+async fn issuer_schema(db: &PgPool, recovery: bool) -> Result<(), sqlx::Error> {
     let mut tx = probe_transaction(db).await?;
     sqlx::query(
         "SELECT 1 FROM native_admissions, native_admission_budgets, game_login_tickets,
@@ -227,6 +229,18 @@ async fn issuer_schema(db: &PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(&mut *tx)
     .await?;
+    // Both login versions share attempt IDs with recovery and advance play generation.
+    sqlx::query(
+        "SELECT 1 FROM accounts, account_characters, native_recoveries,
+                       native_play_generations, native_recovery_handles LIMIT 0",
+    )
+    .execute(&mut *tx)
+    .await?;
+    if recovery {
+        sqlx::query("SELECT 1 FROM native_recovery_locators, device_sessions LIMIT 0")
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await
 }
 

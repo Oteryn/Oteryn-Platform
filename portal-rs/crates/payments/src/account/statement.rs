@@ -110,6 +110,7 @@ struct Event {
     reserved_delta: Option<i64>,
     amount: Option<i64>,
     currency: Option<String>,
+    exponent: Option<i16>,
     state: Option<String>,
     credit: Option<String>,
     receipt: Option<Uuid>,
@@ -151,7 +152,7 @@ impl Event {
             else {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             };
-            line.amount = history_view::payment_amount(locale.0, amount, &currency);
+            line.amount = super::sale_amount(locale, amount, currency, self.exponent);
             line.status = locale.text(&state);
             line.credit = self.credit.map(|key| locale.text(&key)).unwrap_or_default();
         }
@@ -282,7 +283,10 @@ pub(super) async fn show(
            ORDER BY created_at DESC,id DESC,payment DESC LIMIT $8
          )
          SELECT x.*,p.amount,p.currency, ",payment_state!(),",",credit_state!(),",
-                i.id AS receipt,s.order_id
+                i.id AS receipt,s.order_id,
+                CASE WHEN i.line_version=1 THEN i.line_exponent
+                     WHEN p.provider='test' AND o.minor_units=p.amount AND o.currency=p.currency THEN o.exponent
+                END AS exponent
          FROM page x
          LEFT JOIN payment_intents p ON p.id=x.reference AND p.account_id=$1 AND (x.payment OR x.kind='top_up')
          LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id

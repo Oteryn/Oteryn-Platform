@@ -1507,12 +1507,124 @@ async fn postgres_credential_holds_keep_their_write_time_deadlines()
 }
 
 #[tokio::test]
+async fn postgres_mfa_removal_keeps_its_deadline_across_concurrent_review_replays()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let ledger = db.ledger();
+    let account = create_account(&db).await?;
+    let actor = create_account(&db).await?;
+    ledger.adjust(id(), account, 50, actor, "Funds").await?;
+    sqlx::query(
+        "INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES ($1,'test',true)",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let first: String = sqlx::query_scalar(
+        "INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used')
+         RETURNING 'recovery-key:' || id",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+
+    // Identity writes the audit before removing the factor. Staff see only
+    // committed keys, even when the removal commits before the lift.
+    let mut removal = db.pool.begin().await?;
+    sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','6',true)")
+        .execute(&mut *removal)
+        .await?;
+    let (later, changed): (String, time::OffsetDateTime) = sqlx::query_as(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES ($1,'mfa.removed','mfa','{}','{}',uuidv7()) RETURNING 'audit:' || id,created_at",
+    )
+    .bind(account)
+    .fetch_one(&mut *removal)
+    .await?;
+    sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+        .bind(account)
+        .execute(&mut *removal)
+        .await?;
+    let mut view = db.pool.begin().await?;
+    let reviewed = recovery_events_in(&mut view, account).await?;
+    assert_eq!(reviewed, [first]);
+    view.commit().await?;
+    removal.commit().await?;
+
+    // Replaying restored evidence under the default policy keeps the six-hour deadline.
+    sqlx::query("SELECT wallet_record_credential_hold($1,$2,$3)")
+        .bind(account)
+        .bind(&later)
+        .bind(changed)
+        .execute(&db.pool)
+        .await?;
+    let current: bool = sqlx::query_scalar(
+        "SELECT security_generation=native_security_generation FROM wallet_credential_changes c
+         JOIN accounts a ON a.id=c.account_id WHERE c.account_id=$1 AND event_key=$2",
+    )
+    .bind(account)
+    .bind(&later)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(current);
+
+    let request = id();
+    let lift = async |reason: &str| -> Result<(), Error> {
+        let mut tx = db.pool.begin().await?;
+        lift_recovery_hold_in(&mut tx, request, account, actor, reason, &reviewed).await?;
+        tx.commit().await?;
+        Ok(())
+    };
+    refused(lift("  ").await, Refusal::InvalidReason);
+    tokio::try_join!(lift("Reviewed"), lift("Reviewed"))?;
+    let audit: Vec<(Vec<String>, Vec<String>)> = sqlx::query_as(
+        "SELECT ARRAY(SELECT jsonb_array_elements_text(after->'reviewed_event_keys')),
+                ARRAY(SELECT jsonb_array_elements_text(after->'lifted_event_keys'))
+         FROM audit_log WHERE request_id=$1 AND action='wallet.recovery_hold_lifted'",
+    )
+    .bind(request)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(audit, [(reviewed.clone(), reviewed.clone())]);
+    refused(
+        ledger.browser_transfer(id(), account, actor, 10).await,
+        Refusal::SensitiveHold {
+            until: changed + time::Duration::hours(6),
+        },
+    );
+    let mut tx = db.pool.begin().await?;
+    let remaining = recovery_events_in(&mut tx, account).await?;
+    assert_eq!(remaining, [later]);
+    lift_recovery_hold_in(
+        &mut tx,
+        id(),
+        account,
+        actor,
+        "Reviewed removal",
+        &remaining,
+    )
+    .await?;
+    tx.commit().await?;
+    ledger.browser_transfer(id(), account, actor, 10).await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_credential_hold_migration_preserves_existing_events_and_lifts()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open_at(Some(20261201060000))
         .await
         .ok_or("PostgreSQL required")?;
     let account = create_account(&db).await?;
+    let removal: time::OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         VALUES ($1,'mfa.removed','mfa','{}','{}',uuidv7(),now()-interval '2 days')
+         RETURNING created_at",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
     let prior_lift: String = sqlx::query_scalar(
         "INSERT INTO account_recovery_key_events(account_id,kind) VALUES ($1,'used')
          RETURNING 'recovery-key:' || id",
@@ -1569,6 +1681,16 @@ async fn postgres_credential_hold_migration_preserves_existing_events_and_lifts(
     let result = oteryn_db::MIGRATOR.run_on(migrator).await;
     upgrade.close().await;
     result?;
+
+    let historical: (Option<i64>, time::OffsetDateTime) = sqlx::query_as(
+        "SELECT security_generation,hold_until FROM wallet_credential_changes
+         WHERE account_id=$1 AND event_key LIKE 'audit:%' AND changed_at=$2",
+    )
+    .bind(account)
+    .bind(removal)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(historical, (None, removal + time::Duration::hours(12)));
 
     let stale: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM wallet_credential_holds WHERE account_id=$1 AND event_key=ANY($2)",

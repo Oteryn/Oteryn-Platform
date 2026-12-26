@@ -250,3 +250,19 @@ pub async fn lift_recovery_hold_in(
     .execute(&mut **tx).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_review_requires_a_nonblank_reason_within_the_character_limit() {
+        assert!(validate_reason(&"ą".repeat(1000)).is_ok());
+        for reason in [" \t\n", &"ą".repeat(1001)] {
+            assert!(matches!(
+                validate_reason(reason),
+                Err(Error::Refused(Refusal::InvalidReason))
+            ));
+        }
+    }
+}

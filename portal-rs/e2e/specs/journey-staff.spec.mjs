@@ -432,7 +432,7 @@ test('staff publish content and handle a player’s support, safety and account 
             await expect(admin.locator('main')).toContainText('commerce.refund.dispatched');
             await followAccountLink(page, `/${lang}/panel/payments`);
             const payment = main.locator('article').filter({ hasText: target });
-            await expect(payment).toContainText('100 PLN');
+            await expect(payment).toContainText(pl ? '1,00 zł' : 'PLN 1.00');
             await expect(payment).toContainText(pl ? 'Opłacona' : 'Paid');
             const event = JSON.stringify({
               event_id: randomUUID(), intent_id: target, provider_reference: `test:${target}`,

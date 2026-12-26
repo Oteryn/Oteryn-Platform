@@ -7,6 +7,20 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[tokio::test]
 async fn records_authorized_dispositions_once_and_leaves_unproven_holds() -> TestResult {
+    database(exercise).await
+}
+
+#[tokio::test]
+async fn postgres_restore_free_rename_waits_for_retry_claim() -> TestResult {
+    database(free_rename).await
+}
+
+#[tokio::test]
+async fn postgres_restore_refused_rename_resolves_after_its_retry_committed() -> TestResult {
+    database(async |pool: &PgPool, actor, _| free_rename_case(pool, actor, false).await).await
+}
+
+async fn database(case: impl AsyncFnOnce(&PgPool, Uuid, Uuid) -> TestResult) -> TestResult {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("SKIPPED DB test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
@@ -31,13 +45,17 @@ async fn records_authorized_dispositions_once_and_leaves_unproven_holds() -> Tes
         })
         .connect(&url)
         .await?;
-    let result = exercise(&pool).await;
+    let result = async {
+        let (actor, denied) = operators(&pool).await?;
+        case(&pool, actor, denied).await
+    }
+    .await;
     pool.close().await;
     crate::test_support::drop_migrated_schema(&root, &schema).await?;
     result
 }
 
-async fn exercise(pool: &PgPool) -> TestResult {
+async fn operators(pool: &PgPool) -> Result<(Uuid, Uuid), Box<dyn std::error::Error>> {
     oteryn_db::migrate(pool).await?;
     let actor = account(pool, "operator@example.test").await?;
     let denied = account(pool, "support@example.test").await?;
@@ -61,6 +79,22 @@ async fn exercise(pool: &PgPool) -> TestResult {
     .execute(pool)
     .await?;
 
+    Ok((actor, denied))
+}
+
+fn restore_service(pool: &PgPool) -> super::Restore {
+    super::Restore::new(
+        pool.clone(),
+        super::Settings {
+            source_authority: "oteryn-game-eu1".into(),
+            enabled: true,
+            exchange_available: true,
+            ..Default::default()
+        },
+    )
+}
+
+async fn exercise(pool: &PgPool, actor: Uuid, denied: Uuid) -> TestResult {
     let exchange_event = Uuid::now_v7();
     let exchange = alarm(
         pool,
@@ -148,15 +182,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
         "018f2a10-0000-7000-8000-000000000001",
         &exchange_event.to_string(),
     );
-    let restore = super::Restore::new(
-        pool.clone(),
-        super::Settings {
-            source_authority: "oteryn-game-eu1".into(),
-            enabled: true,
-            exchange_available: true,
-            ..Default::default()
-        },
-    );
+    let restore = restore_service(pool);
     restore.notice(raw.as_bytes()).await?;
     for command in [&free, &paid] {
         receive(&services, command, 4, "CHAR_CMD_INTENT_EXPIRED").await?;
@@ -329,8 +355,17 @@ async fn service_order(
     actor: Uuid,
     action: services::Action,
 ) -> Result<commands::CommandStatus, Box<dyn std::error::Error>> {
-    let paid = matches!(action, services::Action::Rename { .. });
-    let character_id = Uuid::now_v7();
+    order(pool, actor, action, Uuid::now_v7(), None).await
+}
+
+async fn order(
+    pool: &PgPool,
+    actor: Uuid,
+    action: services::Action,
+    character_id: Uuid,
+    stream: Option<Uuid>,
+) -> Result<commands::CommandStatus, Box<dyn std::error::Error>> {
+    let paid = stream.is_none() && matches!(action, services::Action::Rename { .. });
     let request = Uuid::now_v7();
     let mut tx = pool.begin().await?;
     let command = commands::services::enqueue_in(
@@ -362,6 +397,16 @@ async fn service_order(
     .bind(paid)
     .execute(&mut *tx)
     .await?;
+    if let Some(stream) = stream {
+        sqlx::query(
+            "UPDATE character_service_orders SET namelock_stream_id=$2,
+                     namelock_revision=1, namelock_claim='pending' WHERE operation_id=$1",
+        )
+        .bind(command.operation_id)
+        .bind(stream)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(command)
 }
@@ -377,5 +422,150 @@ async fn receive(
         command.command, command.operation_id
     );
     service.receive(receipt.as_bytes()).await?;
+    Ok(())
+}
+
+async fn free_rename(pool: &PgPool, actor: Uuid, _: Uuid) -> TestResult {
+    free_rename_case(pool, actor, true).await
+}
+
+async fn free_rename_case(pool: &PgPool, actor: Uuid, restored_commit: bool) -> TestResult {
+    let character = Uuid::now_v7();
+    let stream = Uuid::now_v7();
+    sqlx::query("INSERT INTO character_namelocks(character_id,stream_id,decision_revision,state,reason_code)
+                 VALUES ($1,$2,1,'active','OFFENSIVE_NAME')")
+        .bind(character).bind(stream).execute(pool).await?;
+    let issue = || {
+        order(
+            pool,
+            actor,
+            services::Action::Rename {
+                requested_name: "Aldric Vale".into(),
+            },
+            character,
+            Some(stream),
+        )
+    };
+    // Receipt exchange remains available with new name-lock submissions off.
+    let service = services::Services::new(
+        pool.clone(),
+        services::Settings {
+            exchange_enabled: true,
+            command_authority: "oteryn-game-eu1".into(),
+            ..Default::default()
+        },
+    );
+    let committed = |operation: Uuid, generation: u64| {
+        format!(
+            r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"oteryn-game-eu1","command":"RenameCharacter","operation_id":"{operation}","outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":"{character}","account_id":"{actor}","character_revision":"2","projection_epoch":"1","projection_revision":"2","previous_name":"Aldric","name":"Aldric Vale","recovery_generation":"{generation}","decided_at":"1790000002"}}"#
+        )
+    };
+    let first = issue().await?;
+    receive(&service, &first, 3, "CHAR_CMD_INTENT_EXPIRED").await?;
+    let retry = issue().await?;
+    service
+        .receive(committed(retry.operation_id, 3).as_bytes())
+        .await?;
+    let restore = restore_service(pool);
+    restore
+        .notice(include_bytes!("fixtures/notice.json"))
+        .await?;
+    receive(&service, &first, 4, "CHAR_CMD_OPERATION_CONFLICT").await?;
+    service
+        .receive(committed(retry.operation_id, 4).as_bytes())
+        .await?;
+    let later = include_str!("fixtures/notice.json")
+        .replace(
+            "018f2a10-0000-7000-8000-000000000001",
+            &Uuid::now_v7().to_string(),
+        )
+        .replace(
+            r#""new_recovery_generation":"4""#,
+            r#""new_recovery_generation":"5""#,
+        );
+    restore.notice(later.as_bytes()).await?;
+    let operator = Operator::new(pool.clone(), true);
+    let id = conflict_id(pool, first.operation_id).await?;
+    if !restored_commit {
+        // A refused original never needs the lock that the retry used.
+        receive(&service, &first, 5, "CHAR_CMD_INTENT_EXPIRED").await?;
+        let review = operator.inspect(actor, id - 1, 1).await?.remove(0);
+        assert!(review.releasable);
+        assert_eq!(
+            operator
+                .record(actor, id, &review.version, Decision::Resolve)
+                .await?,
+            Recorded::Applied
+        );
+        let claims: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT operation_id,namelock_claim FROM character_service_orders
+             WHERE namelock_stream_id=$1 ORDER BY namelock_claim",
+        )
+        .bind(stream)
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(
+            claims,
+            [
+                (retry.operation_id, Some("consumed".into())),
+                (first.operation_id, Some("released".into())),
+            ]
+        );
+        return Ok(());
+    }
+    service
+        .receive(committed(first.operation_id, 5).as_bytes())
+        .await?;
+
+    let review = operator.inspect(actor, id - 1, 1).await?.remove(0);
+    assert_eq!(review.id, id);
+    assert!(!review.releasable);
+    assert_eq!(review.evidence_receipt_id, None);
+    assert!(matches!(
+        operator
+            .record(actor, id, &review.version, Decision::Resolve)
+            .await,
+        Err(Error::MissingEvidence)
+    ));
+    let retain = || operator.record(actor, id, &review.version, Decision::Retain);
+    let (one, two) = tokio::join!(retain(), retain());
+    assert!(matches!(
+        (one?, two?),
+        (Recorded::Applied, Recorded::Replay) | (Recorded::Replay, Recorded::Applied)
+    ));
+    receive(&service, &retry, 5, "CHAR_CMD_INTENT_EXPIRED").await?;
+    let updated = operator.inspect(actor, id - 1, 1).await?.remove(0);
+    assert!(updated.releasable && !updated.retained);
+    assert_ne!(review.version, updated.version);
+    let pending = issue().await?;
+    assert!(
+        !operator
+            .inspect(actor, id - 1, 1)
+            .await?
+            .remove(0)
+            .releasable
+    );
+    assert!(matches!(
+        operator
+            .record(actor, id, &updated.version, Decision::Resolve)
+            .await,
+        Err(Error::StaleReview)
+    ));
+    receive(&service, &pending, 5, "CHAR_CMD_INTENT_EXPIRED").await?;
+    let updated = operator.inspect(actor, id - 1, 1).await?.remove(0);
+    assert_eq!(
+        operator
+            .record(actor, id, &updated.version, Decision::Resolve)
+            .await?,
+        Recorded::Applied
+    );
+    let owner: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM character_service_orders
+        WHERE namelock_stream_id=$1 AND namelock_claim='consumed'",
+    )
+    .bind(stream)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(owner, first.operation_id);
     Ok(())
 }

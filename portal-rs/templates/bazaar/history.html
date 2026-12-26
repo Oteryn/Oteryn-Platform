@@ -115,6 +115,9 @@
     {% if !own && !csrf.is_empty() %}
     {% if self.watched(sale.id) %}{% call change("unwatch", sale.id) %}{% endcall %}{% else %}{% call change("watch", sale.id) %}{% endcall %}{% endif %}
     {% endif %}
+    {% if own && sale.form == "auction" && self.stats_enabled() %}
+    <a class="op-link" href="/{{ lang }}/bazaar/{{ sale.id }}">{{ self.text("view-receipt") }}</a>
+    {% endif %}
     {% if own && (sale.shareable || sale.consent) %}
     <p>{{ self.text("publication") }}</p>
     {% if sale.consent %}{% call change("unshare", sale.id) %}{% endcall %}{% else %}{% call change("share", sale.id) %}{% endcall %}{% endif %}
