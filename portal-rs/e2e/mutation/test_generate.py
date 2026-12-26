@@ -167,7 +167,7 @@ print(perf_counter() - started)
             by_action[action] = form
 
         expected = {
-            "/admin/support/tickets/{id}": {"reply", "ticket_status", "assign_ticket"},
+            "/admin/support/tickets/{id}": {"reply", "ticket_status", "ticket_priority", "assign_ticket"},
             "/admin/moderation/reports/{id}": {"moderate", "verify_report_target", "link_sanction"},
             "/admin/moderation/enforcement/{id}": {
                 "approve_sanction", "sanction", "character_sanction", "appeal", "issue_game_sanction",

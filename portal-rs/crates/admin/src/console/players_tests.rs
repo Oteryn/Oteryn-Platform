@@ -751,6 +751,51 @@ async fn postgres_a_refused_players_or_audit_open_is_audited_once()
                 crate::control::Config { enabled: false },
             ),
         );
+        for lang in ["pl", "en"] {
+            for (area, status) in [("players", landing), ("audit", audit)] {
+                if status != ok {
+                    continue;
+                }
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/admin/console/{area}?lang={lang}"))
+                            .header("host", "staff.test")
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), ok);
+                let html = String::from_utf8(
+                    axum::body::to_bytes(response.into_body(), 100000)
+                        .await?
+                        .to_vec(),
+                )?;
+                for (name, allowed) in [
+                    ("players", landing == ok),
+                    ("audit", audit == ok),
+                    ("approvals", false),
+                ] {
+                    assert_eq!(
+                        html.contains(&format!("href=\"/admin/console/{name}?lang={lang}\"")),
+                        allowed,
+                        "{role} {area} {name}"
+                    );
+                }
+                let access = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/admin/console/access?lang={lang}"))
+                            .header("host", "staff.test")
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(
+                    html.contains(&format!("href=\"/admin/console/access?lang={lang}\"")),
+                    access.status() == ok,
+                    "{role} {area}"
+                );
+            }
+        }
         for (path, expected) in [
             ("/admin/console/players", landing),
             ("/admin/console/players?q=Knight", search),

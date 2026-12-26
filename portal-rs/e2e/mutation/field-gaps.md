@@ -8,9 +8,9 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 679 | 666 |
+| admin | 699 | 686 |
 | content | 153 | 153 |
-| identity | 137 | 137 |
+| identity | 140 | 140 |
 | web | 97 | 97 |
 | forum | 91 | 91 |
 | bazaar | 90 | 90 |
@@ -18,7 +18,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | minigames | 59 | 59 |
 | community | 55 | 55 |
 | world | 37 | 37 |
-| support | 32 | 32 |
+| support | 33 | 33 |
 | stats | 31 | 31 |
 | playerdata | 27 | 27 |
 | gameauth | 13 | 13 |
@@ -88,7 +88,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `crates/admin/src/players/page.html:170` · `POST /admin/players/{id}` · `action`, `evidence`, `reason`
 - `crates/admin/src/players/page.html:171` · `POST /admin/players/{id}` · `action`, `hold`, `reason`
 - `crates/admin/src/players/page.html:173` · `POST /admin/players/{id}` · `action`, `request`
-- `crates/admin/templates/support_queue.html:6` · `GET /admin/support/tickets` · `category`, `status`
+- `crates/admin/templates/support_queue.html:6` · `GET /admin/support/tickets` · `age`, `assignee`, `category`, `priority`, `q`, `status`
 - `templates/admin/alert_triage.html:21` · `POST /console/monitoring/alerts` · `lang`, `scope`
 - `templates/admin/alert_triage.html:69` · `POST /console/monitoring/alerts/ack` · `alert_id`, `lang`, `request`
 - `templates/admin/alert_triage.html:87` · `POST /console/monitoring/alerts` · `lang`, `previous`, `scope`
@@ -175,9 +175,10 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/registration_policy.html:71` · `POST /admin/registration-policy/confirm` · `current_password`, `totp`
 - `templates/admin/roles.html:58` · `POST /admin/roles` · `account`, `action`, `request_key`, `role`
 - `templates/admin/roles.html:86` · `POST /admin/roles` · `action`, `grant_request`, `reason`, `version`
-- `templates/admin/roles.html:104` · `POST /admin/roles` · `action`, `key`, `permissions`
-- `templates/admin/roles.html:115` · `POST /admin/roles` · `action`, `key`, `permissions`
-- `templates/admin/roles.html:125` · `POST /admin/roles` · `action`, `permission_revisions`, `permissions`, `role`
+- `templates/admin/roles.html:102` · `POST /admin/roles` · `action`, `grant_request`, `reason`, `version`
+- `templates/admin/roles.html:119` · `POST /admin/roles` · `action`, `key`, `permissions`
+- `templates/admin/roles.html:130` · `POST /admin/roles` · `action`, `key`, `permissions`
+- `templates/admin/roles.html:140` · `POST /admin/roles` · `action`, `permission_revisions`, `permissions`, `role`
 - `templates/admin/staff-invite.html:28` · `POST /{lang}/staff-invite` · `token`
 - `templates/admin/staff-invites.html:19` · `POST /admin/staff-invites` · `approve`, `reason`
 - `templates/admin/staff-invites.html:29` · `POST /admin/staff-invites` · `email`, `reason`, `request_key`, `role`
@@ -195,22 +196,25 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/community/world_uptime.html:69` · `POST /admin/world-operations` · `summary_en`, `summary_pl`
 - `templates/status/staff.html:62` · `POST /admin/status/incidents/{id}/update` · `message_en`, `message_pl`, `publication_key`
 - `templates/status/staff.html:70` · `POST /admin/status/incidents/{id}/resolve` · `message_en`, `message_pl`, `publication_key`
-- `crates/admin/src/support_web.rs:1117` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
-- `crates/admin/src/support_web.rs:1312` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
+- `templates/status/staff.html:88` · `POST /admin/status/maintenance/{id}` · `action`, `ends_at`, `publication_key`, `revision`, `starts_at`
+- `templates/status/staff.html:97` · `POST /admin/status/maintenance/{id}` · `action`, `publication_key`, `revision`
+- `crates/admin/src/support_web.rs:1154` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `priority`, `reason`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1169` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
+- `crates/admin/src/support_web.rs:1352` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
 
 ## content
 
@@ -258,10 +262,12 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/account/mfa/page.html:44` · `POST /{lang}/mfa/confirm` · `code`, `password`, `step_up`
 - `templates/account/mfa/page.html:57` · `POST /{lang}/mfa/enroll` · `password`
 - `templates/account/mfa/page.html:63` · `POST /{lang}/mfa/manage` · `action`, `code`, `password`
-- `templates/account/mfa/page.html:79` · `POST /{lang}/mfa/devices` · `device`
-- `templates/account/mfa/page.html:88` · `POST /{lang}/mfa/native-devices` · `family`
+- `templates/account/mfa/page.html:82` · `POST /{lang}/mfa/devices/rename` · `device`, `label`
+- `templates/account/mfa/page.html:87` · `POST /{lang}/mfa/devices` · `device`
+- `templates/account/mfa/page.html:101` · `POST /{lang}/mfa/native-devices` · `family`
 - `templates/account/native_devices.html:33` · `POST /account/security/native-devices` · `family`
 - `templates/account/native_devices.html:33` · `POST /{lang}/account/security/native-devices` · `family`
+- `templates/account/passkeys/page.html:27` · `POST /{lang}/account/passkeys/{id}/rename` · `label`
 - `templates/account/profile.html:19` · `POST /{lang}/account/profile` · `display_name`
 - `templates/account/reset/page.html:7` · `POST /{lang}/forgot-password` · `email`, `password`, `password_confirmation`, `token`
 - `templates/account/reset/page.html:7` · `POST /{lang}/reset-password` · `email`, `password`, `password_confirmation`, `token`
@@ -441,7 +447,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 ## support
 
-- `crates/support/src/tickets/page.html:8` · `POST /{lang}/support/tickets` · `body`, `category`, `request_key`, `subject`
+- `crates/support/src/tickets/page.html:8` · `POST /{lang}/support/tickets` · `body`, `category`, `request_key`, `subject`, `{{ name }}`
 - `crates/support/src/tickets/page.html:11` · `POST /{lang}/support/tickets/{id}/read` · `after`, `reply`
 - `crates/support/src/tickets/page.html:19` · `POST /{lang}/admin/support/tickets/{id}/attachments` · `image`, `request_key`
 - `crates/support/src/tickets/page.html:19` · `POST /{lang}/support/tickets/{id}/attachments` · `image`, `request_key`

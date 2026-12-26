@@ -1813,6 +1813,15 @@ async fn pg_gateway_release_readiness_authenticates_both_rotation_slots() -> Tes
                 crate::readiness::gateway(&issuer, gateway.enabled, protocol3).await,
                 expected
             );
+            if token == SERVICE && protocol3 {
+                let mut lock = db.pool.begin().await?;
+                sqlx::query("LOCK TABLE native_admissions IN ACCESS EXCLUSIVE MODE")
+                    .execute(&mut *lock)
+                    .await?;
+                assert!(!crate::readiness::gateway(&issuer, gateway.enabled, protocol3).await);
+                lock.rollback().await?;
+                assert!(crate::readiness::gateway(&issuer, gateway.enabled, protocol3).await);
+            }
         }
     }
     server.abort();
@@ -1840,14 +1849,25 @@ async fn disabled_admission_listener_tolerates_stale_files_and_unavailable_bind(
         }
     };
     assert!(
-        start_admission_listener_with(pool.clone(), Default::default(), lookup(false))
-            .await?
-            .is_none()
+        start_admission_listener_with(
+            pool.clone(),
+            Default::default(),
+            lookup(false),
+            std::future::pending()
+        )
+        .await?
+        .is_none()
     );
     drop(blocked);
-    let listener = start_admission_listener_with(pool.clone(), Default::default(), lookup(false))
-        .await?
-        .ok_or("disabled health listener")?;
+    let (stop, receiver) = tokio::sync::watch::channel(());
+    let listener = start_admission_listener_with(
+        pool.clone(),
+        Default::default(),
+        lookup(false),
+        crate::drain::stopped(receiver),
+    )
+    .await?
+    .ok_or("disabled health listener")?;
     let client = oteryn_gateway::issuer::IssuerClient::new(
         &format!("http://{address}"),
         SERVICE.into(),
@@ -1856,11 +1876,18 @@ async fn disabled_admission_listener_tolerates_stale_files_and_unavailable_bind(
     )?;
     assert!(client.ready().await);
     assert!(!client.release_ready(false).await);
-    listener.abort();
+    drop(stop);
+    tokio::time::timeout(oteryn_gateway::SHUTDOWN_DEADLINE, listener).await???;
+    assert!(!client.ready().await);
     assert!(
-        start_admission_listener_with(pool, Default::default(), lookup(true))
-            .await
-            .is_err()
+        start_admission_listener_with(
+            pool,
+            Default::default(),
+            lookup(true),
+            std::future::pending()
+        )
+        .await
+        .is_err()
     );
     Ok(())
 }
@@ -1922,5 +1949,59 @@ async fn pg_pending_oauth_codes_end_at_passkey_removal_and_staff_kick() -> TestR
     );
     let fresh = db.native_ticket(account).await?;
     assert!(!fresh.is_empty());
+    db.close().await
+}
+
+#[tokio::test]
+async fn pg_gateway_reconciles_the_original_attempt_after_an_incomplete_reply() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let grants = db.grants().await?;
+    let account = db.account().await?;
+    db.publish(account).await?;
+    let ticket = db.native_ticket(account).await?;
+    let raw = login_body(&ticket, Uuid::now_v7(), CHARACTER);
+    let request = serde_json::from_str(&raw)?;
+    let committed = Arc::new(std::sync::OnceLock::new());
+    let first = committed.clone();
+    let app = db
+        .admission_with(grants.issuance.clone())?
+        .layer(axum::middleware::map_response(
+            move |response: axum::response::Response| {
+                let first = first.clone();
+                async move {
+                    if response.status() != StatusCode::OK || first.get().is_some() {
+                        return response;
+                    }
+                    let body = to_bytes(
+                        response.into_body(),
+                        oteryn_gateway::wire::MAX_RESPONSE_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                    first.set(body).unwrap();
+                    axum::response::Response::new(Body::empty())
+                }
+            },
+        ));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let client = oteryn_gateway::issuer::IssuerClient::new(
+        &format!("http://{}", socket.local_addr()?),
+        SERVICE.into(),
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(2),
+    )?;
+    let server = tokio::spawn(async move { axum::serve(socket, app).await });
+    assert_eq!(
+        client.admit(&request).await.unwrap_err().code,
+        oteryn_gateway::errors::Code::ReconciliationRequired
+    );
+    let (a, b) = tokio::join!(client.admit(&request), client.admit(&request));
+    let token = granted(&raw, committed.get().ok_or("missing first response")?)?.0;
+    for replay in [a, b] {
+        let replay = replay.map_err(|_| "replay refused")?;
+        assert_eq!(replay.attempt_ref, request.attempt_ref);
+        assert!(replay.grant.token == token);
+    }
+    server.abort();
     db.close().await
 }

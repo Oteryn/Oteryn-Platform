@@ -268,6 +268,19 @@ async fn postgres_mfa_trusted_device_ownership_revocation_and_credential_changes
     );
     let identifiers = mfa.devices(id).await?;
     assert_eq!(identifiers.len(), 1);
+    let mut tx = db.pool.begin().await?;
+    assert!(
+        !Mfa::rename_device(&mut tx, other.into(), &auth.grant, &identifiers[0], "Other").await?
+    );
+    assert!(!Mfa::rename_device(&mut tx, id.into(), &auth.grant, &identifiers[0], "  ").await?);
+    assert!(Mfa::rename_device(&mut tx, id.into(), &auth.grant, &identifiers[0], " Home ").await?);
+    assert!(!Mfa::rename_device(&mut tx, id.into(), &auth.grant, &identifiers[0], "Home").await?);
+    tx.commit().await?;
+    let browsers = Mfa::remembered_browsers(&db.pool, id, &auth.grant, Some(&device))
+        .await?
+        .ok_or("grant")?;
+    assert!(browsers[0].current && browsers[0].used.is_none());
+    assert_eq!(browsers[0].label.as_deref(), Some("Home"));
     assert!(!mfa.remove_device(other, &identifiers[0]).await?);
     assert!(!mfa.remove_device(id, "bad").await?);
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
@@ -276,7 +289,15 @@ async fn postgres_mfa_trusted_device_ownership_revocation_and_credential_changes
     assert!(mfa.trust(&challenge.token, &device).await?.is_none());
     let rotated = auth.trusted.ok_or("rotated")?;
     assert_eq!(mfa.devices(id).await?, identifiers);
+    let browsers = Mfa::remembered_browsers(&db.pool, id, &auth.grant, Some(&device))
+        .await?
+        .ok_or("rotated grant")?;
+    assert!(!browsers[0].current && browsers[0].used.is_some());
+    assert_eq!(browsers[0].label.as_deref(), Some("Home"));
     assert!(mfa.remove_device(id, &identifiers[0]).await?);
+    let mut tx = db.pool.begin().await?;
+    assert!(!Mfa::rename_device(&mut tx, id.into(), &auth.grant, &identifiers[0], "Gone").await?);
+    tx.rollback().await?;
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     assert!(mfa.trust(&challenge.token, &rotated).await?.is_none());
     sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
@@ -943,4 +964,12 @@ async fn postgres_mfa_enrollment_refuses_a_password_changed_before_the_lock()
     assert_eq!(enrollments, 0);
     assert!(mfa.enroll(id, "changed password").await?.is_some());
     db.close().await
+}
+
+#[test]
+fn device_names_trim_and_reject_hidden_or_long_text() {
+    assert_eq!(device_label("  Łódź <home> "), Some("Łódź <home>"));
+    for invalid in ["", "   ", "a\nb", "a\u{202e}b", "\u{200b}", &"a".repeat(49)] {
+        assert!(device_label(invalid).is_none());
+    }
 }

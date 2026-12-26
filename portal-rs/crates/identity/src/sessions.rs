@@ -234,22 +234,29 @@ impl Sessions {
     /// One session has at most one record, so a closed connection repeats the
     /// attempt even when the first commit gave no answer.
     pub async fn record_login(&self, actor: &Actor) -> Result<()> {
-        let Err(error) = self.try_record_login(actor).await else {
+        let Err(error) = self.try_record_login(actor, None).await else {
             return Ok(());
         };
         let reconnected = match error.downcast_ref::<sqlx::Error>() {
             Some(error) => oteryn_db::reconnected(&self.pool, error).await,
-            None => false,
+            None => None,
         };
-        if reconnected {
-            self.try_record_login(actor).await
+        if let Some(connection) = reconnected {
+            self.try_record_login(actor, Some(connection)).await
         } else {
             Err(error)
         }
     }
 
-    async fn try_record_login(&self, actor: &Actor) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+    async fn try_record_login(
+        &self,
+        actor: &Actor,
+        connection: Option<sqlx::pool::PoolConnection<Postgres>>,
+    ) -> Result<()> {
+        let mut tx = match connection {
+            Some(connection) => Transaction::begin(connection, None).await?,
+            None => self.pool.begin().await?,
+        };
         self.record_login_in(&mut tx, actor).await?;
         tx.commit().await?;
         Ok(())

@@ -5375,6 +5375,50 @@ async fn postgres_refund_forms_require_a_configured_provider() {
         )));
         assert!(!html.contains(&format!(">{approve}</button>")));
     }
+    let legacy = commerce_app(&h, h.second, h.effects(), flags());
+    let legacy_page = commerce_get(&legacy, "/admin/commerce?lang=en", StatusCode::OK).await;
+    assert!(legacy_page.contains("action=\"/admin/commerce/refund\""));
+    assert!(!legacy_page.contains("action=\"/admin/commerce/refund-coins\""));
+    assert!(
+        legacy_page
+            .contains("The current payment provider cannot refund a selected number of coins.")
+    );
+    assert!(legacy_page.contains(">Approve as a second staff member</button>"));
+    for (account, visible) in [(h.target, true), (h.actor, false)] {
+        let history = commerce_get(
+            &legacy,
+            &format!("/admin/commerce/reconcile?account={account}&lang=en"),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(history.contains(&refund.id.to_string()), visible);
+    }
+    commerce_get(
+        &legacy,
+        "/admin/commerce/reconcile?account=invalid",
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    let reviews: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO commerce_operations(id, actor_id, target_id, command, reason_sha256, requires_approval, result)
+         SELECT gen_random_uuid(), $1, $2, jsonb_build_object('kind','reconcile'), repeat('0',64), false,
+                jsonb_build_object('resolution_code','reviewed_no_payment_state_change')
+         FROM generate_series(1,26) RETURNING id",
+    ).bind(h.second).bind(payment).fetch_all(&h.pool).await.unwrap();
+    let recent = commerce_get(
+        &legacy,
+        &format!("/admin/commerce/reconcile?account={}&lang=en", h.target),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        reviews
+            .iter()
+            .filter(|id| recent.contains(&id.to_string()))
+            .count(),
+        25
+    );
+    assert!(!recent.contains(&refund.id.to_string()));
     let disabled = Flags {
         refunds: false,
         ..flags()
@@ -9594,4 +9638,23 @@ async fn postgres_approved_native_test_refund_dispatches_after_maturity_is_disab
     assert_eq!(dispatched_audits(&h).await, 1);
     h.close().await;
     Ok(())
+}
+
+#[test]
+fn pending_refund_uses_quoted_payment_method() {
+    let legacy = RefundProviders {
+        legacy: true,
+        coin: false,
+    };
+    let coin = RefundProviders {
+        legacy: false,
+        coin: true,
+    };
+    let credited = json!({"coins": 5, "amount": 100});
+    let payment = json!({"amount": 100});
+    assert!(legacy.can_submit(&Command::Refund) && coin.can_submit(&Command::Refund));
+    assert!(!legacy.can_approve(&Command::Refund, &credited));
+    assert!(coin.can_approve(&Command::Refund, &credited));
+    assert!(legacy.can_approve(&Command::Refund, &payment));
+    assert!(!coin.can_approve(&Command::Refund, &payment));
 }

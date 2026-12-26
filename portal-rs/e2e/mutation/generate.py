@@ -146,7 +146,8 @@ def support_forms(row, source, domain):
     areas = [("Tickets", replyable_tickets), ("Tickets", tickets),
              ("Reports", reports), ("Enforcement", enforcement)]
     guarded = {}
-    for condition, action, fields in re.findall(r"if (.*?)\{\s*actions\.push\(" + ACTION + r"\);\s*}", tail, re.S):
+    # One guard may offer several actions, so read each guarded block as a whole.
+    for condition, pushes in re.findall(r"if (.*?)\{((?:\s*actions\.push\([^;]*\);)+)\s*}", tail, re.S):
         if condition.lstrip().startswith("area == Area::Tickets"):
             area = "Tickets"
         elif condition.strip() in {"can_verify", "can_link"}:
@@ -155,7 +156,7 @@ def support_forms(row, source, domain):
             area = "Reports"
         else:
             raise ValueError(f"unresolved support action area: {condition}")
-        guarded.setdefault(area, []).append((action, fields))
+        guarded.setdefault(area, []).extend(re.findall(r"actions\.push\(" + ACTION + r"\);", pushes))
     if sum(map(len, guarded.values())) != tail.count("actions.push("):
         raise ValueError("unresolved guarded support action")
 

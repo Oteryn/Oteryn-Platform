@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% if pl %}Twoje urządzenia{% else %}Your devices{% endif %} · Oteryn</title>
+<link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
+<body class="op-theme"><main class="op-card op-stack" id="main" tabindex="-1">
+<h1>{% if pl %}Twoje urządzenia{% else %}Your devices{% endif %}</h1>
+{% if let Some(rows) = sessions %}
+<h2>{% if pl %}Otwarte sesje w przeglądarce{% else %}Open browser sessions{% endif %}</h2>
+<ul>{% for row in rows %}<li>{{ row.user_agent_summary }} · {{ row.last_seen_at }}</li>{% endfor %}</ul>
+<a href="/{{ lang }}/account/sessions">{% if pl %}Zarządzaj sesjami{% else %}Manage sessions{% endif %}</a>{% endif %}
+{% if let Some(rows) = browsers %}
+<h2>{% if pl %}Zapamiętane przeglądarki{% else %}Remembered browsers{% endif %}</h2>
+<ul>{% for device in rows %}<li>{% include "account/mfa/browser.html" %}</li>{% else %}<li>{% if pl %}Brak przeglądarek{% else %}No browsers{% endif %}</li>{% endfor %}</ul>
+<a href="/{{ lang }}/mfa#remembered-devices">{% if pl %}Zarządzaj przeglądarkami{% else %}Manage remembered browsers{% endif %}</a>{% endif %}
+{% if let Some(rows) = game %}
+<h2>{% if pl %}Zapamiętane urządzenia gry{% else %}Remembered game devices{% endif %}</h2>
+<ul>{% for row in rows %}<li>{% if pl %}Dodano{% else %}Added{% endif %} {{ row.enrolled }} UTC</li>{% else %}<li>{% if pl %}Brak urządzeń{% else %}No devices{% endif %}</li>{% endfor %}</ul>
+<a href="/{{ lang }}/account/security/native-devices">{% if pl %}Zarządzaj urządzeniami gry{% else %}Manage game devices{% endif %}</a>{% endif %}
+</main></body></html>

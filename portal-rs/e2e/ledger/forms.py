@@ -51,7 +51,7 @@ ACTIONS = {
     ],
     "templates/account/export.html": [("/{lang}/account/privacy/export",)],
     "templates/account/login/page.html": [("/{lang}/login",)],
-    "templates/account/mfa/page.html": [("/{lang}/login",)] + [()] * 8,
+    "templates/account/mfa/page.html": [("/{lang}/login",)] + [()] * 9,
     "templates/account/native_devices.html": [
         ("/{lang}/account/security/native-devices", "/account/security/native-devices"),
     ],

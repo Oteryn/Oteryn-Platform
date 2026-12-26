@@ -558,14 +558,91 @@ const ACTION_FIELDS: &[(&[&str], &[&str])] = &[
         ],
         &["assigned", "role"],
     ),
+    (
+        &[
+            "support.ticket_status_changed",
+            "support.ticket_replied",
+            "support.ticket_internal_note_added",
+        ],
+        &["status", "lock_version"],
+    ),
+    (
+        &["support.ticket_priority_changed"],
+        &["priority", "lock_version"],
+    ),
+    (
+        &["support.ticket_assigned"],
+        &["assigned_to", "lock_version"],
+    ),
+    (
+        &["support.enforcement_appeal_submitted"],
+        &["status", "version"],
+    ),
+    (
+        &["support.enforcement_command_issued"],
+        &["decision_revision", "profile", "intent"],
+    ),
+    (
+        &[
+            "sanctions.apply_review_requested",
+            "sanctions.apply_review_approved",
+            "sanctions.lift_review_requested",
+            "sanctions.lift_review_approved",
+        ],
+        &["kind", "revision", "authority"],
+    ),
+    (
+        &[
+            "commerce.requested",
+            "commerce.approved",
+            "commerce.cancelled",
+            "commerce.denied",
+        ],
+        &[
+            "command",
+            "pending",
+            "allowed",
+            "requested_by",
+            "status",
+            "queued",
+            "amount",
+            "coins",
+            "credited",
+            "days",
+            "frozen",
+            "revoked",
+            "revision",
+        ],
+    ),
+    (
+        &["commerce.payment.reviewed", "commerce.checkout.reviewed"],
+        &["review"],
+    ),
+    (
+        &[
+            "store.catalog.offer.staged",
+            "store.catalog.price.staged",
+            "store.catalog.activation_requested",
+            "store.catalog.activated",
+        ],
+        &[
+            "revision",
+            "requested_revision",
+            "unit_price",
+            "requested_by",
+        ],
+    ),
     (&["players.kick"], &["native_security_generation"]),
     (
         &[
             "support.enforcement_created",
+            "support.enforcement_sanction_applied",
+            "support.enforcement_sanction_revoked",
             "support.enforcement_updated",
             "support.enforcement_appeal_updated",
         ],
         &[
+            "profile",
             "category",
             "status",
             "pending",
@@ -578,6 +655,7 @@ const ACTION_FIELDS: &[(&[&str], &[&str])] = &[
     (
         &[
             "support.enforcement_approved",
+            "support.enforcement_withdrawn",
             "support.enforcement_revoked",
         ],
         &["status", "lock_version"],
@@ -685,6 +763,26 @@ fn hidden_field(field: &str) -> bool {
 
 fn workflow_label(lang: &str, field: &str, text: &str) -> String {
     let known = match field {
+        "priority" => crate::support::PRIORITIES.contains(&text),
+        "kind" => matches!(text, "ban" | "mute" | "jail"),
+        "authority" => text == "platform_review",
+        "profile" => matches!(text, "MUTE" | "JAIL" | "BAN"),
+        "intent" => matches!(text, "REVOKE" | "APPLY"),
+        "command" => matches!(
+            text,
+            "grant"
+                | "revoke"
+                | "adjust"
+                | "freeze_outgoing"
+                | "unfreeze_outgoing"
+                | "lift_recovery_hold"
+                | "reverse_transfer"
+                | "refund"
+                | "refund_coins"
+                | "reconcile"
+                | "request_service_refund"
+                | "pay_service_refund"
+        ),
         "category" => matches!(text, "warning" | "restriction" | "suspension"),
         "appeal_status" => matches!(
             text,
@@ -703,6 +801,16 @@ fn workflow_label(lang: &str, field: &str, text: &str) -> String {
                 | "revoked"
                 | "accepted"
                 | "rejected"
+                | "open"
+                | "waiting_user"
+                | "waiting_staff"
+                | "resolved"
+                | "closed"
+                | "requested"
+                | "reviewing"
+                | "none"
+                | "cancelled"
+                | "withdrawn"
                 | "hidden"
         ),
         _ => false,
@@ -724,9 +832,21 @@ fn display(lang: &str, action: &str, field: &str, value: &Value) -> Option<Strin
         }
         ("permissions", _) => Field::Permissions.value(value),
         ("role", _) => Field::Role.value(value),
-        ("media_id", _) => Field::Id.value(value),
+        ("revision" | "requested_revision", Value::String(value))
+            if action.starts_with("store.catalog.") && !value.is_empty() =>
+        {
+            Some(tr(lang, "audit-diff-hidden"))
+        }
+        ("revision" | "decision_revision" | "days" | "unit_price" | "credited", _) => {
+            value.as_i64().filter(|n| *n >= 0).map(|n| n.to_string())
+        }
+        ("amount" | "coins", _) => value.as_i64().map(|n| n.to_string()),
+        ("assigned_to" | "review" | "media_id", _) => Field::Id.value(value),
         ("status", _) if action == "admin.control.transition" => Field::ControlStatus.value(value),
-        ("assigned" | "pending" | "allowed" | "confirmed", Value::Bool(value)) => Some(tr(
+        (
+            "queued" | "revoked" | "frozen" | "assigned" | "pending" | "allowed" | "confirmed",
+            Value::Bool(value),
+        ) => Some(tr(
             lang,
             if *value {
                 "audit-diff-yes"
@@ -741,15 +861,15 @@ fn display(lang: &str, action: &str, field: &str, value: &Value) -> Option<Strin
             | "native_security_generation"
             | "version",
             Value::Number(value),
-        ) => Some(value.to_string()),
+        ) => value.as_i64().filter(|n| *n >= 0).map(|n| n.to_string()),
         (field, Value::String(text)) if hidden_field(field) && !text.is_empty() => {
             Some(tr(lang, "audit-diff-hidden"))
         }
-        ("category" | "status" | "appeal_status" | "state", Value::String(text))
-            if !text.is_empty() =>
-        {
-            Some(workflow_label(lang, field, text))
-        }
+        (
+            "priority" | "profile" | "kind" | "authority" | "command" | "intent" | "category"
+            | "status" | "appeal_status" | "state",
+            Value::String(text),
+        ) if !text.is_empty() => Some(workflow_label(lang, field, text)),
         ("approved_by" | "requested_by", _) => Field::Id.value(value),
         ("locale", Value::String(text)) if matches!(text.as_str(), "en" | "pl") => {
             Some(text.clone())
@@ -766,6 +886,28 @@ fn display(lang: &str, action: &str, field: &str, value: &Value) -> Option<Strin
     }
 }
 
+// Commerce writes use both the staff action projection and the original command envelope.
+// Only inspect these exact paths, never walk arbitrary nested objects.
+fn snapshot_field<'a>(snapshot: &'a Value, action: &str, field: &str) -> &'a Value {
+    if action.starts_with("commerce.") {
+        if field == "command" && snapshot["command"].is_object() {
+            return &snapshot["command"]["kind"];
+        }
+        for object in [
+            snapshot,
+            &snapshot["details"],
+            &snapshot["result"],
+            &snapshot["details"]["result"],
+        ] {
+            if let Some(value) = object.get(field) {
+                return value;
+            }
+        }
+        return &Value::Null;
+    }
+    snapshot.get(field).unwrap_or(&Value::Null)
+}
+
 fn changes(lang: &str, action: &str, target: &str, before: &Value, after: &Value) -> Vec<Change> {
     // Older page deletions stored the submitted form in the after snapshot.
     let after = if action == "cms.page.deleted" {
@@ -779,8 +921,8 @@ fn changes(lang: &str, action: &str, target: &str, before: &Value, after: &Value
     fields(action, target)
         .chain(initial_approver_requester)
         .filter_map(|field| {
-            let previous = before.get(field).unwrap_or(&Value::Null);
-            let current = after.get(field).unwrap_or(&Value::Null);
+            let previous = snapshot_field(before, action, field);
+            let current = snapshot_field(after, action, field);
             if previous == current {
                 return None;
             }
@@ -798,7 +940,11 @@ fn changes(lang: &str, action: &str, target: &str, before: &Value, after: &Value
                         display(lang, action, field, current),
                     )
                 };
-            if hidden_field(field) && current_display.is_some() {
+            if (hidden_field(field)
+                || (action.starts_with("store.catalog.")
+                    && matches!(field, "revision" | "requested_revision")))
+                && current_display.is_some()
+            {
                 current_display = Some(tr(lang, "audit-diff-hidden-change"));
             }
             if field == "appeal_status"
@@ -852,6 +998,7 @@ pub(crate) async fn page<B: Backend>(
     let lang = super::locale::select(filter.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     filter.lang = Some(lang.to_owned());
     let mut page = Page::new(lang, "audit");
+    page.navigation(&state, actor).await;
     if state.backend.approval_review()
         && state
             .check(actor, super::approvals::PERMISSION.as_str())

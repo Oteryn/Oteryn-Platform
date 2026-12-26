@@ -324,7 +324,11 @@ async fn host_flag_session_and_mfa_boundaries() {
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let response = request(
-        app(pool.clone(), None, true).layer(Extension(AccountReadStatus { configured: true })),
+        app(pool.clone(), None, true).layer(Extension(AccountReadStatus {
+            configured: true,
+            journal: ReadAvailability::Disabled,
+            coins: ReadAvailability::Disabled,
+        })),
         "/admin",
         "staff.test",
     )
@@ -491,6 +495,8 @@ fn localized_responsive_labelled_template() {
             pages_link: Some(text(lang, "pages-link")),
             account_reads: Some(AccountReadStatus {
                 configured: lang == "en",
+                journal: ReadAvailability::Unavailable,
+                coins: ReadAvailability::Disabled,
             }),
             optional_consents: lang == "pl",
             closure_link: Some(text(lang, "account-closure-status")),
@@ -583,8 +589,8 @@ fn localized_responsive_labelled_template() {
         }));
         for key in [
             "account-read-status-heading",
-            "account-read-journal-pending",
-            "account-read-coins-off",
+            "account-read-unavailable",
+            "account-read-disabled",
             if lang == "en" {
                 "account-read-configured"
             } else {
@@ -1062,6 +1068,8 @@ async fn database_navigation_authorization_csrf_and_owner() {
             season_pass_publication: false,
         }));
     let links = [
+        ("/admin/wiki?lang=en", Permission::WikiAccess),
+        ("/admin/media?lang=en", Permission::ManageMedia),
         ("/console/dashboard", Permission::GameOpsRead),
         ("/admin/support/tickets", Permission::ManageSupportTickets),
         ("/admin/commerce", Permission::ReconcilePayments),
@@ -1148,6 +1156,9 @@ async fn database_navigation_authorization_csrf_and_owner() {
             tickets_enabled
         );
     }
+    let polish = html(request(navigation.clone(), "/admin?lang=pl", "staff.test").await).await;
+    assert!(polish.contains("href=\"/admin/wiki?lang=pl\""));
+    assert!(polish.contains("href=\"/admin/media?lang=pl\""));
     let body = html(request(navigation, "/admin?lang=en", "staff.test").await).await;
     for (href, _) in links {
         assert!(body.contains(&format!("href=\"{href}\"")), "missing {href}");
@@ -1744,3 +1755,18 @@ fn db_console_url_accepts_only_absolute_https() {
 
 #[path = "web_mail_readiness_tests.rs"]
 mod mail_readiness;
+
+#[test]
+fn account_read_labels_follow_gate_and_source() {
+    for lang in ["pl", "en"] {
+        for (gate, source, state) in [
+            (false, false, ReadAvailability::Disabled),
+            (false, true, ReadAvailability::Disabled),
+            (true, false, ReadAvailability::Unavailable),
+            (true, true, ReadAvailability::Ready),
+        ] {
+            assert_eq!(ReadAvailability::from_source(gate, source), state);
+            assert!(!text(lang, state.label()).is_empty());
+        }
+    }
+}

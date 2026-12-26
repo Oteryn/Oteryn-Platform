@@ -384,6 +384,7 @@ fn owner(path: &Path) -> Result<&str, String> {
             }
             "content" | "events" | "pages" => "content",
             "forum" => "forum",
+            "identity" => "identity",
             "oauth" => "gameauth",
             "pass" => "minigames",
             "playerdata" => "playerdata",

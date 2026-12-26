@@ -105,6 +105,7 @@ impl Panel {
 }
 
 struct Row {
+    node_id: String,
     at: String,
     verb: String,
     requester: String,
@@ -150,7 +151,7 @@ async fn load(
         withdrawable,
         unresolved,
         history,
-    } = store::overview(&panel.pool, &settings.host_id).await?;
+    } = store::overview(&panel.pool, &settings.host_id, &settings.node_id).await?;
     let mut tx = panel.pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
     let stepped_up = enforcement_step_up::current_timestamp(&mut tx, context)
@@ -168,6 +169,7 @@ async fn load(
     let history = history
         .into_iter()
         .map(|row| Row {
+            node_id: row.node_id,
             at: OffsetDateTime::from_unix_timestamp(row.requested_at)
                 .map(|at| locale::date(lang, at))
                 .unwrap_or_default(),

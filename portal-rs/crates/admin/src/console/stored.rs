@@ -295,6 +295,18 @@ impl StoredChannel {
         agent: &control::Agent,
         query: QuerySpec<'_>,
     ) -> Result<Uuid, Error> {
+        self.admit_query(actor, session, agent, query)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    async fn admit_query(
+        &self,
+        actor: CheckContext,
+        session: &BrowserSession,
+        agent: &control::Agent,
+        query: QuerySpec<'_>,
+    ) -> Result<(Uuid, Option<signer::ResultEnvelope>), Error> {
         if actor.account.is_nil() || !actor.require_staff_mfa || !actor.mfa_verified {
             return Err(Error::Denied);
         }
@@ -500,15 +512,15 @@ impl StoredChannel {
         .bind(matches!(admission, QueryAdmission::Snapshot))
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(request) = existing
-            && (request.status != control::Status::Succeeded
-                || self
-                    .verified_result_in(&mut tx, agent, &request)
-                    .await?
-                    .is_some())
-        {
-            tx.commit().await?;
-            return Ok(request.request_id);
+        if let Some(request) = existing {
+            if request.status != control::Status::Succeeded {
+                tx.commit().await?;
+                return Ok((request.request_id, None));
+            }
+            if let Some(result) = self.verified_result_in(&mut tx, agent, &request).await? {
+                tx.commit().await?;
+                return Ok((request.request_id, Some(result)));
+            }
         }
         let roles = sqlx::query_scalar("SELECT r.key FROM roles r JOIN account_roles a ON a.role_id=r.id WHERE a.account_id=$1 ORDER BY r.key").bind(actor.account).fetch_all(&mut *tx).await?;
         let mut envelope = signer::RequestEnvelope {
@@ -618,7 +630,7 @@ impl StoredChannel {
                 .map_err(|_| Error::Denied)?;
         }
         tx.commit().await?;
-        Ok(request_id)
+        Ok((request_id, None))
     }
     async fn authorized_request(
         &self,
@@ -988,6 +1000,33 @@ impl StoredChannel {
                 None,
             )
             .await?;
+        let project = |request_id, result: signer::ResultEnvelope| {
+            if operation == "player.search"
+                && !result.result.0["players"].as_array().is_some_and(|rows| {
+                    rows.iter().all(|row| {
+                        row["world_id"].as_str().is_some_and(|world| {
+                            (!scoped_search
+                                || target.world_id.as_deref().is_none_or(|id| id == world))
+                                && agent.served_worlds.iter().any(|served| served == world)
+                        })
+                    })
+                })
+            {
+                return Err(Error::Read(GameReadError::InvalidTarget));
+            }
+            let mut value = result.result.0;
+            if operation == "admin.ledger.query"
+                && value["next_cursor"].is_string()
+                && value["next_cursor"] == params["cursor"]
+            {
+                value["next_cursor"] = Value::Null;
+            }
+            Ok(Some((
+                request_id,
+                result.completed_at.ok_or(Error::Unavailable)?,
+                value,
+            )))
+        };
         if let Some(retry) = admission.retry {
             let previous = request
                 .as_ref()
@@ -1005,31 +1044,7 @@ impl StoredChannel {
                 if let Some(result) = result
                     && result.status == signer::Status::Succeeded
                 {
-                    if operation == "player.search"
-                        && !result.result.0["players"].as_array().is_some_and(|rows| {
-                            rows.iter().all(|row| {
-                                row["world_id"].as_str().is_some_and(|world| {
-                                    (!scoped_search
-                                        || target.world_id.as_deref().is_none_or(|id| id == world))
-                                        && agent.served_worlds.iter().any(|served| served == world)
-                                })
-                            })
-                        })
-                    {
-                        return Err(Error::Read(GameReadError::InvalidTarget));
-                    }
-                    let mut value = result.result.0;
-                    if operation == "admin.ledger.query"
-                        && value["next_cursor"].is_string()
-                        && value["next_cursor"] == params["cursor"]
-                    {
-                        value["next_cursor"] = Value::Null;
-                    }
-                    return Ok(Some((
-                        request.request_id,
-                        result.completed_at.ok_or(Error::Unavailable)?,
-                        value,
-                    )));
+                    return project(request.request_id, result);
                 }
                 if input.is_some_and(|input| input.character.is_some()) {
                     if let Some(status) =
@@ -1071,23 +1086,27 @@ impl StoredChannel {
                 )
         });
         if let Some(session) = admission.session {
-            self.submit_query(
-                actor,
-                session,
-                &agent,
-                QuerySpec {
-                    operation,
-                    permission,
-                    grants: &[],
-                    target,
-                    params,
-                    risk: control::RiskClass::R1,
-                    admission: admission
-                        .retry
-                        .map_or(QueryAdmission::Snapshot, QueryAdmission::Retry),
-                },
-            )
-            .await?;
+            let (id, completed) = self
+                .admit_query(
+                    actor,
+                    session,
+                    &agent,
+                    QuerySpec {
+                        operation,
+                        permission,
+                        grants: &[],
+                        target: target.clone(),
+                        params: params.clone(),
+                        risk: control::RiskClass::R1,
+                        admission: admission
+                            .retry
+                            .map_or(QueryAdmission::Snapshot, QueryAdmission::Retry),
+                    },
+                )
+                .await?;
+            if let Some(result) = completed {
+                return project(id, result);
+            }
             if !refused {
                 return Err(Error::Waiting);
             }

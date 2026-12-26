@@ -66,3 +66,7 @@ display-conflict = Te ustawienia zmieniły się od otwarcia formularza. Sprawdź
 
 deletion-history = Historia usuwania postaci
 last-profile-update = Ostatnia aktualizacja profilu
+pending-email = Sprawdź oczekującą zmianę adresu e-mail
+support-reply = Przeczytaj nową odpowiedź pomocy technicznej
+new-sanction = Sprawdź nową karę na koncie
+notices-unavailable = Nie udało się sprawdzić wszystkich zmian na koncie. Spróbuj ponownie później.

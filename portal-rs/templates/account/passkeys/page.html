@@ -15,11 +15,24 @@
 {% endif %}
 </div>
 {% if account %}
-{% if let Some(first) = ids.first() %}
-<form id="passkey-removal" method="post" action="/{{ lang }}/account/passkeys/{{ first }}/remove">
+{% if let Some(first) = keys.first() %}
+<form id="passkey-removal" method="post" action="/{{ lang }}/account/passkeys/{{ first.id }}/remove">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
-<ul>{% for id in ids %}<li><span>{{ loop.index }}.</span> <button class="op-button" type="submit" data-remove="{{ id }}" formaction="/{{ lang }}/account/passkeys/{{ id }}/remove">{{ self.text("passkeys-remove") }}</button></li>{% endfor %}</ul>
 </form>
+<ul class="op-stack">
+{% for key in keys %}
+<li>
+<strong>{% if let Some(name) = key.label %}<bdi>{{ name }}</bdi>{% else %}{{ self.text("passkeys-key") }} {{ loop.index }}{% endif %}</strong>
+<p>{{ self.text("passkeys-added") }} {{ key.created }} UTC · {{ self.text("passkeys-used") }} {% if let Some(date) = key.used %}{{ date }} UTC{% else %}{{ self.text("passkeys-unused") }}{% endif %}</p>
+<form method="post" action="/{{ lang }}/account/passkeys/{{ key.id }}/rename">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<label>{{ self.text("passkeys-name") }} <input class="op-input" name="label" maxlength="48" required value="{{ key.label.as_deref().unwrap_or_default() }}"></label>
+<button class="op-button">{{ self.text("passkeys-save") }}</button>
+</form>
+<button class="op-button" form="passkey-removal" type="submit" data-remove="{{ key.id }}" formaction="/{{ lang }}/account/passkeys/{{ key.id }}/remove">{{ self.text("passkeys-remove") }}</button>
+</li>
+{% endfor %}
+</ul>
 {% endif %}
 {% if self.overview_enabled() %}<p><a href="/account">{{ self.text("shell-account-overview-back") }}</a></p>{% endif %}
 {% endif %}

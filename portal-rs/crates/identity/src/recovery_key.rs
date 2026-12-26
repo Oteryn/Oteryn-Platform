@@ -349,9 +349,6 @@ impl RecoveryKeys {
             return Err(Error::InvalidInput);
         }
         validate_key(raw)?;
-        // The caller counted this attempt. Discard closed connections now, so the
-        // reads below do not lose it before the key is checked.
-        drop(oteryn_db::tested_connection(&self.pool).await?);
         // Check every well-formed request before any account read or transaction.
         crate::breach::check(&self.breach, new_password)
             .await
@@ -366,16 +363,18 @@ impl RecoveryKeys {
             .run(move || password::hash(&new_password))
             .await?
             .map_err(|_| Error::Unavailable)?;
+        let mut connection = oteryn_db::tested_connection(&self.pool).await?;
         let id: Option<AccountId> = sqlx::query_scalar(
             "SELECT id FROM accounts WHERE lower(email)=$1 AND status IN ('active','pending_verification')",
         )
             .bind(&email)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *connection)
             .await?;
         let id = id.ok_or(Error::Rejected)?;
-        let digest = confirmed_digest(&self.pool, id)
+        let digest = confirmed_digest(&mut *connection, id)
             .await?
             .ok_or(Error::Rejected)?;
+        drop(connection);
         if !argon2.matches_digest(Some(digest.clone()), raw).await? {
             return Err(Error::Rejected);
         }
@@ -414,6 +413,7 @@ impl RecoveryKeys {
         .execute(&mut *tx)
         .await?;
         event(&mut tx, id, "used").await?;
+        password_notice(&self.pool, &mut tx, id).await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -737,6 +737,30 @@ const SECOND_FACTOR_ESTABLISHED: &str = "SELECT EXISTS(
         SELECT 1 FROM account_mfa_totp
         WHERE account_id=$1 AND confirmed
           AND coalesce(confirmed_at,created_at) < clock_timestamp()-interval '8 days')";
+
+/// The caller holds the owner lock. Pending signups have no verified recipient.
+pub(crate) async fn password_notice(
+    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: AccountId,
+) -> Result<(), sqlx::Error> {
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT status='active' AND email_verified_at IS NOT NULL FROM accounts WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if eligible {
+        let unavailable = || sqlx::Error::Protocol("security notification unavailable".into());
+        crate::sessions::security_notifications(pool.clone())
+            .map_err(|_| unavailable())?
+            .enqueue(tx, id, &oteryn_notify::EmailTemplate::PasswordChanged)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+    }
+    Ok(())
+}
 
 /// Queues a security notice outside any transaction that holds locks. Delivery
 /// is best effort: the confirmation it reports has already committed.

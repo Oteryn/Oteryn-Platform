@@ -66,3 +66,7 @@ display-conflict = These settings changed since you opened the form. Review the 
 
 deletion-history = Character deletion history
 last-profile-update = Last profile update
+pending-email = Review your pending email change
+support-reply = Read the new reply from support
+new-sanction = Review a new penalty on your account
+notices-unavailable = Some account updates could not be checked. Try again later.

@@ -783,6 +783,7 @@ struct Page {
     can_write: bool,
     can_ban: bool,
     can_read_dossier: bool,
+    can_open_players: bool,
     confirmed: bool,
     confirmation_url: String,
     csrf: String,
@@ -824,6 +825,14 @@ async fn page<A: AccountStateReader>(
     let can_read_dossier = service
         .auth
         .check(actor, Permission::GamePlayerRead)
+        .await
+        .is_ok();
+    let can_open_players = service
+        .auth
+        .check_any(
+            actor,
+            super::access::area_permissions("players").unwrap_or_default(),
+        )
         .await
         .is_ok();
     let csrf = if can_write || can_ban {
@@ -924,6 +933,7 @@ async fn page<A: AccountStateReader>(
         can_write,
         can_ban,
         can_read_dossier,
+        can_open_players,
         confirmed,
         confirmation_url: oteryn_identity::navigation::sanction_review_path(
             oteryn_identity::navigation::SANCTION_CONFIRMATION_PATH,

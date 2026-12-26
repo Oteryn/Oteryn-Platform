@@ -664,3 +664,69 @@ async fn postgres_login_observer_survives_a_closed_connection() -> TestResult {
     pool.close().await;
     db.close().await
 }
+
+#[test]
+fn devices_lists_only_enabled_sections_in_both_languages() -> TestResult {
+    for pl in [true, false] {
+        for sessions in [false, true] {
+            for browsers in [false, true] {
+                for game in [false, true] {
+                    let page = Devices {
+                        lang: if pl { "pl" } else { "en" },
+                        pl,
+                        sessions: sessions.then(Vec::new),
+                        browsers: browsers.then(Vec::new),
+                        game: game.then(Vec::new),
+                    }
+                    .render()?;
+                    assert_eq!(page.contains("/account/sessions"), sessions);
+                    assert_eq!(page.contains("/mfa#remembered-devices"), browsers);
+                    assert_eq!(page.contains("/account/security/native-devices"), game);
+                    assert!(page.contains(if pl {
+                        "Twoje urządzenia"
+                    } else {
+                        "Your devices"
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_devices_shows_owner_sessions_and_requires_sign_in() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (_, cookie, _, _) = fixture(&db.pool, "Owner browser").await;
+    sqlx::query("WITH other AS (
+        INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+        VALUES('other@example.invalid','unused','active',now(),'en') RETURNING id,native_security_generation
+    ) INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,authorization_generation)
+      SELECT sha256('other'::bytea),id,'Other browser',repeat('c',64),now()+interval '1 hour',now()+interval '2 hours',native_security_generation FROM other")
+        .execute(&db.pool).await?;
+    let app = devices_router(
+        db.pool.clone(),
+        SessionLayer::new(db.pool.clone()),
+        (true, true, true),
+    );
+    for lang in ["pl", "en"] {
+        let path = &format!("/{lang}/account/devices");
+        let response = app
+            .clone()
+            .oneshot(request("GET", path, &cookie, ""))
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains("Owner browser"));
+        assert!(!html.contains("Other browser"));
+        assert!(!html.contains("/mfa#remembered-devices"));
+        assert!(html.contains(&format!("/{lang}/account/security/native-devices")));
+    }
+    let response = app
+        .oneshot(request("GET", "/account/devices", "invalid", ""))
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    db.close().await
+}

@@ -191,7 +191,14 @@ fn compose_with_snapshot(
             .route(&format!("{prefix}/mfa"), get(settings))
             .route(&format!("{prefix}/mfa/enroll"), post(enroll))
             .route(&format!("{prefix}/mfa/confirm"), post(confirm))
-            .route(&format!("{prefix}/mfa/devices"), post(remove_device))
+            .route(
+                &format!("{prefix}/mfa/devices"),
+                post(change_device).layer(Extension(DeviceAction::Remove)),
+            )
+            .route(
+                &format!("{prefix}/mfa/devices/rename"),
+                post(change_device).layer(Extension(DeviceAction::Rename)),
+            )
             .route(&format!("{prefix}/mfa/manage"), post(manage))
             .route(
                 &format!("{prefix}/mfa/replace/confirm"),
@@ -389,7 +396,7 @@ struct Page {
     recovery_links: RecoveryLinks,
     secret: String,
     codes: Vec<String>,
-    devices: Vec<String>,
+    devices: Vec<oteryn_identity::mfa::RememberedBrowser>,
     remaining_codes: i64,
     native_enabled: bool,
     native_devices: Vec<oteryn_gameauth::devices::RememberedFamily>,
@@ -1045,7 +1052,7 @@ async fn charge(
     }
     Ok(())
 }
-fn device_cookie(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn device_cookie(headers: &HeaderMap) -> Option<String> {
     let mut values = headers
         .get_all(header::COOKIE)
         .iter()
@@ -1145,8 +1152,9 @@ async fn establish(
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    tx.commit().await.map_err(unavailable)?;
-    session::apply_rotation(session, rotation).await;
+    session::commit_rotation(session, tx, rotation)
+        .await
+        .map_err(unavailable)?;
     response
         .extensions_mut()
         .insert(crate::sessions_http::LoginRecorded);
@@ -1328,7 +1336,10 @@ async fn login(
         {
             // Nothing has run in this transaction yet, so it can start again.
             let begun = match pool.begin().await {
-                Err(error) if oteryn_db::reconnected(&pool, &error).await => pool.begin().await,
+                Err(error) => match oteryn_db::reconnected(&pool, &error).await {
+                    Some(connection) => sqlx::Transaction::begin(connection, None).await,
+                    None => Err(error),
+                },
                 begun => begun,
             };
             let mut tx = begun.map_err(unavailable)?;
@@ -1414,7 +1425,6 @@ struct Input {
     password: String,
     code: String,
     remember: Option<String>,
-    device: String,
     step_up: String,
 }
 async fn challenge(
@@ -1543,6 +1553,7 @@ async fn settings_mode(mfa: &Mfa, id: uuid::Uuid) -> Result<&'static str, Status
 }
 
 async fn settings(
+    headers: HeaderMap,
     State(context): State<Context>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
@@ -1551,8 +1562,16 @@ async fn settings(
     let Some(id) = session.account_id().await else {
         return Ok(redirect(language, "/login"));
     };
-    let devices = if session_satisfied(&context.mfa, &session).await {
-        context.mfa.devices(id).await.map_err(unavailable)?
+    let devices = if let Some(grant) = session.get(GRANT).await.map_err(unavailable)? {
+        Mfa::remembered_browsers(
+            &context.mfa.pool(),
+            id,
+            &grant,
+            device_cookie(&headers).as_deref(),
+        )
+        .await
+        .map_err(unavailable)?
+        .unwrap_or_default()
     } else {
         vec![]
     };
@@ -1692,14 +1711,26 @@ async fn confirm(
     }
     refusal(language, &session, "/mfa").await
 }
-async fn remove_device(
-    State(context): State<Context>,
+#[derive(Deserialize)]
+struct DeviceForm {
+    device: String,
+    label: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum DeviceAction {
+    Rename,
+    Remove,
+}
+
+async fn change_device(
+    (State(context), Extension(action)): (State<Context>, Extension<DeviceAction>),
     supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
+    form: Result<Form<DeviceForm>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let limiter = supplied
         .map(|v| v.0)
@@ -1719,10 +1750,10 @@ async fn remove_device(
     {
         return Ok(*r);
     }
-    if !session_satisfied(&context.mfa, &session).await {
+    let Some(grant) = session.get(GRANT).await.map_err(unavailable)? else {
         return Err(StatusCode::FORBIDDEN);
-    }
-    let input = form.map(|v| v.0).unwrap_or_default();
+    };
+    let Form(input) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
     let actor = MutationActor::browser(id, session.csrf_token().await.map_err(unavailable)?);
     let mut tx = oteryn_db::transaction::begin_mutation(&context.mfa.pool())
         .await
@@ -1730,6 +1761,26 @@ async fn remove_device(
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
         .await
         .map_err(unavailable)?;
+    if matches!(action, DeviceAction::Rename) {
+        let label = input.label.ok_or(StatusCode::BAD_REQUEST)?;
+        if !Mfa::rename_device(&mut tx, actor, &grant, &input.device, &label)
+            .await
+            .map_err(unavailable)?
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return refusal(language, &session, "/mfa#remembered-devices").await;
+        }
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(redirect(language, "/mfa#remembered-devices"));
+    }
+    if !context
+        .mfa
+        .satisfied_in_transaction(&mut tx, id, &grant)
+        .await
+        .map_err(unavailable)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let removed = match context
         .mfa
         .remove_device_in_transaction(&mut tx, actor, &input.device)

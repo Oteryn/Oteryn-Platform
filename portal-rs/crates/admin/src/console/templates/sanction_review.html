@@ -12,7 +12,7 @@
   <header>
     <nav class="op-panel" aria-label="{{ self.text("sanction-reviews") }}">
       <ul class="op-tabs">
-        <li><a href="/admin/console/players?lang={{ lang }}">{{ self.text("players") }}</a></li>
+        {% if can_open_players %}<li><a href="/admin/console/players?lang={{ lang }}">{{ self.text("players") }}</a></li>{% endif %}
         <li><a href="/admin/console/sanctions?lang={{ lang }}"{% if !detail %} aria-current="page"{% endif %}>{{ self.text("sanction-reviews") }}</a></li>
       </ul>
     </nav>

@@ -305,7 +305,7 @@ struct Page {
     days: String,
     amount: String,
     refund_amount: String,
-    refund_provider_unavailable: bool,
+    refund_notice: Option<&'static str>,
     submit: String,
     pending_label: String,
     approvals: String,
@@ -451,7 +451,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     };
     let refund_providers = s.effects.refund_providers();
     let mut refund_queue = false;
-    let mut refund_provider_unavailable = false;
+    let mut refund_notice = None;
     let mut actions = vec![];
     for (key, command) in commands {
         if !granted.contains(&command.permission()) {
@@ -461,7 +461,11 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         // Keep the queue of earlier requests visible.
         refund_queue |= key == "refund";
         if !refund_providers.can_submit(&command) {
-            refund_provider_unavailable = true;
+            refund_notice = Some(if refund_providers.legacy {
+                "refund-coins-provider-unavailable"
+            } else {
+                "refund-provider-unavailable"
+            });
             continue;
         }
         actions.push(Action {
@@ -561,7 +565,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .transpose()
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
                 let can_cancel = r.try_get::<Uuid, _>("actor_id")? != context.account;
-                let approval_notice = if !refund_providers.can_submit(&parsed) {
+                let approval_notice = if !refund_providers.can_approve(&parsed, &review) {
                     Some("refund-provider-unavailable")
                 } else if parsed.service_refund() && !s.effects.supports_service_refunds() {
                     Some("service-refund-unavailable")
@@ -629,7 +633,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         days: locale.text("days"),
         amount: locale.text("amount"),
         refund_amount: locale.text("refund-amount"),
-        refund_provider_unavailable,
+        refund_notice,
         submit: locale.text("submit"),
         pending_label: locale.text("pending"),
         approvals: locale.text("approvals"),

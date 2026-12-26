@@ -39,9 +39,9 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "account_email_tokens",
         "purpose, expires_at, used_at, created_at"
     ),
-    rows!("account_mfa_tokens", "purpose, expires_at, created_at"),
+    rows!("account_mfa_tokens", "purpose, expires_at, created_at, label"),
     rows!("account_mfa_totp", "confirmed, created_at, updated_at"),
-    rows!("account_passkeys", "id, created_at, updated_at"),
+    rows!("account_passkeys", "id, created_at, updated_at, label"),
     rows!(
         "account_password_resets",
         "expires_at, used_at, last_reset_at, recovery_email, backup_verified_at, created_at, updated_at"

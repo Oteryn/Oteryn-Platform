@@ -599,6 +599,7 @@ pub(crate) async fn page<B: Backend>(
                 .await
                 .label(lang);
     }
+    page.navigation(&state, actor).await;
     if state.backend.approval_review()
         && state
             .check(actor, super::approvals::PERMISSION.as_str())

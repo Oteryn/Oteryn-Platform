@@ -1073,7 +1073,11 @@
     "route_pattern": "/admin/support/tickets",
     "crate": "admin",
     "fields": [
+      "age",
+      "assignee",
       "category",
+      "priority",
+      "q",
       "status"
     ],
     "buttons": [
@@ -1203,7 +1207,8 @@
       "body",
       "category",
       "request_key",
-      "subject"
+      "subject",
+      "{{ name }}"
     ],
     "buttons": [
       null
@@ -1669,7 +1674,23 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 79,
+    "line": 82,
+    "action": "/{lang}/mfa/devices/rename",
+    "method": "POST",
+    "route_pattern": "/{lang}/mfa/devices/rename",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "device",
+      "label"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/account/mfa/page.html",
+    "line": 87,
     "action": "/{lang}/mfa/devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/devices",
@@ -1684,7 +1705,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 88,
+    "line": 101,
     "action": "/{lang}/mfa/native-devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/native-devices",
@@ -1736,6 +1757,21 @@
     "crate": "identity",
     "fields": [
       "_csrf"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/account/passkeys/page.html",
+    "line": 27,
+    "action": "/{lang}/account/passkeys/{id}/rename",
+    "method": "POST",
+    "route_pattern": "/{lang}/account/passkeys/{id}/rename",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "label"
     ],
     "buttons": [
       null
@@ -3597,17 +3633,38 @@
       },
       {
         "name": "action",
-        "value": "decline-revoke"
-      },
-      {
-        "name": "action",
         "value": "approve-grant"
       }
     ]
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 104,
+    "line": 102,
+    "action": "/admin/roles",
+    "method": "POST",
+    "route_pattern": "/admin/roles",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "grant_request",
+      "reason",
+      "version"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "{% if grant.revocation %}withdraw-revoke{% else %}withdraw-grant{% endif %}"
+      },
+      {
+        "name": "action",
+        "value": "{% if grant.revocation %}decline-revoke{% else %}decline-grant{% endif %}"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/roles.html",
+    "line": 119,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3627,7 +3684,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 115,
+    "line": 130,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3647,7 +3704,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 125,
+    "line": 140,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -7351,6 +7408,48 @@
     ]
   },
   {
+    "template": "templates/status/staff.html",
+    "line": 88,
+    "action": "/admin/status/maintenance/{id}",
+    "method": "POST",
+    "route_pattern": "/admin/status/maintenance/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "ends_at",
+      "publication_key",
+      "revision",
+      "starts_at"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "reschedule"
+      }
+    ]
+  },
+  {
+    "template": "templates/status/staff.html",
+    "line": 97,
+    "action": "/admin/status/maintenance/{id}",
+    "method": "POST",
+    "route_pattern": "/admin/status/maintenance/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "publication_key",
+      "revision"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "cancel"
+      }
+    ]
+  },
+  {
     "template": "templates/store/codes.html",
     "line": 16,
     "action": "/{lang}/shop/codes",
@@ -7750,7 +7849,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1117,
+    "line": 1154,
     "action": "/admin/moderation/enforcement/{id}/step-up",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}/step-up",
@@ -7765,7 +7864,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7788,7 +7887,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7810,7 +7909,29 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
+    "action": "/admin/support/tickets/{id}",
+    "method": "POST",
+    "route_pattern": "/admin/support/tickets/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "lock_version",
+      "priority",
+      "reason"
+    ],
+    "buttons": [
+      null
+    ],
+    "operation": {
+      "name": "action",
+      "value": "ticket_priority"
+    }
+  },
+  {
+    "template": "crates/admin/src/support_web.rs",
+    "line": 1169,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7832,7 +7953,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7856,7 +7977,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7878,7 +7999,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7901,7 +8022,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7926,7 +8047,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7954,7 +8075,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7974,7 +8095,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7994,7 +8115,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -8015,7 +8136,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -8044,7 +8165,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -8064,7 +8185,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1132,
+    "line": 1169,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -8086,7 +8207,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1312,
+    "line": 1352,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",

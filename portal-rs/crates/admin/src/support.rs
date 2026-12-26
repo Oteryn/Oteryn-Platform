@@ -109,6 +109,9 @@ fn game_id(id: Uuid) -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    TicketPriority {
+        priority: String,
+    },
     AssignTicket {
         #[serde(default, deserialize_with = "form_optional_uuid")]
         assignee: Option<Uuid>,
@@ -205,9 +208,10 @@ pub enum Error {
 impl Command {
     pub fn area(&self) -> Area {
         match self {
-            Self::Reply { .. } | Self::TicketStatus { .. } | Self::AssignTicket { .. } => {
-                Area::Tickets
-            }
+            Self::Reply { .. }
+            | Self::TicketStatus { .. }
+            | Self::TicketPriority { .. }
+            | Self::AssignTicket { .. } => Area::Tickets,
             Self::Moderate { .. } | Self::VerifyReportTarget { .. } | Self::LinkSanction { .. } => {
                 Area::Reports
             }
@@ -253,6 +257,7 @@ impl Command {
 
     pub fn validate(&self) -> Result<(), Error> {
         let valid = match self {
+            Self::TicketPriority { priority } => PRIORITIES.contains(&priority.as_str()),
             Self::AssignTicket { assignee } => assignee.is_none_or(|id| !id.is_nil()),
             Self::VerifyReportTarget { target } => !target.is_nil(),
             Self::LinkSanction {
@@ -367,7 +372,7 @@ impl Command {
             }
             Self::ApplySanction { .. } => current == "active",
             Self::RevokeSanction { .. } => current == "active",
-            Self::Reply { .. } | Self::AssignTicket { .. } => {
+            Self::Reply { .. } | Self::TicketPriority { .. } | Self::AssignTicket { .. } => {
                 matches!(current, "open" | "waiting_staff" | "waiting_user")
             }
             Self::TicketStatus { .. } => ticket_status(current),
@@ -389,6 +394,7 @@ impl Command {
     }
     fn audit_action(&self) -> Option<&'static str> {
         Some(match self {
+            Self::TicketPriority { .. } => "support.ticket_priority_changed",
             Self::AssignTicket { .. } => "support.ticket_assigned",
             Self::VerifyReportTarget { .. } => "support.report_target_verified",
             Self::LinkSanction { .. } => "support.report_sanction_linked",
@@ -445,24 +451,48 @@ fn ticket_status(value: &str) -> bool {
     TICKET_STATUSES.contains(&value)
 }
 
+pub const PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct TicketFilter {
+    pub priority: String,
+    pub assignee: String,
+    pub age: String,
+    pub q: String,
     pub status: String,
     pub category: String,
 }
 impl TicketFilter {
     fn is_empty(&self) -> bool {
-        self.status.is_empty() && self.category.is_empty()
+        [
+            &self.status,
+            &self.category,
+            &self.priority,
+            &self.assignee,
+            &self.age,
+            &self.q,
+        ]
+        .iter()
+        .all(|v| v.is_empty())
     }
-    fn valid(&self) -> bool {
-        (self.status.is_empty() || ticket_status(&self.status))
+    pub fn valid(&self) -> bool {
+        (self.priority.is_empty() || PRIORITIES.contains(&self.priority.as_str()))
+            && (self.assignee.is_empty()
+                || self.assignee == "unassigned"
+                || self.assignee.parse::<Uuid>().is_ok())
+            && self.age.len() <= 4
+            && (self.age.is_empty() || self.age.parse::<u16>().is_ok_and(|v| v <= 3650))
+            && self.q.chars().count() <= 120
+            && !self.q.chars().any(char::is_control)
+            && (self.status.is_empty() || ticket_status(&self.status))
             && (self.category.is_empty() || TICKET_CATEGORIES.contains(&self.category.as_str()))
     }
 }
 
 #[derive(Debug, Default)]
 pub struct Details {
+    pub priority: Option<String>,
     pub assigned_to: Option<Uuid>,
     pub linked_sanction: Option<Uuid>,
     pub player_report: bool,

@@ -16,6 +16,7 @@ use oteryn_web::{
     session::{self, BrowserSession, SessionKey, SessionLayer},
 };
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -113,6 +114,7 @@ struct Page {
     submit: String,
 }
 struct PendingPage {
+    deadline: String,
     id: Uuid,
     title: String,
     email: String,
@@ -127,11 +129,21 @@ impl Page {
         oteryn_ui::text(&self.lang, "shell-account-overview-back")
     }
 }
+fn masked_address(address: &str) -> String {
+    match address.rsplit_once('@') {
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
+            let initial = local.chars().next().filter(|_| local.chars().count() > 1);
+            format!("{}•••@{domain}", initial.into_iter().collect::<String>())
+        }
+        _ => "•••".into(),
+    }
+}
 async fn page(
     language: Language,
     session: BrowserSession,
     kind: &str,
     settings: Settings,
+    deadlines: HashMap<Uuid, String>,
 ) -> Result<Response, StatusCode> {
     let text = |key: &str| text(language.code(), key).map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
     let csrf = session
@@ -154,9 +166,11 @@ async fn page(
     let pending = settings
         .pending
         .into_iter()
-        .map(|change| {
+        .filter_map(|change| deadlines.get(&change.id).map(|deadline| (change, deadline)))
+        .map(|(change, deadline)| {
             Ok(PendingPage {
                 id: change.id,
+                deadline: deadline.clone(),
                 title: text(if change.kind == "primary" {
                     "pending-primary"
                 } else {
@@ -187,7 +201,10 @@ async fn page(
             text(kind)?
         },
         pending,
-        verified_backup: settings.backup,
+        verified_backup: settings.backup.map(|mut backup| {
+            backup.email = masked_address(&backup.email);
+            backup
+        }),
         verified_backup_label: text("verified-backup")?,
         removal_explanation: text("removal-explanation")?,
         cancel: text("cancel-action")?,
@@ -221,7 +238,16 @@ async fn show(
         .settings(account)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    page(l, s, "request", settings).await
+    let deadlines = if settings.pending.is_empty() {
+        HashMap::new()
+    } else {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id,to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') FROM account_email_changes
+             WHERE account_id=$1 AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL"
+        ).bind(account).fetch_all(&service.pool).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+         .into_iter().collect()
+    };
+    page(l, s, "request", settings, deadlines).await
 }
 async fn show_recovery(
     Extension(l): Extension<Language>,
@@ -230,19 +256,19 @@ async fn show_recovery(
     if s.account_id().await.is_some() {
         return Ok(redirect(&format!("/{}/account/security/email", l.code())));
     }
-    page(l, s, "recover", Settings::default()).await
+    page(l, s, "recover", Settings::default(), HashMap::new()).await
 }
 async fn show_confirm(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(l, s, "confirm", Settings::default()).await
+    page(l, s, "confirm", Settings::default(), HashMap::new()).await
 }
 async fn show_revert(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(l, s, "revert", Settings::default()).await
+    page(l, s, "revert", Settings::default(), HashMap::new()).await
 }
 fn source_keys(
     limiter: &RateLimiter,

@@ -225,3 +225,6 @@ checkout-review-state = Stan zamówienia
 checkout-review-code = Kod zamówienia
 checkout-review-recovery-reason = Powód zgłoszenia podczas odzyskiwania płatności
 checkout-review-empty = Brak pasujących płatności lub zamówień.
+refund-coins-provider-unavailable = Obecny operator płatności nie obsługuje zwrotu wybranej liczby monet.
+account-payment-history = Ostatnie wnioski o zwrot i wyniki sprawdzeń (do 25)
+account-payment-reviewed = Zapisano wynik sprawdzenia

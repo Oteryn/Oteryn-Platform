@@ -578,6 +578,39 @@ async fn postgres_retention_only_removes_old_terminal_tickets() -> TestResult {
     db.finish().await
 }
 #[tokio::test]
+async fn postgres_bug_ticket_submission_and_replay() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("test database required")?;
+    let owner = db.account("pl").await?;
+    let (cookie, csrf) = db.cookie(owner).await?;
+    let app = router(db.tickets(1)?, "http://localhost:3000");
+    let key = Uuid::now_v7();
+    let submit = |actual: &str| -> std::result::Result<_, axum::http::Error> {
+        Request::post("/pl/support/tickets").header("cookie",&cookie)
+        .header("origin","http://localhost:3000").header("content-type","application/x-www-form-urlencoded")
+        .extension(ConnectInfo(std::net::SocketAddr::from(([127,0,0,1],3210))))
+        .body(Body::from(format!("_csrf={csrf}&request_key={key}&category=technical&subject=Okno&steps=Otwieram&expected=Widok&actual={actual}")))
+    };
+    assert_eq!(
+        app.clone().oneshot(submit("")?).await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            app.clone().oneshot(submit("Pusto")?).await?.status(),
+            StatusCode::FOUND
+        );
+    }
+    let messages: Vec<String> = sqlx::query_scalar("SELECT m.body FROM tickets t JOIN ticket_messages m ON m.ticket_id=t.id WHERE t.account_id=$1 AND t.category='technical' AND t.request_key=$2")
+        .bind(owner).bind(key).fetch_all(&db.pool).await?;
+    assert_eq!(messages.len(), 1);
+    for value in ["Otwieram", "Widok", "Pusto"] {
+        assert!(messages[0].contains(value));
+    }
+    db.finish().await
+}
+
+#[tokio::test]
 async fn postgres_player_routes_session_csrf_bad_input_and_success() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
@@ -602,6 +635,20 @@ async fn postgres_player_routes_session_csrf_bad_input_and_success() -> TestResu
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    let bug_page = app
+        .clone()
+        .oneshot(
+            Request::get("/pl/support/tickets/create?entry=bug")
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(bug_page.status(), StatusCode::OK);
+    let bug_html = String::from_utf8(to_bytes(bug_page.into_body(), 65536).await?.to_vec())?;
+    assert!(bug_html.contains(r#"value="technical" selected"#));
+    for name in ["steps", "expected", "actual"] {
+        assert!(bug_html.contains(&format!("name=\"{name}\"")));
+    }
     assert!(html.contains("Utwórz zgłoszenie"));
     assert!(html.contains("name=\"_csrf\""));
     for (body, status) in [

@@ -116,11 +116,12 @@ async fn staff_actions_enforce_grants_lifecycle_limits_and_input()
         .await?;
     sqlx::query("INSERT INTO role_permissions (role_id,permission) VALUES ($1,'admin.access'),($1,'status.incident.create')")
         .bind(role).execute(&db).await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&db, actor).await?;
     let context = CheckContext {
         account: actor,
         require_staff_mfa: true,
         mfa_verified: true,
-        session_proof: Some(crate::test_staff::proof(&db, actor).await?),
+        session_proof: Some(proof),
     };
     let auth = Authorizer::new(db.clone(), PortalIdentity::configured(db.clone()));
     let world: Uuid = sqlx::query_scalar(
@@ -265,6 +266,103 @@ async fn staff_actions_enforce_grants_lifecycle_limits_and_input()
     );
     assert!(audit.iter().all(|(request, _)| !request.is_nil()));
 
+    let key = Uuid::now_v7();
+    let later_end = date(Duration::hours(27));
+    let staff = super::staff::router_from(db.clone(), &|key| match key {
+        "OTERYN_ADMIN_PANEL" => Some("true".into()),
+        "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+        "OTERYN_MFA_KEY" => Some("31".repeat(32)),
+        _ => None,
+    })?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&db)
+        .await?;
+    let post = |csrf: &str| {
+        Request::post(format!("/admin/status/maintenance/{maintenance_id}?lang=en"))
+        .header("host","staff.test").header("origin","https://staff.test").header("cookie",&cookie)
+        .header("content-type","application/x-www-form-urlencoded")
+        .body(Body::from(format!("_csrf={csrf}&publication_key={key}&revision=1&action=reschedule&starts_at={end}&ends_at={later_end}")))
+    };
+    assert_eq!(
+        staff.clone().oneshot(post("invalid")?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let original = public_notice(&db, "en").await?;
+    let reschedule = revision(maintenance_id, key, 1, Some((&end, &later_end)))?;
+    assert!(matches!(
+        mutate(
+            &db,
+            context,
+            &auth,
+            revision(maintenance_id, key, 1, Some((&end, &start)))?
+        )
+        .await,
+        Err(Error::Invalid)
+    ));
+    let (a, b) = tokio::join!(
+        staff.oneshot(post(&csrf)?),
+        store::mutate(&db, context, &auth, key, reschedule)
+    );
+    assert_eq!(a?.status(), StatusCode::SEE_OTHER);
+    assert_eq!(b?, maintenance_id);
+    let revised = public_notice(&db, "pl").await?;
+    assert_ne!(original["edition"], revised["edition"]);
+    assert!(
+        revised["items"][0]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(&text("pl", "maintenance-rescheduled")))
+    );
+    let updated = maintenance(&mut connection, "pl", now, true).await?;
+    assert_eq!(updated[0].revision, 2);
+    assert_eq!(updated[0].previous_starts, [notices[0].starts_at]);
+    assert_eq!(updated[0].starts_at, notices[0].ends_at);
+    let cancel = |version| revision(maintenance_id, Uuid::now_v7(), version, None);
+    assert!(matches!(
+        mutate(&db, context, &auth, cancel(1)?).await,
+        Err(Error::Conflict)
+    ));
+    sqlx::query("DELETE FROM role_permissions WHERE role_id=$1 AND permission='status.maintenance.schedule'").bind(role).execute(&db).await?;
+    assert!(matches!(
+        mutate(&db, context, &auth, cancel(2)?).await,
+        Err(Error::Authorization(crate::rbac::Error::Denied))
+    ));
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'status.maintenance.schedule')").bind(role).execute(&db).await?;
+    let (a, b) = tokio::join!(
+        mutate(&db, context, &auth, cancel(2)?),
+        mutate(&db, context, &auth, cancel(2)?)
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(_))
+    ));
+    assert!(maintenance(&mut connection, "en", now, true).await?[0].cancelled);
+    assert_eq!(
+        components(&mut connection, now + Duration::hours(24)).await?[1].state,
+        "operational"
+    );
+    for lang in ["en", "pl"] {
+        let cancelled = public_notice(&db, lang).await?;
+        assert_ne!(revised["edition"], cancelled["edition"]);
+        assert_eq!(
+            cancelled["items"][0]["message"],
+            text(lang, "maintenance-cancelled")
+        );
+    }
+    let actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_log WHERE target=$1 ORDER BY created_at,id")
+            .bind(maintenance_id.to_string())
+            .fetch_all(&db)
+            .await?;
+    assert_eq!(
+        actions,
+        [
+            "status.maintenance.schedule",
+            "status.maintenance.reschedule",
+            "status.maintenance.cancel"
+        ]
+    );
+
     // Portal outages overlap across the lower edge of the reporting interval.
     sqlx::query(
         "INSERT INTO status_incidents (severity,title_pl,title_en,opened_at,resolved_at)
@@ -328,4 +426,59 @@ async fn staff_actions_enforce_grants_lifecycle_limits_and_input()
     db.close().await;
     oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
+}
+
+fn revision(
+    id: Uuid,
+    key: Uuid,
+    version: i32,
+    times: Option<(&str, &str)>,
+) -> Result<Command, serde_json::Error> {
+    let mut input = json!({"publication_key":key,"revision":version,"action":"cancel"});
+    if let Some((start, end)) = times {
+        input["action"] = json!("reschedule");
+        input["starts_at"] = json!(start);
+        input["ends_at"] = json!(end);
+    }
+    Ok(Command::Revise(id, serde_json::from_value(input)?))
+}
+
+#[test]
+fn maintenance_forms_require_one_complete_change() -> Result<(), Box<dyn std::error::Error>> {
+    let key = Uuid::now_v7();
+    for tail in [
+        "revision=1&action=reschedule&starts_at=x",
+        "revision=0&action=cancel",
+        "revision=1&action=cancel&ends_at=x",
+        "revision=1&action=other",
+    ] {
+        let input = serde_urlencoded::from_str::<MaintenanceChange>(&format!(
+            "publication_key={key}&{tail}"
+        ));
+        if let Ok(input) = input {
+            assert!(Command::Revise(key, input).validate().is_err());
+        }
+    }
+    let form = format!("_csrf=fixture&publication_key={key}&revision=1&action=cancel");
+    let input: MaintenanceChange = serde_urlencoded::from_str(&form)?;
+    Command::Revise(key, input).validate()?;
+    Ok(())
+}
+
+async fn public_notice(
+    db: &PgPool,
+    lang: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let peer = SocketAddr::from(([192, 0, 2, 101], 49152));
+    let response = super::public::router(db.clone())
+        .layer(axum::Extension(RateLimiter::new(db.clone())))
+        .oneshot(
+            Request::get(format!("/{lang}/status/notices?passive=true"))
+                .extension(ConnectInfo(peer))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 100_000).await?;
+    Ok(serde_json::from_slice(&body)?)
 }

@@ -166,7 +166,7 @@ pub struct Fence {
 /// Verified immutable source; only complete categories are eligible for publication.
 #[derive(Debug)]
 pub struct Candidate {
-    snapshot: Snapshot,
+    snapshot: std::sync::Arc<Snapshot>,
     artifact: Vec<u8>,
     artifact_sha256: String,
 }
@@ -407,7 +407,7 @@ pub fn verify(raw: &[u8], sidecar: &[u8], fence: &Fence) -> Result<Candidate> {
     let expected_sha256 = sidecar.strip_suffix(b"\n").unwrap_or_default();
     let (snapshot, artifact_sha256) = verify_artifact(raw, expected_sha256, fence)?;
     Ok(Candidate {
-        snapshot,
+        snapshot: snapshot.into(),
         artifact: raw.to_vec(),
         artifact_sha256,
     })
@@ -688,6 +688,7 @@ impl Candidate {
     /// public world_entities, independent visibility approvals or any non-world table.
     /// Supported entity/relation/tombstone carriers are rebuilt in the same transaction.
     pub async fn persist_inactive(&self, db: &PgPool) -> Result<()> {
+        let records = self.prepare_cache().await?;
         let s = &self.snapshot;
         let mut tx = db.begin().await.map_err(|_| Error::Unavailable)?;
         arm_statement_timeout(&mut tx).await?;
@@ -719,7 +720,7 @@ impl Candidate {
         .execute(&mut *tx)
         .await
         .map_err(|_| Error::Unavailable)?;
-        self.rebuild_cache(&mut tx).await?;
+        self.rebuild_cache(&mut tx, &records).await?;
         tx.commit().await.map_err(|_| Error::Unavailable)?;
         Ok(())
     }

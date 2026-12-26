@@ -176,6 +176,15 @@ async fn ticket_queue_renders_filters_and_preserves_them_on_every_page()
     );
     assert!(!html_pages[2].contains("?page=3"));
 
+    let url = format!("{FILTERED_TICKETS}&priority=high&age=2&assignee=unassigned&q=a%26b");
+    let response = app.clone().oneshot(staff_get(&url)?).await?;
+    let bytes = axum::body::to_bytes(response.into_body(), 100_000).await?;
+    let html = std::str::from_utf8(&bytes)?
+        .replace("&#38;", "&")
+        .replace("&amp;", "&");
+    assert!(html.contains(
+        "page=2&status=open&category=character&priority=high&assignee=unassigned&age=2&q=a%26b"
+    ));
     for (query, status) in [
         ("status=invalid", StatusCode::UNPROCESSABLE_ENTITY),
         ("category=invalid", StatusCode::UNPROCESSABLE_ENTITY),

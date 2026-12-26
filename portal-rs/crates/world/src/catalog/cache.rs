@@ -15,7 +15,7 @@ pub struct CachedEntity {
     pub capability_id: String,
     pub data: Value,
 }
-struct Record {
+pub(super) struct Record {
     class: &'static str,
     key: String,
     capability: String,
@@ -63,17 +63,30 @@ impl Candidate {
         }
         Ok(())
     }
-    pub(super) async fn rebuild_cache(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-        let mut records = Vec::new();
-        for e in &self.snapshot.entities {
-            records.push(record("entity", &e.content_key, &e.capability_id, e)?);
-        }
-        for r in &self.snapshot.relations {
-            records.push(record("relation", &r.relation_key, &r.capability_id, r)?);
-        }
-        for t in &self.snapshot.tombstones {
-            records.push(record("tombstone", &t.content_key, &t.capability_id, t)?);
-        }
+    pub(super) async fn prepare_cache(&self) -> Result<Vec<Record>> {
+        let snapshot = self.snapshot.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut records = Vec::new();
+            for e in &snapshot.entities {
+                records.push(record("entity", &e.content_key, &e.capability_id, e)?);
+            }
+            for r in &snapshot.relations {
+                records.push(record("relation", &r.relation_key, &r.capability_id, r)?);
+            }
+            for t in &snapshot.tombstones {
+                records.push(record("tombstone", &t.content_key, &t.capability_id, t)?);
+            }
+            Ok(records)
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
+    }
+
+    pub(super) async fn rebuild_cache(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        records: &[Record],
+    ) -> Result<()> {
         // Validation already rejects records assigned to unsupported capabilities.
         // Replace atomically so a damaged/incomplete derived cache is rebuildable.
         sqlx::query("DELETE FROM world_catalog_records WHERE snapshot_id=$1")
@@ -201,5 +214,30 @@ impl Candidate {
         }
         tx.commit().await.map_err(|_| Error::Unavailable)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn prepares_canonical_cache_records_without_a_connection() -> Result<()> {
+        let fixture = crate::catalog_fixture::supported();
+        let fence = crate::catalog::Fence {
+            snapshot_id: fixture.text("snapshot_id"),
+            authority_epoch: fixture.text("authority_epoch"),
+            source_revision: fixture.text("source_revision"),
+            ruleset_id: fixture.text("ruleset_id"),
+            content_profile_id: fixture.text("content_profile_id"),
+        };
+        let candidate = crate::catalog::verify(&fixture.bytes, &fixture.sidecar, &fence)?;
+        let records = candidate.prepare_cache().await?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].bytes,
+            json::canonical(&fixture.value["entities"][0])?
+        );
+        Ok(())
     }
 }
