@@ -2841,6 +2841,41 @@
     ]
   },
   {
+    "template": "templates/admin/host_lifecycle.html",
+    "line": 88,
+    "action": "/{lang}/admin/console/host",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/host",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "confirmation",
+      "preview_digest",
+      "preview_id",
+      "verb"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/host_lifecycle.html",
+    "line": 99,
+    "action": "/{lang}/admin/console/host",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/host",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "preview_digest",
+      "preview_id",
+      "verb"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/incidents.html",
     "line": 33,
     "action": "/admin/incidents/{id}",

@@ -23656,7 +23656,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:65",
+          "source": "crates/admin/src/console/host_lifecycle.rs:66",
           "guard": {
             "kind": "staff",
             "all": [
@@ -23673,7 +23673,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:65",
+          "source": "crates/admin/src/console/host_lifecycle.rs:66",
           "guard": {
             "kind": "staff",
             "all": [
@@ -23691,7 +23691,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:65",
+          "source": "crates/admin/src/console/host_lifecycle.rs:66",
           "guard": {
             "kind": "staff",
             "all": [
@@ -23708,7 +23708,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:66",
+          "source": "crates/admin/src/console/host_lifecycle.rs:67",
           "guard": {
             "kind": "staff",
             "all": [

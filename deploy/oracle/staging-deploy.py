@@ -307,9 +307,12 @@ HOST_RECEIPT_KEY = 'OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_PUBLIC_KEY'
 HOST_RECEIPT_KEY_ID = 'OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_ID'
 HOST_RECEIPT_NOT_BEFORE = 'OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_BEFORE'
 HOST_RECEIPT_NOT_AFTER = 'OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_AFTER'
+# Optional: also allows stop and restart. A host without it keeps them off.
+HOST_TRANSITIONS = 'OTERYN_ADMIN_HOST_LIFECYCLE_TRANSITIONS_ENABLED'
 HOST_LIFECYCLE_KEYS = (HOST_ENABLED, HOST_ID, HOST_NODE_ID, HOST_RELAY, HOST_OPS_KEY_FILE,
                        HOST_OPS_KEY_ID, HOST_OPS_NOT_BEFORE, HOST_OPS_NOT_AFTER, HOST_RECEIPT_KEY,
-                       HOST_RECEIPT_KEY_ID, HOST_RECEIPT_NOT_BEFORE, HOST_RECEIPT_NOT_AFTER)
+                       HOST_RECEIPT_KEY_ID, HOST_RECEIPT_NOT_BEFORE, HOST_RECEIPT_NOT_AFTER,
+                       HOST_TRANSITIONS)
 # The desktop clients of PORTAL_OAUTH_CONFIG that a test host registers.
 OAUTH_CLIENTS = 'oauth-clients.json'
 # The deployed staging profile keeps the read-only public features. Sales run
@@ -1562,7 +1565,9 @@ def host_lifecycle(lifecycle, character, listener, peers):
     if enabled == 'false':
         return
     require_test_host(HOST_ENABLED, 'character-services.env')
-    require_character_keys(lifecycle, HOST_LIFECYCLE_KEYS)
+    require_character_keys(lifecycle, [key for key in HOST_LIFECYCLE_KEYS if key != HOST_TRANSITIONS])
+    if lifecycle.get(HOST_TRANSITIONS, 'false') not in ('true', 'false'):
+        raise admin_refusal(HOST_TRANSITIONS, 'must be true or false')
     require_character_keys(character, (CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES))
     if not admin_origin(public_origin()):
         raise admin_refusal(HOST_ENABLED, 'needs the staff panel: the file admin-origin')

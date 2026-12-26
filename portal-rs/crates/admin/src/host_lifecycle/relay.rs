@@ -38,11 +38,11 @@ pub(super) fn routes(pool: PgPool, config: Config) -> Result<Router, ConfigError
             .into_iter()
             .collect(),
     )?);
-    let policy = |max_body_bytes| RoutePolicy {
+    let policy = |max_body_bytes, max_json_depth| RoutePolicy {
         enabled: config.ready().is_some(),
         group: GROUP.into(),
         max_body_bytes,
-        max_json_depth: 4,
+        max_json_depth,
         json: JsonRule::Object,
     };
     let state = Relay {
@@ -52,12 +52,13 @@ pub(super) fn routes(pool: PgPool, config: Config) -> Result<Router, ConfigError
     let pending = protect(
         Router::new().route(PENDING_PATH, post(pending)),
         identities.clone(),
-        policy(PENDING_BYTES),
+        policy(PENDING_BYTES, 4),
     );
     let receipts = protect(
         Router::new().route(RECEIPTS_PATH, post(receipts)),
         identities,
-        policy(wire::MAX_FRAME),
+        // receipt > impact > action > arguments, plus the scalar level.
+        policy(wire::MAX_FRAME, 5),
     );
     Ok(pending.merge(receipts).with_state(state))
 }

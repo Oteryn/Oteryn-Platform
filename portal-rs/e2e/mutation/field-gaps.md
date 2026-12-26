@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 699 | 686 |
+| admin | 706 | 693 |
 | content | 153 | 153 |
 | identity | 140 | 140 |
 | web | 98 | 98 |
@@ -136,6 +136,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/host_lifecycle.html:34` · `POST /{lang}/admin/console/host` · `reason`, `verb`
 - `templates/admin/host_lifecycle.html:46` · `POST /{lang}/admin/console/host` · `confirmation`, `reason`, `verb`
 - `templates/admin/host_lifecycle.html:58` · `POST /{lang}/admin/console/host/step-up` · `code`
+- `templates/admin/host_lifecycle.html:88` · `POST /{lang}/admin/console/host` · `confirmation`, `preview_digest`, `preview_id`, `verb`
+- `templates/admin/host_lifecycle.html:99` · `POST /{lang}/admin/console/host` · `preview_digest`, `preview_id`, `verb`
 - `templates/admin/incidents.html:33` · `GET /admin/incidents/{id}` · `from`, `through`
 - `templates/admin/incidents.html:86` · `GET /admin/incidents` · `case_id`
 - `templates/admin/incidents.html:102` · `POST /admin/incidents` · `account_ref`, `alarm_id`, `character_id`, `investigator`, `node_id`, `request_key`, `world_id`

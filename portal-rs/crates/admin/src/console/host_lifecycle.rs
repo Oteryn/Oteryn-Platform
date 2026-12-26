@@ -1,4 +1,5 @@
-//! Staff page for the game host: last reported state, `status`, `start` and history.
+//! Staff page for the game host: last reported state, `status`, `start`, the
+//! approval and confirmation of a previewed `stop` or `restart`, and history.
 use super::{commands, locale, text};
 use crate::{
     control::controls::{Refusal, http::enforcement_step_up},
@@ -90,6 +91,11 @@ fn refusal(lang: &'static str, error: &Error) -> Response {
         Error::Busy => "host-busy",
         Error::NotWithdrawable => "host-withdraw-refused",
         Error::Unresolved => "host-unresolved",
+        Error::DrainReceipt => "host-transition-no-receipt",
+        Error::PreviewStale => "host-preview-stale",
+        Error::ApprovalMissing => "host-preview-unapproved",
+        Error::OwnApproval => "host-preview-own",
+        Error::Conflict => "host-preview-approved-before",
         _ => "host-unavailable",
     };
     locale::error_page(lang, error.status(), text(lang, key))
@@ -109,9 +115,26 @@ struct Row {
     at: String,
     verb: String,
     requester: String,
+    approver: String,
     reason: String,
     state: String,
     outcome: String,
+}
+
+/// The host's current impact preview of a `stop` or `restart`.
+struct PreviewView {
+    id: String,
+    digest: String,
+    verb: String,
+    reason: String,
+    requester: String,
+    world: Option<String>,
+    sessions: i64,
+    revision: String,
+    ends: String,
+    /// The viewer asked for it, so may confirm but not approve it.
+    own: bool,
+    approver: Option<String>,
 }
 
 #[derive(Template)]
@@ -128,6 +151,9 @@ struct Page {
     withdrawable: Option<String>,
     unresolved: bool,
     stepped_up: bool,
+    /// Whether `stop` and `restart` are switched on.
+    transitions: bool,
+    preview: Option<PreviewView>,
     history: Vec<Row>,
     csrf: String,
 }
@@ -150,6 +176,7 @@ async fn load(
         open,
         withdrawable,
         unresolved,
+        preview,
         history,
     } = store::overview(&panel.pool, &settings.host_id, &settings.node_id).await?;
     let mut tx = panel.pool.begin().await?;
@@ -173,8 +200,17 @@ async fn load(
             at: OffsetDateTime::from_unix_timestamp(row.requested_at)
                 .map(|at| locale::date(lang, at))
                 .unwrap_or_default(),
-            verb: text(lang, &format!("host-verb-{}", row.verb)),
+            verb: if row.dry_run {
+                format!(
+                    "{} ({})",
+                    text(lang, &format!("host-verb-{}", row.verb)),
+                    text(lang, "host-preview-mark")
+                )
+            } else {
+                text(lang, &format!("host-verb-{}", row.verb))
+            },
             requester: row.requester.to_string(),
+            approver: row.approver.map(|id| id.to_string()).unwrap_or_default(),
             reason: row.reason,
             state: text(lang, &format!("host-command-{}", row.state)),
             outcome: match (row.status, row.error) {
@@ -186,8 +222,27 @@ async fn load(
             },
         })
         .collect();
+    let preview = preview
+        .filter(|_| settings.transitions)
+        .map(|preview| PreviewView {
+            verb: text(lang, &format!("host-verb-{}", preview.verb)),
+            own: preview.requester == context.account,
+            requester: preview.requester.to_string(),
+            approver: preview.approver.map(|id| id.to_string()),
+            ends: OffsetDateTime::from_unix_timestamp(preview.expires_at)
+                .map(|at| locale::date(lang, at))
+                .unwrap_or_default(),
+            id: preview.command_id,
+            digest: preview.digest,
+            reason: preview.reason,
+            world: preview.affected_world_id,
+            sessions: preview.active_sessions,
+            revision: preview.expected_revision,
+        });
     Ok(Page {
         lang,
+        transitions: settings.transitions,
+        preview,
         host_id: settings.host_id.clone(),
         node_id: settings.node_id.clone(),
         observed: observed.map(|(state, age)| (text(lang, &format!("host-state-{state}")), age)),
@@ -223,6 +278,19 @@ struct CommandForm {
     /// Sent only by the `withdraw` form.
     #[serde(default)]
     command_id: Option<String>,
+    /// Sent only by the `approve` and `execute` forms: the preview that was shown.
+    #[serde(default)]
+    preview_id: Option<String>,
+    #[serde(default)]
+    preview_digest: Option<String>,
+}
+impl CommandForm {
+    fn preview(&self) -> Result<(&str, &str), Error> {
+        self.preview_id
+            .as_deref()
+            .zip(self.preview_digest.as_deref())
+            .ok_or(Error::Malformed)
+    }
 }
 
 async fn submit(
@@ -235,15 +303,37 @@ async fn submit(
     let result: Result<(), Error> = async {
         panel.permitted(context).await?;
         let settings = panel.config.ready().ok_or(Error::Unavailable)?;
-        if form.verb == "withdraw" {
-            let command_id = form.command_id.as_deref().ok_or(Error::Malformed)?;
-            return store::withdraw(&panel.pool, &panel.authority, context, settings, command_id)
-                .await;
+        let (pool, authority) = (&panel.pool, &panel.authority);
+        match form.verb.as_str() {
+            "withdraw" => {
+                let command_id = form.command_id.as_deref().ok_or(Error::Malformed)?;
+                return store::withdraw(pool, authority, context, settings, command_id).await;
+            }
+            "approve" => {
+                let (id, digest) = form.preview()?;
+                return store::approve(pool, authority, context, settings, id, digest).await;
+            }
+            "execute" => {
+                let (preview_id, digest) = form.preview()?;
+                let execution = store::Execution {
+                    preview_id,
+                    digest,
+                    confirmation: form.confirmation.as_deref(),
+                };
+                return store::execute(pool, authority, context, settings, execution)
+                    .await
+                    .map(drop);
+            }
+            // The game proves a drained and saved node with the digest of its own
+            // receipt, and no contract brings that digest here yet. It is never
+            // taken from a form.
+            "stop" | "restart" if settings.transitions => return Err(Error::DrainReceipt),
+            _ => {}
         }
         let action = Action::parse(&form.verb).ok_or(Error::Malformed)?;
         store::request(
-            &panel.pool,
-            &panel.authority,
+            pool,
+            authority,
             context,
             settings,
             store::Request {

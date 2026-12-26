@@ -979,6 +979,37 @@
       ]
     },
     {
+      "source": "templates/admin/host_lifecycle.html:88",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/host",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "verb",
+        "preview_id",
+        "preview_digest",
+        "confirmation"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/host_lifecycle.html:99",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/host",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "verb",
+        "preview_id",
+        "preview_digest"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/incidents.html:102",
       "ordinal": 1,
       "action": "/admin/incidents",
@@ -8192,7 +8223,7 @@
       "route": "/{lang}/admin/console/host",
       "sources": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:65",
+          "source": "crates/admin/src/console/host_lifecycle.rs:66",
           "handler": "submit"
         }
       ]
@@ -8202,7 +8233,7 @@
       "route": "/{lang}/admin/console/host/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/console/host_lifecycle.rs:66",
+          "source": "crates/admin/src/console/host_lifecycle.rs:67",
           "handler": "step_up"
         }
       ]

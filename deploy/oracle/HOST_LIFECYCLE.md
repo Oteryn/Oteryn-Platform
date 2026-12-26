@@ -2,6 +2,7 @@
 
 Lets staff ask for the status of the game host and for a start, through a relay on
 that host (`docs/contracts/ADMIN_HOST_LIFECYCLE_RELAY_CONTRACT.md`, still proposed).
+Stop and restart have their own switch; see [Stop and restart](#stop-and-restart).
 For a test host only: a host with production state refuses it. It is off by default.
 
 You need the internal mTLS listener from `CHARACTER_SERVICES.md`, its CA, and the staff
@@ -29,8 +30,8 @@ it. It cannot see that two key files hold the same key; the portal then answers 
 ## Settings
 
 Add these lines to `/opt/oteryn-staging/character-services.env`, then deploy. With
-`OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED=true` every key below is required; a partial or
-wrong set is refused before anything is stopped.
+`OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED=true` every key below is required except the last; a
+partial or wrong set is refused before anything is stopped.
 
 | Key | Value |
 | --- | --- |
@@ -46,6 +47,24 @@ wrong set is refused before anything is stopped.
 | `OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_ID` | for example `host-receipt-1` |
 | `OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_BEFORE` | Unix seconds |
 | `OTERYN_ADMIN_HOST_LIFECYCLE_RECEIPT_KEY_NOT_AFTER` | Unix seconds, in the future |
+| `OTERYN_ADMIN_HOST_LIFECYCLE_TRANSITIONS_ENABLED` | optional, `true` or `false` (default) |
 
 A deploy refuses an expired key window, so renew them in time. To switch the relay off,
 set `OTERYN_ADMIN_HOST_LIFECYCLE_ENABLED=false` (or remove these lines) and deploy again.
+
+## Stop and restart
+
+`OTERYN_ADMIN_HOST_LIFECYCLE_TRANSITIONS_ENABLED=true` adds them to the host page. One
+stop or restart takes these steps:
+
+1. The game drains and saves the node and issues a drain receipt.
+2. An administrator confirms their identity and asks for a preview. The host answers with
+   the affected world, the number of active sessions and an end time of at most two minutes.
+3. Another administrator confirms their own identity and approves that preview.
+4. The first administrator types the node identifier and confirms.
+
+If the preview ends first, start again from step 2. Nobody can approve their own command.
+
+Today the page shows both actions as unavailable, also with the switch on: no contract
+between the game and the portal carries the drain receipt of step 1 yet, and the portal does
+not accept one typed by hand. Leave the switch off until that changes.

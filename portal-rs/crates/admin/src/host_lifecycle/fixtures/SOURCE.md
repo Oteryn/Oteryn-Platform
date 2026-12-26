@@ -18,3 +18,15 @@ hand. The keys are public test seeds, not production material.
 | `start-valid.json` | `15b6922300395a6f0f05a77de08d177b3b6674eff5014f6db5713c918158dd50` |
 | `status-valid.json` | `cb61305af4463132c963596886e037af0573678b29c30c9d28d82b931924c016` |
 | `test-keys.json` | `1a8eae265502bb984f60e9c2bfe96f19211bd3da0e851a3cd6428df19020e363` |
+
+The `stop` and `restart` vectors are byte-exact copies of the same directory at
+commit `810d2cb9878a05ad1eea9de1904350c8c152da65` on the Game `main`.
+
+| File | SHA-256 |
+| --- | --- |
+| `missing-second-approval-invalid.json` | `12cb240497c2e9a38ee9dfb07673a612c6efda45c8d00e326d9d427468ac2987` |
+| `missing-step-up-invalid.json` | `03fa04195343e24eaa6d9a21670ca89ffd5c2f6287e2ced8519d4e77b603cba4` |
+| `requester-as-approver-invalid.json` | `704814975f56f9cf45512b69ac86195f9cd885353d943a3038a2cba7eecb86bf` |
+| `restart-valid.json` | `50b157cb89a0328fa00bd7ba31a7b840a9428574148482f25b477dbfac00bbe4` |
+| `same-admin-twice-invalid.json` | `4b1a74104f5d316dc4e7395ae264e6cb92e68edb8a56524f7d4f7c6c7421abfe` |
+| `stop-valid.json` | `a6ac2e22c8bcfe84b6e1d820d934903b8ca031d1aea7f3aedefa2570fb38c03c` |
