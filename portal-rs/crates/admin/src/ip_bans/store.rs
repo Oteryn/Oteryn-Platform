@@ -380,11 +380,12 @@ pub enum Change<'a> {
     Revoke { reason_code: u16, note: &'a str },
 }
 
+/// Only the newest command counts, also while the game has not answered it.
 async fn end_refused(tx: &mut PgConnection, stream: Uuid) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
         "SELECT coalesce((SELECT c.intent IN ('REVOKE','EXPIRE') AND r.state='REJECTED'
                  AND r.accepted_decision_revision>0
-            FROM ip_ban_commands c JOIN ip_ban_current_results r USING (operation_id)
+            FROM ip_ban_commands c LEFT JOIN ip_ban_current_results r USING (operation_id)
            WHERE c.sanction_stream_id=$1 ORDER BY c.position DESC LIMIT 1),false)",
     )
     .bind(stream)

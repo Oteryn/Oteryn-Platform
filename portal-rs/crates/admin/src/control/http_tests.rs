@@ -4110,6 +4110,10 @@ async fn bare_recovery_finds_a_signed_activity_query_at_its_own_version() {
     let db = Database::open().await.expect("PostgreSQL required");
     let world = Uuid::now_v7().to_string();
     let route = format!("world/{world}");
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,false)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging',$1,'agent-a',10)")
         .bind(&route)
         .execute(&db.pool)
