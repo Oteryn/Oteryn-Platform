@@ -2611,7 +2611,11 @@ class StagingDeploy(unittest.TestCase):
         calls = self.root / 'calls'
         for name in ('docker', 'python3'):
             (tools / name).write_text(
-                '#!/bin/sh\necho "$0 $*" >> "$CALLS"\n'
+                '#!/bin/sh\n'
+                'if [ "$1" = "-" ]; then exec /usr/bin/python3 -; fi\n'
+                'case "$1" in staging-deploy.py) flock -n deployment.lock true || exit 2 ;;\n'
+                '  *) if flock -n deployment.lock true; then exit 3; fi ;; esac\n'
+                'echo "$0 $*" >> "$CALLS"\n'
                 'case "$*" in *"$FAIL"*) exit 1 ;; esac\n'
                 'case "$*" in "ps "*worker*) echo id-worker ;; esac\n')
             (tools / name).chmod(0o755)
@@ -2633,12 +2637,30 @@ class StagingDeploy(unittest.TestCase):
                 'PATH': f'{tools}:/usr/bin:/bin', 'CALLS': str(calls), 'FAIL': fail})
             return result.returncode, calls.read_text()
 
+        receipt = self.root / 'database-state.json'
+        state = dict(state='complete', sha=SHA, catalogue='a' * 64, data='real')
+        self.staging.write_database_state(**state)
+        with (self.root / 'deployment.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            code, ran = restore('x.dump')
+            self.assertNotEqual(code, 0)
+            self.assertEqual(ran, '')
         # A container the failed deploy removed is skipped, an existing one stopped.
         code, ran = restore('x.dump')
         self.assertEqual(code, 0)
         self.assertEqual([line for line in ran.splitlines() if ' stop ' in line],
                          [f'{tools}/docker stop id-worker'])
         self.assertIn('--deploy-only', ran)
+        self.assertNotIn('dropdb', ran)
+        self.assertIn('pg_restore -U portal -d portal_restore_', ran)
+        self.assertLess(ran.index('--exit-on-error'), ran.index('ALTER DATABASE'))
+        swap, = [line for line in ran.splitlines() if 'ALTER DATABASE' in line]
+        self.assertIn('--single-transaction', swap)
+        self.assertEqual(swap.count('ALTER DATABASE'), 2)
+        self.assertIn('ALTER DATABASE portal_e2e_staging RENAME TO portal_previous_', ran)
+        self.assertIn('RENAME TO portal_e2e_staging', ran)
+        self.assertEqual(json.loads(receipt.read_text()), dict(state, catalogue=None))
+        self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
         self.assertFalse(marker.exists())
         # A restored partial schema keeps the mark, so its dumps are not named clean.
         self.assertEqual(restore('x-partial.dump', partial='yes')[0], 0)
@@ -2652,12 +2674,15 @@ class StagingDeploy(unittest.TestCase):
                 self.assertNotIn('dropdb', ran)
                 self.assertTrue(marker.exists())
         # Going back from a successful deploy starts without the mark.
-        for fail in ('dropdb', 'createdb', '--exit-on-error'):
+        for fail in ('ALTER DATABASE', 'createdb', '--exit-on-error'):
             for marked in (True, False):
                 with self.subTest(fail=fail, marked=marked):
                     code, ran = restore('x.dump', fail=fail, marked=marked)
                     self.assertNotEqual(code, 0)
                     self.assertNotIn('deploy', ran)
+                    self.assertNotIn('dropdb', ran)
+                    if fail != 'ALTER DATABASE':
+                        self.assertNotIn('ALTER DATABASE', ran)
                     self.assertTrue(marker.exists())
 
     def test_kept_database_refusals_leave_the_serving_stack(self):
