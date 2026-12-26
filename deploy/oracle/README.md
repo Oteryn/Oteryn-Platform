@@ -1807,6 +1807,23 @@ In the production tunnel, point the rules for `oteryn.com` and `www.oteryn.com` 
 the edge has no certificate for these names, so the handshake fails and visitors see
 an error from Cloudflare (502).
 
+### The direct login name
+
+`OTERYN_EDGE_NATIVE_HOST` in `.env`, equal to `OTERYN_EDGE_LOGIN_HOST`, relays that name
+raw to the portal's own TLS listener, which remembered devices need. The gateway name is
+unchanged. Set these in `character-services.env` first and deploy:
+
+- `OTERYN_NATIVE_TLS_BIND=0.0.0.0:9444` and `OTERYN_NATIVE_TLS_HOST` with the login name,
+- `OTERYN_NATIVE_TLS_CERT_FILE` and `OTERYN_NATIVE_TLS_KEY_FILE`: copies of the
+  certificate that the edge holds for this name,
+- `OTERYN_NATIVE_TLS_MAX_CONNECTIONS=512`, then the device settings from
+  [Character services](CHARACTER_SERVICES.md).
+
+The edge still renews the certificate, because challenges do not pass the relay. The
+portal reads its copy only at start: copy the renewed files and deploy before the old one
+expires. All clients of this name share one source address in the portal's request
+limits. Without the line the login name serves the gateway, as before.
+
 ### The tunnel of the host
 
 `"tunnel": "host"` in `host.json` is for a host whose own `cloudflared` process serves

@@ -21,6 +21,16 @@
 				route @gameplay {
 					proxy 172.18.0.11:7172
 				}
+				# Remembered devices need TLS that ends in the portal, so a test
+				# host may relay its login name raw to the portal's own listener.
+				# Certificate challenges stay here. Off without a name.
+				@native {
+					tls sni {$OTERYN_EDGE_NATIVE_HOST:native.invalid}
+					not tls alpn acme-tls/1
+				}
+				route @native {
+					proxy 172.18.0.12:9444
+				}
 			}
 			tls
 		}
