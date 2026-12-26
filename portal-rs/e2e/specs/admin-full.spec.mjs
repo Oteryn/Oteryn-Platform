@@ -291,6 +291,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
           if (has('game.ops.logs.read')) tabs.push(`/console/monitoring/logs?lang=${lang}`);
           if (has('game.ops.read')) tabs.push(`/console/monitoring/alerts?lang=${lang}`);
           if (has('game.analytics.read')) tabs.push(`/console/analytics/query-charts?lang=${lang}`);
+          if (has('game.analytics.read')) tabs.push(`/console/analytics/overview?lang=${lang}`);
           const report = has('game.analytics.read') ? 'gold_supply' : has('game.ops.read') ? 'metrics'
             : has('game.ops.logs.read') ? 'logs' : null;
           if (report) tabs.push(`/console/reports/${report}?lang=${lang}`);
@@ -520,8 +521,8 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
   const titles = polish ? ['Pulpit', 'Światy', 'Węzły i hosty', 'Baza danych'] : ['Dashboard', 'Worlds', 'Nodes and hosts', 'Database'];
   const reportsLabel = polish ? 'Analityka i monitoring' : 'Analytics and monitoring';
   const navLabels = polish
-    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', reportsLabel, 'Dane dzienne świata', 'Światy i węzły', 'Stan katalogów światów']
-    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', reportsLabel, 'World daily', 'Worlds and nodes', 'World directory status'];
+    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', reportsLabel, 'Dane dzienne świata', 'Aktywne wydarzenia', 'Światy i węzły', 'Stan katalogów światów']
+    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', reportsLabel, 'World daily', 'Active events', 'Worlds and nodes', 'World directory status'];
   const key = `console_${manager.id.replaceAll('-', '')}`;
   await staff.goto('/admin/roles');
   await roleAction(staff, 'create', {
