@@ -10,6 +10,7 @@
 //! | v2 `character-services/{state,watermark}` | `PORTAL_CHARACTER_SERVICES_PROJECTION_ENABLED` | `PORTAL_CHARACTER_SERVICES_IDENTITY` |
 //! | `character-bootstrap-intents/read` | `GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_ENABLED` | `GAME_AUTH_CHARACTER_BOOTSTRAP_INTENT_MTLS_CLIENT_IDENTITY` |
 //! | `premium-snapshots/read` | `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED` | `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY` |
+//! | `premium-scroll-grants` | `OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED` with `OTERYN_PREMIUM_ENABLED` | `OTERYN_PREMIUM_SCROLL_GRANTS_IDENTITY` |
 //! | `loyalty-snapshots/read` | `PRODUCTS_ENTITLEMENTS_LOYALTY_SNAPSHOT_ENABLED` | `PRODUCTS_ENTITLEMENTS_LOYALTY_SNAPSHOT_MTLS_CLIENT_IDENTITY` |
 //! | `profile-b/authority/read` | `PRODUCTS_ENTITLEMENTS_PROFILE_B_AUTHORITY_ENABLED` | `PRODUCTS_ENTITLEMENTS_PROFILE_B_AUTHORITY_MTLS_CLIENT_IDENTITY` |
 //! | `profile-b/changes/read` | `PRODUCTS_ENTITLEMENTS_PROFILE_B_CHANGES_ENABLED` | `PRODUCTS_ENTITLEMENTS_PROFILE_B_CHANGES_MTLS_CLIENT_IDENTITY` |
@@ -641,6 +642,11 @@ impl Routes {
             premium_settings,
             identities.clone(),
         );
+        let scroll_grants = premium::scroll_grants::router(
+            pool.clone(),
+            valid && premium::scroll_grants::enabled(get),
+            identities.clone(),
+        );
         let mut profile_b_settings = profile_b::http::Settings::from_lookup(get);
         profile_b_settings.authority_enabled &= valid;
         profile_b_settings.changes_enabled &= valid;
@@ -788,6 +794,7 @@ impl Routes {
                 .merge(enforcement)
                 .merge(ip_bans)
                 .merge(name_locks)
+                .merge(scroll_grants)
                 .merge(online)
                 .merge(character_families),
             diverted: Diverted {
@@ -871,6 +878,7 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
                 SERVICES_IDENTITY => services::PROJECTION_GROUP,
                 BOOTSTRAP_IDENTITY => bootstrap::GROUP,
                 PREMIUM_IDENTITY => premium::http::GROUP,
+                premium::scroll_grants::IDENTITY => premium::scroll_grants::GROUP,
                 LOYALTY_IDENTITY => loyalty::http::GROUP,
                 profile_b::http::AUTHORITY_IDENTITY => profile_b::http::AUTHORITY_GROUP,
                 profile_b::http::CHANGES_IDENTITY => profile_b::http::CHANGES_GROUP,
@@ -888,7 +896,8 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
             };
             let dns_only = group.starts_with("support-enforcement-")
                 || group.starts_with("support-ip-ban-")
-                || group == name_locks::GROUP;
+                || group == name_locks::GROUP
+                || group == premium::scroll_grants::GROUP;
             if dns_only && !dns_name(raw) {
                 return Err(ConfigError);
             }

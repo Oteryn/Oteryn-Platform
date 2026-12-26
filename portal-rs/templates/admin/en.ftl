@@ -230,6 +230,7 @@ system-flag-oteryn-playerdata-hunts-read = Enables hunt journal reads.
 system-flag-oteryn-playerdata-places-aggregate = Shows aggregate information on hunting locations.
 system-flag-oteryn-playerdata-progress-read-enabled = Enables read views for Game progress data.
 system-flag-oteryn-premium-enabled = Enables premium time features.
+system-flag-oteryn-premium-scroll-grants-enabled = Lets the game ask for the days of a used Premium scroll.
 system-flag-oteryn-refunds-enabled = Enables payment refunds.
 system-flag-oteryn-reports-enabled = Enables player reports and their staff review.
 system-flag-oteryn-season-pass-enabled = Enables the season pass view.

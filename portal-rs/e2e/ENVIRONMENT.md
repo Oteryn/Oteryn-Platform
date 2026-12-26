@@ -507,6 +507,7 @@ The full-shell harness enables every literal `*_ENABLED` switch discovered in cr
 | `OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED` | `true` |
 | `OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED` | `true` |
 | `OTERYN_PREMIUM_ENABLED` | `true` |
+| `OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED` | `true` |
 | `OTERYN_REFUNDS_ENABLED` | `true` |
 | `OTERYN_REPORTS_ENABLED` | `true` |
 | `OTERYN_SEASON_PASS_ENABLED` | `true` |

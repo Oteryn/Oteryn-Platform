@@ -89,18 +89,21 @@ pub fn decode(value: &Value) -> Result<(Uuid, String), Error> {
 struct StateData {
     ledger: Ledger,
     settings: Settings,
-    rate: Mutex<(Instant, u32)>,
+}
+/// Requests of one route in the current minute, in this process.
+#[derive(Debug)]
+pub(super) struct Rate(Mutex<(Instant, u32)>);
+impl Default for Rate {
+    fn default() -> Self {
+        Self(Mutex::new((Instant::now(), 0)))
+    }
 }
 /// IdentityMap must contain the dedicated GROUP binding and every other peer
 /// binding so overlapping configuration fails closed before route construction.
 /// The default peer budget is 1200/minute; one process owns this route group.
 pub fn router(ledger: Ledger, settings: Settings, identities: Arc<IdentityMap>) -> Router {
     let enabled = settings.valid();
-    let state = Arc::new(StateData {
-        ledger,
-        settings,
-        rate: Mutex::new((Instant::now(), 0)),
-    });
+    let state = Arc::new(StateData { ledger, settings });
     let policy = RoutePolicy {
         enabled,
         group: GROUP.into(),
@@ -108,14 +111,13 @@ pub fn router(ledger: Ledger, settings: Settings, identities: Arc<IdentityMap>) 
         max_json_depth: 4,
         json: JsonRule::Object,
     };
-    let routes = Router::new()
-        .route(PATH, post(read))
-        .with_state(state.clone());
-    let routes = guard::validate_body(routes, policy.clone())
-        .route_layer(middleware::from_fn_with_state(state, budget));
+    let routes = Router::new().route(PATH, post(read)).with_state(state);
+    let routes = guard::validate_body(routes, policy.clone()).route_layer(
+        middleware::from_fn_with_state(Arc::new(Rate::default()), budget),
+    );
     guard::protect_peer(routes, identities, policy).layer(middleware::from_fn(contract_response))
 }
-async fn contract_response(mut request: Request, next: Next) -> Response {
+pub(super) async fn contract_response(mut request: Request, next: Next) -> Response {
     // Laravel accepts media-type parameters and case-insensitive identity encoding.
     // Keep duplicate headers intact so the shared guard rejects ambiguity.
     for name in [header::CONTENT_TYPE, header::CONTENT_ENCODING] {
@@ -147,8 +149,12 @@ async fn contract_response(mut request: Request, next: Next) -> Response {
     );
     response
 }
-async fn budget(State(state): State<Arc<StateData>>, request: Request, next: Next) -> Response {
-    let allowed = match state.rate.lock() {
+pub(super) async fn budget(
+    State(rate): State<Arc<Rate>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let allowed = match rate.0.lock() {
         Ok(mut rate) => {
             if rate.0.elapsed() >= Duration::from_secs(60) {
                 *rate = (Instant::now(), 0);

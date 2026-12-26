@@ -403,6 +403,10 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "request_id, event_type, duration_days, entitlement_id, lifecycle_revision, delta_seconds, effective_from, effective_until, created_at"
     ),
     rows!(
+        "premium_scroll_grants",
+        "receipt_id, character_id, world_id, item_instance_id, days, result, reason, decided_at"
+    ),
+    rows!(
         "store_fulfilment_units",
         "entitlement_id, line_id, unit_index, product_id, product_version, unit_kind, grant_key, grant_revision, quantity, state, refund_owed, created_at, updated_at"
     ),

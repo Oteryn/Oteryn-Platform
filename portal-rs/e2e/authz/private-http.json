@@ -726,7 +726,16 @@
     "status": 503,
     "source": "crates/support/src/sanctions/name_locks.rs:170",
     "localLimit": "The standard private profile does not configure the name lock stream identity.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:732"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:738"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v1/products-entitlements/premium-scroll-grants",
+    "peer": "bootstrap-intents",
+    "status": 503,
+    "source": "crates/store/src/premium/scroll_grants.rs:248",
+    "localLimit": "The standard private profile does not configure the Premium scroll grant identity.",
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:645"
   },
   {
     "method": "POST",
@@ -735,7 +744,7 @@
     "status": 503,
     "source": "crates/support/src/sanctions/ip_bans.rs:537",
     "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:727"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:733"
   },
   {
     "method": "POST",
@@ -744,7 +753,7 @@
     "status": 503,
     "source": "crates/support/src/sanctions/ip_bans.rs:538",
     "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:727"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:733"
   },
   {
     "method": "POST",
@@ -753,7 +762,7 @@
     "status": 503,
     "source": "crates/support/src/sanctions/ip_bans.rs:543",
     "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:727"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:733"
   },
   {
     "method": "POST",
@@ -762,7 +771,7 @@
     "status": 503,
     "source": "crates/support/src/sanctions/ip_bans.rs:536",
     "localLimit": "The standard private profile does not configure the IP ban reader and results identities.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:727"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:733"
   },
   {
     "method": "POST",

@@ -87,6 +87,7 @@ impl Diagnostics {
             oteryn_admin::ip_bans::FLAG,
             "OTERYN_LCFA_ENABLED",
             oteryn_admin::name_locks::FLAG,
+            oteryn_store::premium::scroll_grants::FLAG,
             "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED",
             "PORTAL_NATIVE_ADMISSIONS_ENABLED",
             admission::GRANTS_ENABLED,
@@ -153,6 +154,14 @@ impl Diagnostics {
                     && std::env::var(oteryn_admin::name_locks::IDENTITY)
                         .is_ok_and(|value| !value.is_empty()),
                 "OTERYN_NAME_LOCK_STREAM_ENABLED OTERYN_NAME_LOCK_STREAM_IDENTITY OTERYN_ADMIN_PANEL OTERYN_ADMIN_CONSOLE",
+            );
+        }
+        if enabled(oteryn_store::premium::scroll_grants::FLAG) {
+            self.require(
+                enabled("OTERYN_PREMIUM_ENABLED")
+                    && std::env::var(oteryn_store::premium::scroll_grants::IDENTITY)
+                        .is_ok_and(|value| !value.is_empty()),
+                "OTERYN_PREMIUM_SCROLL_GRANTS_ENABLED OTERYN_PREMIUM_SCROLL_GRANTS_IDENTITY OTERYN_PREMIUM_ENABLED",
             );
         }
         if let Some(db) = db {

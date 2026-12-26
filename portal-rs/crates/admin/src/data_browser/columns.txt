@@ -330,6 +330,7 @@ portal_worker_heartbeat [read-only]: singleton seen_at
 premium_audit [read-only]: request_id actor_id account_id event_name created_at
 premium_authority [read-only]: account_id authority_revision last_issued_at created_at updated_at
 premium_ledger [read-only]: request_id account_id actor_id event_type duration_days entitlement_id lifecycle_revision delta_seconds effective_from effective_until created_at
+premium_scroll_grants [read-only]: receipt_id account_id character_id world_id item_instance_id days result reason ledger_request_id decided_at
 privileged_role_grants [read-only]: id target role requester permissions version approved_by expires_at revocation declined_by assignment_created_at operator_approved_at
 profile_b_authority [read-only]: account_id authority_revision last_issued_at created_at updated_at
 profile_b_change_head [read-only]: singleton position

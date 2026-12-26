@@ -230,6 +230,7 @@ system-flag-oteryn-playerdata-hunts-read = Udostępnia odczyt dziennika polowań
 system-flag-oteryn-playerdata-places-aggregate = Pokazuje zbiorcze informacje o miejscach polowań.
 system-flag-oteryn-playerdata-progress-read-enabled = Udostępnia odczyt danych o postępach w grze.
 system-flag-oteryn-premium-enabled = Włącza funkcje czasu premium.
+system-flag-oteryn-premium-scroll-grants-enabled = Pozwala grze prosić o dni z użytego zwoju Premium.
 system-flag-oteryn-refunds-enabled = Umożliwia zwroty płatności.
 system-flag-oteryn-reports-enabled = Umożliwia zgłaszanie graczy i obsługę zgłoszeń przez zespół.
 system-flag-oteryn-season-pass-enabled = Udostępnia widok przepustki sezonowej.
