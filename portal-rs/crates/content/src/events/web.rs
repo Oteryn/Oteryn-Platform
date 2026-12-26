@@ -72,11 +72,19 @@ pub fn public_router(pool: PgPool) -> Router {
 async fn redirect_archive(
     headers: HeaderMap,
     Query(pagination): Query<crate::Pagination>,
-) -> Redirect {
-    Redirect::to(&archive_path(
+) -> Response {
+    permanent_alias(archive_path(
         Language::negotiate(&headers).code(),
         pagination.page,
     ))
+}
+
+fn permanent_alias(location: String) -> Response {
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(header::LOCATION, location)],
+    )
+        .into_response()
 }
 
 fn archive_path(lang: &str, page: u32) -> String {
@@ -102,7 +110,7 @@ async fn redirect_event(
     let preferred = oteryn_ui::preferred_language(&headers);
     match events.public_destination(&slug, preferred).await {
         Ok(Some((locale, slug))) if valid_slug(&slug) => {
-            Redirect::to(&format!("/{locale}/events/{slug}")).into_response()
+            permanent_alias(format!("/{locale}/events/{slug}"))
         }
         Ok(_) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => response(error),

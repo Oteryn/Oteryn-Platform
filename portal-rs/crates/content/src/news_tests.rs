@@ -944,7 +944,62 @@ async fn postgres_news_lifecycle() {
             audits_before + 1
         )
     );
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM updated_at)*1000000)::bigint FROM news WHERE id=$1",
+    )
+    .bind(browser_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let preview_request = async |version: i64| {
+        guarded()
+            .oneshot(
+                Request::get(format!("/admin/news/{browser_id}/preview/en/{version}"))
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let preview = preview_request(revision).await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(preview.headers()["x-robots-tag"], "noindex, nofollow");
+    let html = String::from_utf8(
+        to_bytes(preview.into_body(), 100000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains(&format!(r#"src="/admin/media/{image_a}/content""#)));
+    assert!(html.contains(r#"alt="Cover image""#));
+    assert!(html.contains(&label("en", "news")));
+    assert!(!html.contains("/discussion"));
+    assert_eq!(
+        preview_request(revision - 1).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    sqlx::query("UPDATE media SET content='other'::bytea WHERE id=$1")
+        .bind(image_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        preview_request(revision).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("UPDATE media SET content='test'::bytea WHERE id=$1")
+        .bind(image_a)
+        .execute(&pool)
+        .await
+        .unwrap();
     media_permission(false).await;
+    assert_eq!(
+        preview_request(revision).await.status(),
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(restore(empty_source).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(article_state().await, restored);
     media_permission(true).await;
@@ -1795,4 +1850,28 @@ async fn article_discussion_post_requires_browser_csrf() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn cover_sources_match_the_edition_and_dimensions() {
+    let id = Uuid::now_v7();
+    for (width, height, small) in [(800, 400, 320), (400, 800, 160)] {
+        for staff in [true, false] {
+            let cover = ArticleImage::new(id, "Map".into(), width, height, true, staff);
+            let (thumbnail, descriptor) = cover.thumbnail.unwrap();
+            assert_eq!(descriptor, small);
+            if staff {
+                assert_eq!(thumbnail, format!("/admin/media/{id}/thumbnail"));
+                assert_eq!(cover.src, format!("/admin/media/{id}/content"));
+            } else {
+                assert_eq!(thumbnail, format!("/news/media/{id}"));
+                assert_eq!(cover.src, format!("/news/media/{id}?size=full"));
+            }
+        }
+    }
+    assert!(
+        ArticleImage::new(id, String::new(), 120, 80, false, false)
+            .thumbnail
+            .is_none()
+    );
 }

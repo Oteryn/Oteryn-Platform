@@ -505,10 +505,31 @@ class PrepareTestHost(unittest.TestCase):
                     self.assertIn(f'deploy/oracle/{name}', steps)
         release = section.split('\n### Later Game releases and image builds\n', 1)[1].split('\n### ', 1)[0]
         order = [release.index(text) for text in (
-            'systemctl stop oteryn-game.service', 'prepare-game.sh\n', 'Set the World pin',
+            'systemctl stop oteryn-game.service', 'systemctl start oteryn-game-backup.service',
+            'prepare-game.sh\n', 'Set the World pin',
             'Set the content revision', 'ops content activate', 'systemctl start oteryn-game.service')]
         self.assertEqual(order, sorted(order))
         self.assertEqual(release.count('systemctl start oteryn-game.service'), 1)
+
+    def test_release_replaces_only_two_images_after_backup(self):
+        release = (HERE / 'README.md').read_text().split('### Later Game releases')[1]
+        block = release.split('```sh\n')[1].split('```')[0]
+        runtime = self.root.parent / 'game-runtime.compose.yml'
+        block = block.replace('/opt/oteryn-oracle', str(runtime.parent)).replace('<40-hex sha>', 'b' * 40)
+        commands = """docker() { :; }
+systemctl() { echo "$1"; test "$1" != "$FAIL"; }
+bash() { echo migrate; }
+"""
+        for count, fail in ((2, 'stop'), (2, 'start'), (1, ''), (3, ''), (2, '')):
+            old = '    image: oteryn-game:old-amd64\n' * count
+            runtime.write_text(old)
+            result = subprocess.run(['bash', '-c', commands + block], capture_output=True, text=True,
+                                    env={'PATH': os.environ['PATH'], 'FAIL': fail})
+            success = count == 2 and not fail
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            if fail:
+                self.assertNotIn('migrate', result.stdout)
+            self.assertEqual(runtime.read_text(), old.replace('old', 'b' * 40) if success else old)
 
     def test_the_readme_blocks_the_private_paths_in_the_tunnel(self):
         section = (HERE / 'README.md').read_text().split('\n## Test host\n', 1)[1]
@@ -562,6 +583,18 @@ class PrepareTestHost(unittest.TestCase):
         self.assertEqual(self.prepare('--internal-name', 'portal-public', *arguments[2:])[0], 0)
         with self.assertRaisesRegex(staging.Refusal, 'exactly one lower-case DNS name'):
             self.configured(staging, values)
+
+    def test_kept_listener_names_match(self):
+        args = ['--native-name', 'native.example.test', *ARGUMENTS]
+        self.assertEqual(self.prepare(*args)[0], 0)
+        before = self.snapshot()
+        for index in (1, 3):
+            changed = args.copy()
+            changed[index] = 'other.example.test'
+            code, output = self.prepare(*changed)
+            self.assertEqual(code, 1)
+            self.assertIn('does not cover other.example.test', output)
+            self.assertEqual(self.snapshot(), before)
 
     def test_the_deploy_accepts_the_files(self):
         self.assertEqual(self.prepare('--native-name', 'test-login.oteryn.com', *ARGUMENTS)[0], 0)

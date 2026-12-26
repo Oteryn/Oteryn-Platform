@@ -9,6 +9,7 @@
   <meta name="color-scheme" content="dark">
   <title>{{ chrome.text("home-link") }} · Oteryn</title>
   <meta name="description" content="{{ chrome.text("thais-home-meta") }}">
+  {% block discovery %}{% endblock %}
   <link rel="stylesheet" href="/static/css/tokens.css">
   <link rel="preload" as="image" media="(min-width: 961px)" imagesrcset="{{ wide_hero }}" imagesizes="100vw" fetchpriority="high">
   <link rel="preload" as="image" media="(width < 961px)" imagesrcset="{{ narrow_hero }}" imagesizes="100vw" fetchpriority="high">

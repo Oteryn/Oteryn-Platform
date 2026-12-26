@@ -39,8 +39,12 @@
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="lang" value="{{ lang }}">
         <input type="hidden" name="revision" value="{{ item.revision }}">
-        <label for="alt-{{ item.id }}">{{ self.text("media-alt") }}</label>
+        <label for="alt-{{ item.id }}">{{ self.text("media-alt-default") }}</label>
         <textarea class="op-input" id="alt-{{ item.id }}" name="alt_text" maxlength="500" required>{{ item.alt }}</textarea>
+        <label><input type="checkbox" name="decorative_en" value="true"{% if item.decorative_en %} checked{% endif %}> {{ self.text("media-decorative-en") }}</label>
+        <label for="alt-pl-{{ item.id }}">{{ self.text("media-alt-pl") }}</label>
+        <textarea class="op-input" id="alt-pl-{{ item.id }}" name="alt_text_pl" maxlength="500">{{ item.alt_pl }}</textarea>
+        <label><input type="checkbox" name="decorative_pl" value="true"{% if item.decorative_pl %} checked{% endif %}> {{ self.text("media-decorative-pl") }}</label>
       <label>{{ self.text("reason") }} <input class="op-input" name="reason" maxlength="500" required></label>
         <button class="op-button">{{ self.text("media-save-alt") }}</button>
       </form>

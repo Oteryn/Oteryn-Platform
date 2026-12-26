@@ -337,6 +337,15 @@ async fn faq_details_apply_saved_discovery_settings() -> crate::last_wait_tests:
         ("pl", "en", "FAQ o dostępie do konta", "Pomoc w dostępie"),
     ] {
         let path = format!("/{lang}/faq/account-access");
+        let alias = get(&format!("/{lang}/pages/faq-account-access")).await?;
+        assert_eq!(alias.status(), StatusCode::OK);
+        let alias = String::from_utf8(to_bytes(alias.into_body(), 100_000).await?.to_vec())?;
+        assert!(
+            alias
+                .split_once(r#"<link rel="canonical" href=""#)
+                .and_then(|(_, tail)| tail.split_once('"'))
+                .is_some_and(|(href, _)| href.ends_with(&path))
+        );
         let response = get(&path).await?;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-robots-tag"], "noindex");
@@ -422,6 +431,67 @@ async fn sitemap_splits_large_catalogues() -> crate::last_wait_tests::TestResult
             assert!(first.iter().all(|row| row.en != second[0].en));
         }
         result => return Err(format!("unexpected sitemap documents: {result:?}").into()),
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn faq_search_and_sitemap_follow_publication() -> crate::last_wait_tests::TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_web::{search, seo::EditorialSitemap};
+    use tower::ServiceExt;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = crate::last_wait_tests::TestDb::open().await?;
+    let app = search::routes(search::SearchState {
+        pool: db.pool.clone(),
+        world: None,
+        characters: None,
+    });
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM pages WHERE slug='faq-account-access'")
+        .fetch_one(&db.pool)
+        .await?;
+    sqlx::query("UPDATE editorial_pages SET title='Discoverycheck' WHERE page_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    for (en, pl) in [(true, true), (true, false), (false, false)] {
+        if !en {
+            sqlx::query(
+                "UPDATE editorial_pages SET published_at=NULL WHERE page_id=$1 AND locale='en'",
+            )
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        } else if !pl {
+            sqlx::query("UPDATE editorial_pages SET revision=nextval('editorial_page_revision_seq') WHERE page_id=$1 AND locale='en'").bind(id).execute(&db.pool).await?;
+        }
+        let Ok(EditorialSitemap::Pages { rows, .. }) = super::public::sitemap(&db.pool, None).await
+        else {
+            return Err("expected sitemap pages".into());
+        };
+        for (lang, visible) in [("en", en), ("pl", pl)] {
+            let path = format!("/{lang}/faq/account-access");
+            let mut req = Request::get(format!("/{lang}/search?q=discoverycheck&kind=pages"))
+                .body(Body::empty())?;
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [192, 0, 2, 17],
+                    1234,
+                ))));
+            let response = app.clone().oneshot(req).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+            assert_eq!(html.contains(&path), visible);
+            assert!(!html.contains("/pages/faq-account-access"));
+            assert_eq!(
+                rows.iter()
+                    .any(|r| r.en.as_ref() == Some(&path) || r.pl.as_ref() == Some(&path)),
+                visible
+            );
+        }
     }
     db.close().await
 }

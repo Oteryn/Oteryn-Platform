@@ -43,6 +43,7 @@ public G /admin/forum
 public G /admin/forum/boards/{id}
 public G /admin/forum/posts/{id}
 public G /admin/forum/preferences
+public G /admin/forum/search
 public G /admin/forum/threads/{id}
 public G /admin/hunt-journal
 public G /admin/mail-outbox
@@ -159,6 +160,7 @@ public G /{lang}/forum/boards/{id}
 public G /{lang}/forum/posts/{id}
 public G /{lang}/forum/preferences
 public G /{lang}/forum/profiles/{handle}
+public G /{lang}/forum/search
 public G /{lang}/forum/threads/{id}
 public G /{lang}/news
 public G /{lang}/news/rss.xml
@@ -305,6 +307,9 @@ public P /admin/operational-mail
 public P /admin/operational-mail/{id}
 public G /admin/referrals
 public G /admin/wiki/game-evidence
+public G /atlas
+public G /atlas/{floor}/{x}/{y}
+public G /rankings/{kind}
 public G /{lang}/atlas/bestiary
 public G /admin/{lang}/bazaar/readiness
 public G /{locale}/bazaar/readiness

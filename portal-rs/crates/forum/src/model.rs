@@ -346,6 +346,97 @@ pub async fn thread(
     Ok((thread, board))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discovery {
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub view: String,
+    #[serde(default = "first_page")]
+    pub page: u32,
+}
+
+impl Discovery {
+    pub fn validate(&mut self) -> Result<(), Error> {
+        if self.q.len() > 1024
+            || self.q.chars().any(char::is_control)
+            || !(1..=1000).contains(&self.page)
+            || !matches!(self.view.as_str(), "" | "recent" | "unanswered")
+            || self
+                .lang
+                .as_deref()
+                .is_some_and(|lang| !matches!(lang, "pl" | "en"))
+        {
+            return Err(Error::Invalid);
+        }
+        self.q = self.q.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !self.q.is_empty() && !(2..=80).contains(&self.q.chars().count()) {
+            return Err(Error::Invalid);
+        }
+        if self.view.is_empty() {
+            self.view = "recent".into();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct Match {
+    pub post: Uuid,
+    pub title: String,
+    pub snippet: String,
+    pub replies: i64,
+    pub board: String,
+}
+
+/// Count replies and select a matching post from the same visible snapshot.
+pub async fn discover(
+    db: &PgPool,
+    audience: Audience,
+    lang: &str,
+    query: &Discovery,
+) -> Result<Vec<Match>, Error> {
+    if !(1..=1000).contains(&query.page) {
+        return Err(Error::Invalid);
+    }
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout='2500ms'")
+        .execute(&mut *tx)
+        .await?;
+    let results = sqlx::query_as(
+        "WITH visible AS (
+           SELECT t.id,t.title,CASE WHEN $3='pl' THEN b.name_pl ELSE b.name_en END AS board,
+                  p.id AS post,p.position,CASE WHEN $4='' THEN 1 ELSE strpos(lower(p.body),lower($4)) END AS hit,
+                  count(*) FILTER (WHERE p.position>1) OVER (PARTITION BY t.id) AS replies,
+                  max(p.created_at) OVER (PARTITION BY t.id) AS latest
+           FROM forum_boards b JOIN forum_threads t ON t.board_id=b.id
+           JOIN forum_posts p ON p.thread_id=t.id
+           WHERE (b.visibility='public' OR ($1 AND b.visibility='signed-in') OR ($2 AND b.visibility='staff'))
+             AND t.deleted_at IS NULL AND p.deleted_at IS NULL
+         ), topics AS (
+           SELECT DISTINCT ON (id) id,title,board,post,replies,latest,hit
+           FROM visible WHERE (hit>0 OR strpos(lower(title),lower($4))>0)
+             AND (NOT $5 OR replies=0)
+           ORDER BY id,(hit>0) DESC,position DESC
+         )
+         SELECT t.title,t.board,t.post,t.replies,substr(p.body,greatest(1,t.hit-60),180) AS snippet
+         FROM topics t JOIN forum_posts p ON p.id=t.post
+         ORDER BY t.latest DESC,t.id DESC LIMIT $6 OFFSET $7",
+    )
+    .bind(audience.account().is_some())
+    .bind(audience.staff())
+    .bind(lang)
+    .bind(&query.q)
+    .bind(query.view == "unanswered")
+    .bind(PAGE_SIZE + 1)
+    .bind(i64::from(query.page - 1) * PAGE_SIZE)
+    .fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(results)
+}
+
 pub async fn topics(
     db: &mut PgConnection,
     audience: Audience,

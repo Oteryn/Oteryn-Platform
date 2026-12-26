@@ -1,4 +1,5 @@
 mod editorial_editions;
+mod faq_actions;
 mod ticket_links;
 
 use super::staff::{LegalEdition, PageForm, SaveError, persist, publish_legal_edition};
@@ -78,6 +79,7 @@ async fn faq_lists_only_current_published_editions() -> Result<(), Box<dyn std::
             tickets: true,
             worlds: true,
             password_reset: true,
+            ..PublicActions::default()
         },
     );
     let visit = async |path: String, expected| {
@@ -588,6 +590,7 @@ Updated English source",
             tickets: true,
             worlds: true,
             password_reset: true,
+            ..PublicActions::default()
         },
     );
     sqlx::query(
@@ -1824,6 +1827,7 @@ async fn onboarding_actions_follow_the_mounted_features() -> Result<(), Box<dyn 
             tickets: true,
             worlds: true,
             password_reset: true,
+            ..PublicActions::default()
         },
     );
     let get = async |app: &Router, path: &str| {
@@ -2484,6 +2488,7 @@ async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn 
                     tickets,
                     worlds: false,
                     password_reset,
+                    ..PublicActions::default()
                 },
             );
             for lang in ["en", "pl"] {
@@ -2650,6 +2655,27 @@ async fn support_ticket_actions_require_a_session_when_password_login_is_off()
         for path in ["help", "support", "support/report-a-bug"] {
             check(lang, path, "support/tickets/create").await?;
         }
+        for path in ["faq", "faq?topic=houses", "faq?q=house"] {
+            for signed_in in [false, true] {
+                let mut request = Request::get(format!("/{lang}/{path}"));
+                if signed_in {
+                    request = request.header(header::COOKIE, &cookie);
+                }
+                let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                let destination = if signed_in {
+                    "support/tickets/create"
+                } else {
+                    "support"
+                };
+                assert!(
+                    html.contains(&format!("href=\"/{lang}/{destination}\"")),
+                    "{path}"
+                );
+            }
+        }
         check(lang, "faq/ticket-replies", "support/tickets").await?;
     }
     sqlx::query(
@@ -2707,5 +2733,30 @@ async fn legal_pages_keep_copy_around_unavailable_signup_links()
         );
     }
     drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[test]
+fn start_guide_has_client_guidance_and_sign_in_text() -> Result<(), askama::Error> {
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    for lang in ["pl", "en"] {
+        let page = StartPage {
+            chrome: StartChrome(registry.chrome(
+                lang,
+                &format!("/{lang}/start"),
+                oteryn_ui::Account::Anonymous,
+            )),
+            title: oteryn_ui::text(lang, "thais-nav-start"),
+            body: String::new(),
+            ticket_notice: String::new(),
+        }
+        .render()?;
+        let label = oteryn_ui::text(lang, "shell-login");
+        let info = oteryn_ui::text(lang, "thais-home-client-info");
+        assert!(!label.is_empty() && !info.is_empty());
+        assert!(page.contains(&format!(r#"href="/{lang}/login">{label}</a>"#)));
+        assert!(page.contains(&format!("<li>{info}</li>")));
+    }
     Ok(())
 }

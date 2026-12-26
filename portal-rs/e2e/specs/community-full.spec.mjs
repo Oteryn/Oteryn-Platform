@@ -16,7 +16,7 @@ test('editorial events order, detail links, pagination and empty page', async ({
     for (const [alias, target] of [['/events', '/pl/events'], ['/events/community-e2e-1', '/pl/events/community-e2e-1']]) {
       await waitForPublicGameDataBudget(alias);
       const redirect = await page.request.get(alias, {maxRedirects: 0});
-      expect(redirect.status()).toBe(303);
+      expect(redirect.status()).toBe(301);
       expect(redirect.headers().location).toBe(target);
     }
     await open(page, path);

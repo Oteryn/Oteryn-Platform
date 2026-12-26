@@ -405,6 +405,29 @@ esac
         self.assertEqual(result.stdout.splitlines().count(f'    image: {image}'), 2)
         self.assertNotIn('-arm64', result.stdout)
 
+    def test_runtime_publication_is_atomic_and_validated(self):
+        block = self.SCRIPT.read_text().split('# First install only:', 1)[1].split('\n', 1)[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary) / 'runtime.yml'
+            image = 'oteryn-game:' + 'b' * 40 + '-amd64'
+
+            def install(prefix=''):
+                return subprocess.run(['bash', '-euc', prefix + block], capture_output=True, text=True,
+                                      env={'PATH': os.environ['PATH'], 'RUNTIME': str(runtime), 'IMAGE': image, 'ARCH': 'amd64',
+                                           'SCRIPT_DIR': str(self.SCRIPT.parent), 'override': temporary + '/override'})
+
+            self.assertNotEqual(install('ln() { return 1; }\n').returncode, 0)
+            self.assertFalse(runtime.exists())
+            result = install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(runtime.stat().st_mode & 0o777, 0o600)
+            inode = runtime.stat().st_ino
+            self.assertEqual(install().returncode, 0)
+            self.assertEqual(runtime.stat().st_ino, inode)
+            runtime.write_text('')
+            self.assertNotEqual(install().returncode, 0)
+            self.assertEqual(runtime.read_text(), '')
+
     def test_game_memory_limits_are_optional(self):
         for name, variable in (('game-runtime', 'OTERYN_GAME_MEMORY'), ('game-db', 'OTERYN_GAME_DB_MEMORY')):
             text = self.SCRIPT.with_name(f'{name}.compose.yml').read_text()

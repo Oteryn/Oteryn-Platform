@@ -225,7 +225,37 @@ async fn localized_home(request: Request) -> Response {
     let chrome = request_chrome(&request, lang);
     let data = home_data(&request, lang);
     drop(request);
-    oteryn_ui::home(&chrome, &resolve(data).await)
+    let origin =
+        std::env::var("OTERYN_PUBLIC_ORIGIN").unwrap_or_else(|_| "http://localhost:3000".into());
+    render_home(chrome, resolve(data).await, &origin)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(askama::Template)]
+#[template(
+    source = r#"{% extends "pages/home.html" %}{% block discovery %}{{ canonical|safe }}
+  {{ alternates|safe }}{% endblock %}"#,
+    ext = "html"
+)]
+struct LocalizedHome {
+    chrome: oteryn_ui::Chrome,
+    data: oteryn_ui::HomeData,
+    canonical: String,
+    alternates: String,
+}
+
+fn render_home(
+    chrome: oteryn_ui::Chrome,
+    data: oteryn_ui::HomeData,
+    origin: &str,
+) -> Result<Response, &'static str> {
+    let seo = crate::seo::Seo::new(origin, false)?;
+    Ok(crate::render(&LocalizedHome {
+        canonical: seo.canonical(&chrome.home_url())?,
+        alternates: seo.hreflang("/pl/", "/en/")?,
+        chrome,
+        data,
+    }))
 }
 pub(crate) fn path_language(path: &str) -> Option<Language> {
     Language::parse(path.split('/').nth(1).unwrap_or_default())
@@ -568,6 +598,37 @@ mod tests {
                 .await?
                 .to_vec(),
         )?)
+    }
+
+    #[tokio::test]
+    async fn home_aliases_share_configured_canonicals() -> TestResult {
+        let app = app()?;
+        let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")
+            .unwrap_or_else(|_| "http://localhost:3000".into());
+        let origin = origin.trim_end_matches('/');
+        for lang in ["pl", "en"] {
+            for suffix in ["", "/"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        HttpRequest::get(format!("/{lang}{suffix}"))
+                            .header(header::HOST, "other.example")
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = html(response).await?;
+                assert!(body.contains(&format!(r#"rel="canonical" href="{origin}/{lang}/""#)));
+                for other in ["pl", "en"] {
+                    assert!(
+                        body.contains(&format!(r#"hreflang="{other}" href="{origin}/{other}/""#))
+                    );
+                }
+                let info = oteryn_ui::text(lang, "thais-home-client-info");
+                assert!(!info.is_empty() && body.contains(&info));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

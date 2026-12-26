@@ -287,6 +287,7 @@ const shellCopy = {
   "thais-account-requests": ["Moje zgłoszenia", "My requests"],
   "thais-account-security": ["Bezpieczeństwo", "Security"],
   "thais-account-settings": ["Ustawienia", "Settings"],
+  "thais-foot-cookies": ["Polityka plików cookie", "Cookie policy"],
   "thais-foot-discord-unavailable": ["Discord · zaproszenie niedostępne", "Discord · invitation unavailable"],
   "thais-foot-external": ["Serwisy zewnętrzne", "External resources"],
   "thais-foot-language": ["Język portalu", "Portal language"],
@@ -316,6 +317,7 @@ for (const [path, key] of Object.entries({
   '/download': 'shell-downloads',
   '/forum': 'shell-forum',
   '/help': 'shell-support',
+  '/legal/cookies': 'thais-foot-cookies',
   '/password/change': 'thais-account-password',
   '/rankings/experience': 'thais-nav-experience',
   '/support/appeals': 'shell-appeals',
@@ -389,9 +391,10 @@ async function assertShellCopy(page, locale, target, actor) {
     await expect(language).toHaveAttribute('aria-label', alternate === 'en' ? 'English' : 'Polski');
     await expect(language).toHaveAttribute('href', `/static/thais/shop-${alternate}.html?lang=${alternate}`);
     const legal = page.locator('footer.foot .foot-legal a');
-    await expect(legal).toHaveText([caption('shell-terms'), caption('shell-privacy')]);
+    await expect(legal).toHaveText([caption('shell-terms'), caption('shell-privacy'), caption('thais-foot-cookies')]);
     await expect(legal.first()).toHaveAttribute('href', `/${locale}/legal/terms`);
-    await expect(legal.last()).toHaveAttribute('href', `/${locale}/legal/privacy`);
+    await expect(legal.nth(1)).toHaveAttribute('href', `/${locale}/legal/privacy`);
+    await expect(legal.last()).toHaveAttribute('href', `/${locale}/legal/cookies`);
   }
   const home = /^\/(?:pl|en)\/?$/u.test(new URL(page.url()).pathname);
   const mobile = page.viewportSize().width <= 960;
@@ -450,7 +453,7 @@ async function assertShellCopy(page, locale, target, actor) {
     compare(pathname + search + hash, text, expected);
     if (legal) legalLinks.add(route);
   }
-  expect.soft([...legalLinks].sort(), target + ': shared legal links').toEqual(['/legal/privacy', '/legal/terms']);
+  expect.soft([...legalLinks].sort(), target + ': shared legal links').toEqual(['/legal/cookies', '/legal/privacy', '/legal/terms']);
   expect.soft(errors, target + ': shared navigation and footer copy').toEqual([]);
 }
 

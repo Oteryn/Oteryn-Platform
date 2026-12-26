@@ -578,7 +578,10 @@ async fn run_configured(
             let export_enabled = export.has_routes();
             let app = app.merge(export);
             let app = app.merge(profile_http::configured_router(db.clone()));
-            let app = app.merge(oteryn_content::today::router(db.clone()));
+            let app = app.merge(oteryn_content::today::router_with_status(
+                db.clone(),
+                |pool| async move { oteryn_community::worlds::home_status(&pool).await },
+            ));
             let app = app.layer(axum::middleware::from_fn_with_state(
                 db.clone(),
                 oteryn_content::announcements::banner,

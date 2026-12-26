@@ -43,6 +43,7 @@ services:
             oteryn.com|www.oteryn.com|api.oteryn.com|login.oteryn.com|gateway.oteryn.com|game.oteryn.com) refuse ;;
           esac
           check "$$name"
+          case "$$used" in *" $$name "*) refuse ;; esac
           used="$$used$$name "
         done
         config=edge-test.Caddyfile

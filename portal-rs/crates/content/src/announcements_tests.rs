@@ -265,6 +265,30 @@ async fn postgres_announcements_and_today() {
     assert_eq!(r.headers()["cache-control"], "no-store, max-age=0");
     let body = String::from_utf8(to_bytes(r.into_body(), 100000).await.unwrap().to_vec()).unwrap();
     assert!(body.contains("World status"));
+    assert!(body.contains("<p>No data</p>"));
+    let ready = crate::today::router_with_status(pool.clone(), |_| async {
+        Some(oteryn_ui::HomeStatus {
+            worlds_fresh: 1,
+            worlds_total: 1,
+            online: Some(73),
+            ..Default::default()
+        })
+    });
+    for (path, label) in [
+        ("/en/today", "Players online on these worlds: 73"),
+        ("/today?lang=pl", "Gracze online na tych światach: 73"),
+    ] {
+        let page = ready
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html =
+            String::from_utf8(to_bytes(page.into_body(), 100000).await.unwrap().to_vec()).unwrap();
+        assert!(html.contains(label));
+        assert!(!html.contains("role=\"status\""));
+    }
     assert!(body.contains("Some sources are unavailable"));
     assert!(body.contains("&lt;script&gt;title"));
     let r = router

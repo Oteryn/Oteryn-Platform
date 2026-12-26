@@ -46,6 +46,14 @@ pub fn register(registry: &mut Registry) {
         Group::Community,
         false,
     );
+    registry.section(
+        true,
+        "cookies",
+        "thais-foot-legal",
+        "legal/cookies",
+        Group::Account,
+        true,
+    );
     registry.section(true, "rules", "shell-rules", "rules", Group::World, false);
     registry.section(
         true,
@@ -55,4 +63,22 @@ pub fn register(registry: &mut Registry) {
         Group::World,
         false,
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cookie_policy_is_a_localized_footer_link() -> crate::last_wait_tests::TestResult {
+    let mut registry = Registry::default();
+    register(&mut registry);
+    for (lang, label) in [("pl", "Polityka plików cookie"), ("en", "Cookie policy")] {
+        let chrome = registry.chrome(lang, "/", oteryn_ui::Account::Anonymous);
+        let page = oteryn_ui::home(&chrome, &Default::default());
+        let body = String::from_utf8(
+            axum::body::to_bytes(page.into_body(), 200000)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(body.contains(&format!(r#"<a href="/{lang}/legal/cookies">{label}</a>"#)));
+    }
+    Ok(())
 }
