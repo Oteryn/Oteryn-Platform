@@ -569,7 +569,9 @@ impl Runtime {
             };
             let failed_buyer = actor.is_some() && actor == candidate.failure_buyer;
             let reversal_buyer = actor.is_some() && actor == candidate.reversal_buyer;
-            let closing_leader = actor.is_some()
+            // An ended auction stays readable only while its escrow evidence is valid.
+            let closing_leader = published
+                && actor.is_some()
                 && row.leader == actor
                 && row.state == State::Active
                 && row.ends_at <= now;
