@@ -1053,6 +1053,22 @@ async fn annulment(charged: bool) {
             "ANNULLED"
         )
     );
+    let seller = character_sale_session(&db, uid("11")).await;
+    for (lang, label) in [("en", "Reserve lost"), ("pl", "Utracona rezerwa")] {
+        let (status, html) = buyer_listing_response(&db, listing, lang).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(html.contains(label));
+        assert!(html.contains("<dd>13 "));
+        assert!(!html.contains(r#"value="pay""#));
+        let (status, owner) = character_sale_get(
+            &db.runtime.browser_router(),
+            format!("/{lang}/bazaar/{listing}"),
+            &seller,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(!owner.contains(label));
+    }
     assert_eq!(refund.is_some(), charged);
     assert_eq!(
         reason.as_deref(),
@@ -1731,6 +1747,15 @@ async fn review_window_opened_after_deadline_returns_the_bid_reserve() {
     .await
     .unwrap();
     assert_eq!(reason, "window_unavailable");
+    authorize_buyer(&db).await;
+    for path in ["/en/account/bazaar".into(), format!("/en/bazaar/{listing}")] {
+        let (status, html) = buyer_page_response(&db, &path).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(html.contains("Payment could not be arranged"));
+        assert!(html.contains("<dd>13 Coins</dd>"));
+        assert!(!html.contains("Reserve lost"));
+        assert!(!html.contains(r#"value="pay""#));
+    }
     db.end().await;
 }
 
@@ -2646,9 +2671,112 @@ async fn review_expired_auction_detail_does_not_offer_bid_or_payment() {
     db.runtime.advance(listing).await.unwrap();
     let html = buyer_listing_html(&db, listing).await;
     assert!(html.contains(r#"data-state="returning""#));
+    assert!(html.contains("Your reserve was released"));
+    assert!(html.contains("<dd>13 Coins</dd>"));
     assert!(!html.contains(r#"name="maximum""#));
     assert!(!html.contains(r#"name="action" value="pay""#));
     db.end().await;
+}
+
+#[tokio::test]
+async fn postgres_delayed_publication_preserves_duration_and_extensions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = fixture(100).await;
+    let mut request = auction(uid("31"));
+    for invalid in [0, 15] {
+        request.duration_days = invalid;
+        assert!(matches!(
+            create(&db, request.clone()).await,
+            Err(Error::Invalid)
+        ));
+    }
+    request.duration_days = 14;
+    let listing = create(&db, request.clone()).await?;
+    prepare_activation(&db, listing).await;
+    sqlx::query(
+        "UPDATE bazaar_listings SET ends_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(listing)
+    .execute(&db.pool)
+    .await?;
+    let before: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&db.pool)
+        .await?;
+    tokio::try_join!(db.runtime.advance(listing), db.runtime.advance(listing))?;
+    let (published, end): (time::OffsetDateTime, time::OffsetDateTime) = sqlx::query_as(
+        "SELECT updated_at,ends_at FROM bazaar_listings WHERE id=$1 AND state='active'",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(published >= before);
+    assert_eq!(end - published, time::Duration::days(14));
+    let extended = end + time::Duration::minutes(5);
+    sqlx::query("UPDATE bazaar_listings SET ends_at=$2 WHERE id=$1")
+        .bind(listing)
+        .bind(extended)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(create(&db, request).await?, listing);
+    db.runtime.advance(listing).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, time::OffsetDateTime>(
+            "SELECT ends_at FROM bazaar_listings WHERE id=$1"
+        )
+        .bind(listing)
+        .fetch_one(&db.pool)
+        .await?,
+        extended
+    );
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_auction_return_reasons_in_both_currencies()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    for currency in ["COINS", "GOLD"] {
+        for cancelled in [true, false] {
+            let db = fixture(100).await;
+            let mut input = auction(uid("31"));
+            input.currency = currency.into();
+            let listing = create(&db, input).await?;
+            if cancelled {
+                let hash = activate(&db, listing).await;
+                let key = Uuid::now_v7();
+                let cancel = || {
+                    db.runtime
+                        .control(uid("11"), [1; 32], listing, key, "cancel")
+                };
+                tokio::try_join!(cancel(), cancel())?;
+                character_handoff(&db, listing, &hash, (uid("40"), uid("11")), "RETURNED", "3")
+                    .await;
+            } else {
+                let lock = newest_intent(&db, listing, Command::Lock).await;
+                reject(&db, &lock, "CHAR_CMD_BAZAAR_STALE_REVISION").await;
+                db.runtime.advance(listing).await?;
+            }
+            assert_eq!(listing_state(&db, listing).await, crate::State::Cancelled);
+            let cookie = character_sale_session(&db, uid("11")).await;
+            let (status, html) = character_sale_get(
+                &db.runtime.browser_router(),
+                format!("/en/bazaar/{listing}"),
+                &cookie,
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(
+                html.contains("Cancelled after verified safe return"),
+                cancelled
+            );
+            assert_eq!(html.contains("Use its latest details"), !cancelled);
+            assert!(!html.contains("without bids"));
+            db.end().await;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -2662,6 +2790,10 @@ async fn psw_bazaar_overdue_draft_returns_and_keeps_deposit() {
     sqlx::query("UPDATE bazaar_listings SET ends_at=now()-interval '1 second' WHERE id=$1")
         .bind(listing)
         .execute(&db.pool)
+        .await
+        .unwrap();
+    db.runtime
+        .control(uid("11"), [1; 32], listing, Uuid::now_v7(), "cancel")
         .await
         .unwrap();
     db.runtime.tick().await.unwrap();

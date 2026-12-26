@@ -753,13 +753,13 @@ impl ListingControls {
     }
 
     async fn read(db: &mut PgConnection, listing: &Listing) -> Result<Self, Error> {
-        let (refused, cancelling, funding_pending): (bool, bool, bool) = sqlx::query_as(
+        let (refused, cancelling, funding_pending, elapsed): (bool, bool, bool, bool) = sqlx::query_as(
             "SELECT refusal_code IS NOT NULL, cancel_requested,
                 EXISTS(SELECT 1 FROM bazaar_authority_gold_bids g
-                    WHERE g.listing_id=a.listing_id AND g.phase IN ('pending','releasing'))
+                    WHERE g.listing_id=a.listing_id AND g.phase IN ('pending','releasing')), $2<=clock_timestamp()
              FROM bazaar_authority_assets a WHERE a.listing_id=$1",
         )
-        .bind(listing.id)
+        .bind(listing.id).bind(listing.ends_at)
         .fetch_optional(db)
         .await?
         .ok_or(Error::NotFound)?;
@@ -774,7 +774,7 @@ impl ListingControls {
         .is_ok();
         Ok(Self {
             resume: listing.state == crate::State::Draft && !refused && !cancelling,
-            cancel: cancel && !cancelling,
+            cancel: cancel && !cancelling && (listing.state == crate::State::Draft || !elapsed),
             funding_pending,
         })
     }
@@ -858,7 +858,7 @@ impl Runtime {
                 return Err(Error::Unavailable);
             }
             sqlx::query(
-                "UPDATE bazaar_authority_assets SET cancel_requested=true WHERE listing_id=$1",
+                "UPDATE bazaar_authority_assets SET cancel_requested=true,close_reason='owner_cancel' WHERE listing_id=$1",
             )
             .bind(listing)
             .execute(&mut *tx)

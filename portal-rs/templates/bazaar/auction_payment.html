@@ -8,7 +8,7 @@
   <dt>{{ self.text("transferable-proceeds") }}</dt><dd>{{ proceeds.transferable }} {{ self.payment_currency(card.currency_key) }}</dd>
   <dt>{{ self.text("pending-proceeds") }}</dt><dd>{{ proceeds.pending }} {{ self.payment_currency(card.currency_key) }}</dd>
   {% for (date, amount) in proceeds.pending_by_maturity %}
-  <dt>{{ self.maturity_date(date) }}</dt><dd>{{ amount }} {{ self.payment_currency(card.currency_key) }}</dd>
+  <dt>{{ self.utc_date(date) }}</dt><dd>{{ amount }} {{ self.payment_currency(card.currency_key) }}</dd>
   {% endfor %}
 </dl>
 {% endif %}{% if let Some(payment) = card.payment %}
@@ -26,6 +26,12 @@
   <dd><time datetime="{{ payment.deadline }}">{{ payment.deadline }}</time></dd>
   {% endif %}
 </dl>
+{% if payment.outstanding %}
+{% if shop %}
+<p><a href="/{{ lang }}/shop/coins" target="_blank" rel="noopener">{{ self.text("top-up") }}</a> {{ self.text("top-up-return") }}</p>
+{% else %}<p>{{ self.text("shop-off") }}</p>{% endif %}
+<p><a href="/{{ lang }}/account/sudo" target="_blank" rel="noopener">{{ self.text("verify-payment") }}</a></p>
+{% endif %}
 {% if payment.payable %}
 <form method="post" action="{% if payment.scoped %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/control{% endif %}">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -34,3 +40,16 @@
 </form>
 {% endif %}
 {% endif %}
+
+{% if let Some(receipt) = card.receipt %}
+<p>{{ self.text(receipt.reason) }}</p>
+<dl>
+  {% if let Some(amount) = receipt.amount %}
+  <dt>{% if receipt.reason == "reserve-forfeited" %}{{ self.text("reserve-lost") }}{% else %}{{ self.text("reserve-returned") }}{% endif %}</dt>
+  <dd>{{ amount }} {{ self.payment_currency(card.currency_key) }}</dd>
+  {% endif %}
+  {% if let Some(date) = receipt.deadline %}<dt>{{ self.text("payment-deadline") }}</dt><dd>{{ self.utc_date(date) }}</dd>{% endif %}
+  {% if let Some(date) = receipt.recorded %}<dt>{{ self.text("outcome-date") }}</dt><dd>{{ self.utc_date(date) }}</dd>{% endif %}
+</dl>
+{% endif %}
+{% if let Some(key) = card.return_progress %}<p>{{ self.text(key) }}</p>{% endif %}

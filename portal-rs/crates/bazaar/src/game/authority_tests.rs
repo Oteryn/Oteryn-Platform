@@ -2359,12 +2359,17 @@ impl BrowserFixture {
     pub(super) async fn new() -> Self {
         Self::deposited_item(true).await
     }
-    pub(super) async fn seed_unwatched_listings(&self, listing: Uuid) -> Result<(), sqlx::Error> {
+    pub(super) async fn seed_unwatched_listings(
+        &self,
+        listing: Uuid,
+        count: i32,
+        earlier_seconds: i32,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "WITH listings AS (
                  INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state)
-                 SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at,state
-                 FROM bazaar_listings CROSS JOIN generate_series(1,10000) WHERE id=$1
+                 SELECT uuidv7(),owner,kind,form,currency,price,accept_offers,ends_at-make_interval(secs=>$3::int),state
+                 FROM bazaar_listings CROSS JOIN generate_series(1,$2) WHERE id=$1
                  RETURNING id
              ) INSERT INTO bazaar_authority_assets
                  (listing_id,request_id,world_id,seller_character_id,asset_id,
@@ -2373,7 +2378,7 @@ impl BrowserFixture {
                     a.session_hash,a.quantity,true,a.input_binding
              FROM listings l CROSS JOIN bazaar_authority_assets a WHERE a.listing_id=$1",
         )
-        .bind(listing)
+        .bind(listing).bind(count).bind(earlier_seconds)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -4419,8 +4424,8 @@ async fn assert_character_settlement_panels(db: &BrowserFixture) {
     let seller = character_sale_session(db, uid("11")).await;
     let buyer = character_sale_session(db, uid("13")).await;
     for (lang, pending) in [
-        ("en", "Waiting for verified Game authority evidence."),
-        ("pl", "Oczekiwanie na potwierdzone dane z gry."),
+        ("en", "Waiting for the game to confirm delivery."),
+        ("pl", "Czekamy na potwierdzenie dostawy z gry."),
     ] {
         let detail = format!("/{lang}/bazaar/{}", uid("30"));
         for (path, cookie) in [
@@ -4497,13 +4502,13 @@ async fn assert_unsold_character_pages(db: &BrowserFixture, cancelled: bool) {
         (
             "en",
             "Bidding closed. The result is pending.",
-            "Cancelled after verified safe return",
+            "Auction ended without bids. Returned to the seller.",
             "Cancelled",
         ),
         (
             "pl",
             "Licytacja zakończona. Wynik jest w trakcie ustalania.",
-            "Anulowano po potwierdzonym bezpiecznym zwrocie",
+            "Aukcja zakończyła się bez ofert. Zwrot do sprzedającego potwierdzony.",
             "Anulowana",
         ),
     ] {
@@ -4587,6 +4592,12 @@ async fn postgres_legacy_expired_unsold_return_bind_retries_and_closes_both_curr
     let listing = uid("30");
     for currency in ["coins", "gold"] {
         let db = unsold_character_fixture(currency).await;
+        assert!(matches!(
+            db.runtime
+                .control(uid("11"), [1; 32], listing, Uuid::now_v7(), "cancel")
+                .await,
+            Err(Error::Denied)
+        ));
         db.runtime.clean().await.unwrap();
         let first = newest_intent(&db, listing, Command::Bind).await;
         assert_eq!(
