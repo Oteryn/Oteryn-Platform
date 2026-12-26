@@ -618,7 +618,7 @@
           },
           "refusal": {
             "status": 400,
-            "source": "crates/gateway/src/lib.rs:366"
+            "source": "crates/gateway/src/lib.rs:360"
           }
         }
       ]
@@ -635,7 +635,7 @@
           },
           "refusal": {
             "status": 400,
-            "source": "crates/gateway/src/lib.rs:366"
+            "source": "crates/gateway/src/lib.rs:360"
           }
         }
       ]
@@ -3501,7 +3501,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           }
@@ -3514,7 +3514,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           }
@@ -3527,7 +3527,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           },
@@ -3541,7 +3541,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:179",
+          "source": "crates/identity/src/sessions_http.rs:180",
           "guard": {
             "kind": "logged-in"
           }
@@ -3554,7 +3554,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:175",
+          "source": "crates/identity/src/sessions_http.rs:176",
           "guard": {
             "kind": "logged-in"
           }
@@ -3567,7 +3567,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:180",
+          "source": "crates/identity/src/sessions_http.rs:181",
           "guard": {
             "kind": "logged-in"
           }
@@ -3580,7 +3580,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:180",
+          "source": "crates/identity/src/sessions_http.rs:181",
           "guard": {
             "kind": "logged-in"
           }
@@ -13483,7 +13483,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           }
@@ -13496,7 +13496,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           }
@@ -13509,7 +13509,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           },
@@ -13523,7 +13523,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:179",
+          "source": "crates/identity/src/sessions_http.rs:180",
           "guard": {
             "kind": "logged-in"
           }
@@ -13536,7 +13536,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:175",
+          "source": "crates/identity/src/sessions_http.rs:176",
           "guard": {
             "kind": "logged-in"
           }
@@ -13549,7 +13549,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:180",
+          "source": "crates/identity/src/sessions_http.rs:181",
           "guard": {
             "kind": "logged-in"
           }
@@ -13562,7 +13562,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:180",
+          "source": "crates/identity/src/sessions_http.rs:181",
           "guard": {
             "kind": "logged-in"
           }
@@ -18025,7 +18025,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           }
@@ -18038,7 +18038,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           }
@@ -18051,7 +18051,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:171",
+          "source": "crates/identity/src/sessions_http.rs:172",
           "guard": {
             "kind": "logged-in"
           },
@@ -18065,7 +18065,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:179",
+          "source": "crates/identity/src/sessions_http.rs:180",
           "guard": {
             "kind": "logged-in"
           }
@@ -18078,7 +18078,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:175",
+          "source": "crates/identity/src/sessions_http.rs:176",
           "guard": {
             "kind": "logged-in"
           }
@@ -18091,7 +18091,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:180",
+          "source": "crates/identity/src/sessions_http.rs:181",
           "guard": {
             "kind": "logged-in"
           }
@@ -18104,7 +18104,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/identity/src/sessions_http.rs:180",
+          "source": "crates/identity/src/sessions_http.rs:181",
           "guard": {
             "kind": "logged-in"
           }

@@ -107,7 +107,7 @@
 {% if grant_viewer == grant.requester %}
 <button name="action" value="{% if grant.revocation %}withdraw-revoke{% else %}withdraw-grant{% endif %}">{% if lang == "pl" %}Wycofaj wniosek{% else %}Withdraw request{% endif %}</button>
 {% else %}
-<button name="action" value="{% if grant.revocation %}decline-revoke{% else %}decline-grant{% endif %}">{% if lang == "pl" %}Odrzuć wniosek{% else if grant.revocation %}Decline revocation{% else %}Reject request{% endif %}</button>
+<button name="action" value="{% if grant.revocation %}decline-revoke{% else %}decline-grant{% endif %}">{% if grant.revocation %}{% if lang == "pl" %}Odrzuć wniosek o odebranie roli{% else %}Decline revocation{% endif %}{% else %}{% if lang == "pl" %}Odrzuć wniosek{% else %}Reject request{% endif %}{% endif %}</button>
 {% endif %}
 </form>
 {% endif %}

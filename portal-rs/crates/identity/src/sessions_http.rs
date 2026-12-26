@@ -55,13 +55,14 @@ fn devices_router(pool: PgPool, layer: SessionLayer, sections: DeviceSections) -
             oteryn_web::html::get(devices),
         );
     }
-    routes
+    let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             layer,
             session::middleware,
         ))
         .layer(Extension(sections))
-        .with_state(pool)
+        .with_state(pool);
+    oteryn_web::ratelimit::finish_routes(routes)
 }
 
 #[derive(Template)]

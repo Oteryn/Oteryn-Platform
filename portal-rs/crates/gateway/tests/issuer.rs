@@ -348,12 +348,7 @@ async fn readiness_refuses_ambiguous_redirects() {
 
 #[tokio::test]
 async fn outer_router_preserves_gating_and_cache_headers() {
-    let upstream = serve(
-        Router::new()
-            .route("/health", get(|| async { "ok" }))
-            .route("/release/health", get(|| async { StatusCode::OK })),
-    )
-    .await;
+    let upstream = serve(Router::new().route("/health", get(|| async { "ok" }))).await;
     for enabled in [false, true] {
         let app = oteryn_gateway::router(client(&upstream.url), enabled, "v1.2.3".into());
         for (path, expected) in [
@@ -783,53 +778,4 @@ fn write_token(path: &std::path::Path, token: &str) {
         .unwrap()
         .write_all(token.as_bytes())
         .unwrap();
-}
-
-#[tokio::test]
-async fn ready_requires_the_configured_peer_and_recovers() -> Result<(), Box<dyn std::error::Error>>
-{
-    let calls = Arc::new(AtomicUsize::new(0));
-    let peer = serve(
-        Router::new()
-            .route("/health", get(|| async { "ok" }))
-            .route(
-                "/release-protocol3/health",
-                get({
-                    let calls = calls.clone();
-                    move |headers: axum::http::HeaderMap| async move {
-                        if headers.get("authorization").and_then(|v| v.to_str().ok())
-                            != Some("Bearer synthetic-gateway-service-token")
-                        {
-                            return StatusCode::UNAUTHORIZED;
-                        }
-                        match calls.fetch_add(1, Ordering::SeqCst) {
-                            0 => StatusCode::SERVICE_UNAVAILABLE,
-                            _ => StatusCode::OK,
-                        }
-                    }
-                }),
-            ),
-    )
-    .await;
-    let app = oteryn_gateway::router_with(
-        client(&peer.url),
-        oteryn_gateway::Options {
-            enabled: true,
-            protocol3: true,
-            version: String::new(),
-        },
-    );
-    for status in [503, 200, 200] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/ready")
-                    .body(axum::body::Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), status);
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    Ok(())
 }

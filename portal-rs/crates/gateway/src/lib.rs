@@ -212,13 +212,7 @@ async fn serve_with_accept(
 }
 
 async fn ready(State(s): State<Arc<StateData>>) -> Response {
-    // Disabled gateways retain the existing uncredentialed liveness contract.
-    let available = if s.enabled {
-        s.issuer.release_ready(s.protocol3).await
-    } else {
-        s.issuer.ready().await
-    };
-    if available {
+    if s.issuer.ready().await {
         json(200, &serde_json::json!({"status":"ready"}))
     } else {
         json(503, &serde_json::json!({"status":"not_ready"}))

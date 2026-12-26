@@ -710,9 +710,9 @@ async fn postgres_devices_shows_owner_sessions_and_requires_sign_in() -> TestRes
         db.pool.clone(),
         SessionLayer::new(db.pool.clone()),
         (true, true, true),
-    )
-    .layer(Extension(Language::En));
-    for path in ["/account/devices", "/en/account/devices"] {
+    );
+    for lang in ["pl", "en"] {
+        let path = &format!("/{lang}/account/devices");
         let response = app
             .clone()
             .oneshot(request("GET", path, &cookie, ""))
@@ -722,7 +722,7 @@ async fn postgres_devices_shows_owner_sessions_and_requires_sign_in() -> TestRes
         assert!(html.contains("Owner browser"));
         assert!(!html.contains("Other browser"));
         assert!(!html.contains("/mfa#remembered-devices"));
-        assert!(html.contains("/en/account/security/native-devices"));
+        assert!(html.contains(&format!("/{lang}/account/security/native-devices")));
     }
     let response = app
         .oneshot(request("GET", "/account/devices", "invalid", ""))

@@ -463,7 +463,7 @@ async fn show_page(
             _ => title,
         },
         body: match slug {
-            "report-a-bug" if actions.tickets => format!(
+            "report-a-bug" if actions.tickets && !unpublished => format!(
                 r#"<p><a href="/{lang}/support/tickets/create?entry=bug">{}</a></p>{body}"#,
                 text(lang, "report-a-bug")
             ),

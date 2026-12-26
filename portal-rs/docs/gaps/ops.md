@@ -15,7 +15,7 @@
 | [OPS-11](#ops-11) | Migration lint accepts invalid UTC names and does not protect historical bytes | important | S | Owner for CI gate | `portal-rs/crates/db/tests/migrations.rs:5–44`, `portal-rs/migrations/20261115216000_fix_a3-06-community_serving.sql:1`, `portal-rs/migrations/20261115227000_fix_a3-l8_retention.sql:1`, `.github/workflows/ci.yml:278–304` |
 | [OPS-12](#ops-12) | Preprod lacks a checked-in full Portal and Game qualification profile | important | L | Oteryn-Game and owner | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:696–707`, `deploy/oracle/staging-deploy.py:598–616`, `deploy/oracle/staging.compose.yml:59–123`, `deploy/oracle/README.md:669–683` |
 | [OPS-13](#ops-13) | Deployment readiness checks only the web path | blocker-for-launch | M | Neither | DONE 48f64c879c5c3f5077e6657ab26f43a413ec4c61 · `deploy/oracle/actions-deploy.py:349`, `deploy/oracle/actions-deploy.py:403`, `portal-rs/bin/oteryn-portal/src/readiness.rs:54`, `portal-rs/bin/oteryn-portal/src/worker.rs:474`, `portal-rs/bin/oteryn-portal/src/worker_tests.rs:289`, `portal-rs/bin/oteryn-portal/src/game_login.rs:244`, `portal-rs/bin/oteryn-portal/tests/readiness.rs:26` |
-| [OPS-14](#ops-14) | Gateway dependency readiness | important | M | Neither | DONE · `portal-rs/crates/gateway/src/lib.rs` |
+| [OPS-14](#ops-14) | Gateway readiness confirms only issuer HTTP liveness | important | M | Neither | `portal-rs/crates/gateway/src/lib.rs:183–187`, `portal-rs/crates/gateway/src/issuer.rs:177–199`, `portal-rs/crates/gameauth/src/admission/http.rs:413` |
 | [OPS-15](#ops-15) | Shared listener shutdown | important | M | Neither | DONE · `portal-rs/bin/oteryn-portal/src/main.rs` |
 | [OPS-16](#ops-16) | Worker scheduling and progress | important | M | Neither | DONE · `portal-rs/bin/oteryn-portal/src/worker.rs` |
 | [OPS-17](#ops-17) | Worker has no staff recovery view for general dead or paused jobs | important | M | Owner for replay and retention policy | `portal-rs/crates/db/src/outbox.rs:166–202`, `portal-rs/crates/admin/src/system/probes.rs:167–200`, `portal-rs/crates/admin/src/web.rs:366–379`, `portal-rs/bin/oteryn-portal/src/main.rs:82–87` |
@@ -124,7 +124,7 @@ Run `oteryn-portal migrate status` with the database settings of the target role
 
 ### OPS-14
 
-With login on, public `/ready` calls the same authenticated, bounded issuer endpoint as the private release probe for the active protocol. Database access and signing readiness determine the result. With login off, the release check skips the issuer and public readiness keeps the uncredentialed liveness check. Response bytes are unchanged. The peer and database tests exercise credential rotation, refusal, timeout and recovery.
+**Gateway readiness confirms only issuer HTTP liveness.** The gateway's `/ready` accepts upstream `/health` HTTP 200, which is a constant and uses no service authentication or database/signing readiness. Keep the public response bytes intact. Own `portal-rs/crates/{gateway,gameauth}/` and `portal-rs/bin/oteryn-portal/`. Add a private bounded check of issuer dependency readiness for configured capabilities, using the existing trust and a health contract that distinguishes intentionally disabled from failed, with real peer/DB outage and recovery cases.
 
 ### OPS-15
 

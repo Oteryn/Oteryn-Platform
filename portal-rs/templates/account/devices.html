@@ -2,7 +2,7 @@
 <html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% if pl %}Twoje urządzenia{% else %}Your devices{% endif %} · Oteryn</title>
 <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
-<body class="op-theme"><main class="op-card op-stack">
+<body class="op-theme"><main class="op-card op-stack" id="main" tabindex="-1">
 <h1>{% if pl %}Twoje urządzenia{% else %}Your devices{% endif %}</h1>
 {% if let Some(rows) = sessions %}
 <h2>{% if pl %}Otwarte sesje w przeglądarce{% else %}Signed-in browsers{% endif %}</h2>
