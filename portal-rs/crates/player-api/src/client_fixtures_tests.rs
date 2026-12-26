@@ -145,12 +145,16 @@ fn fixtures_parse_with_the_handler_types() -> TestResult {
     assert_eq!(
         serde_json::to_vec(&list(vec![
             Character {
+                level: None,
+                vocation: None,
                 character_id: ALDRIC.into(),
                 world_id: world.into(),
                 name: "Aldric".into(),
                 availability: "AVAILABLE",
             },
             Character {
+                level: None,
+                vocation: None,
                 character_id: BRENNA.into(),
                 world_id: world.into(),
                 name: "Brenna".into(),
@@ -374,5 +378,69 @@ async fn pg_native_characters_match_native_characters_fixture() -> TestResult {
     }
     run(&app, "characters-rate-limited").await;
     assert_eq!(covered, cases(&m, "characters-"));
+    db.close().await
+}
+
+#[tokio::test]
+async fn pg_native_character_profiles_follow_fresh_owner_data() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let m = manifest(CHARACTER_DIR);
+    db.bearer().await?;
+    let app = db
+        .api(true)
+        .layer(axum::Extension(ProfileAuthority("test-profile".into())));
+    let account = Uuid::parse_str(ACCOUNT)?;
+    let world = Uuid::parse_str(text(&m, "world_id"))?;
+    let character = Uuid::parse_str(ALDRIC)?;
+    let seed = "UPDATE public_projection_state SET highest_epoch=7 WHERE id=1";
+    sqlx::query(seed).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1', watermark_epoch='1', source_authority=$1, complete_through=floor(extract(epoch FROM statement_timestamp()))::bigint - 1, observed_at=floor(extract(epoch FROM statement_timestamp()))::bigint WHERE id=1")
+        .bind(AUTHORITY).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','1',floor(extract(epoch FROM clock_timestamp()))::bigint - 1,sha256('fixture'::bytea))")
+        .bind(account).bind(AUTHORITY).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Aldric','AVAILABLE')")
+        .bind(account).bind(character).bind(world).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+         VALUES ('character_profile','',true,7,1,floor(extract(epoch FROM now())), jsonb_build_object('source_authority','test-profile')),
+                ('character_profile',$1,false,7,2,floor(extract(epoch FROM now())),
+                 jsonb_build_object('source_authority','test-profile','character_id',$1::text,'profile',
+                   jsonb_build_array(jsonb_build_object('world_id',$2::text,'name','Aldric','level','412','vocation',4))))")
+        .bind(character.to_string()).bind(world.to_string()).execute(&db.pool).await?;
+    let roster = async |extended: bool| {
+        let mut request = Request::builder()
+            .uri("/api/v1/game-auth/native-characters")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", text(&m, "synthetic_access_token")),
+            );
+        if extended {
+            request = request.header("x-oteryn-roster", "profile-v1");
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        data["characters"][0].clone()
+    };
+    let legacy = roster(false).await;
+    assert_eq!(legacy["name"], "Aldric");
+    assert!(legacy.get("level").is_none() && legacy.get("vocation").is_none());
+    let fresh = roster(true).await;
+    assert_eq!(fresh["level"], 412);
+    assert_eq!(fresh["vocation"], "vocation-4");
+    sqlx::query("UPDATE public_snapshots SET payload=jsonb_set(payload,'{profile,0,level}','413') WHERE NOT is_watermark").execute(&db.pool).await?;
+    assert_eq!(roster(true).await["level"], 413);
+    sqlx::query("UPDATE public_snapshots SET payload=jsonb_set(payload,'{profile,0,name}',to_jsonb('Other'::text)) WHERE NOT is_watermark").execute(&db.pool).await?;
+    assert_eq!(roster(true).await, legacy);
+    sqlx::query("UPDATE public_snapshots SET payload=jsonb_set(payload,'{profile,0,name}',to_jsonb('Aldric'::text)), watermark=watermark-60 WHERE NOT is_watermark")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(roster(true).await, legacy);
     db.close().await
 }

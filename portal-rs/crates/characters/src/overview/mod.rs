@@ -1,7 +1,8 @@
 //! Private account overview. Missing producer facts remain explicitly unavailable.
 use crate::lcfa::{AccountId, AccountState, AccountStateLookup, Projection, ReadState, Settings};
 mod display;
-mod game;
+pub(crate) mod game;
+pub use game::configured_profiles;
 mod notices;
 mod wallet;
 use askama::Template;

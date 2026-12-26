@@ -53,7 +53,12 @@ pub fn configured_router(
             accounts,
         )),
     };
-    router(api.clone()).merge(directory::router(api, pool))
+    let native = router(api.clone());
+    let native = match oteryn_characters::overview::configured_profiles() {
+        Some(authority) => native.layer(axum::Extension(ProfileAuthority(authority))),
+        None => native,
+    };
+    native.merge(directory::router(api, pool))
 }
 pub fn router(api: Api) -> Router {
     Router::new()
@@ -168,8 +173,15 @@ async fn issue(State(api): State<Api>, headers: HeaderMap, body: Bytes) -> Respo
         }
     }
 }
+#[derive(Clone)]
+struct ProfileAuthority(String);
+
 #[derive(Serialize)]
 struct Character {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vocation: Option<&'static str>,
     character_id: String,
     world_id: String,
     name: String,
@@ -180,7 +192,13 @@ struct CharacterList {
     protocol_version: u8,
     characters: Vec<Character>,
 }
-async fn characters(State(api): State<Api>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+async fn characters(
+    State(api): State<Api>,
+    authority: Option<axum::Extension<ProfileAuthority>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if uri.query().is_some() || !body.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -196,13 +214,29 @@ async fn characters(State(api): State<Api>, uri: Uri, headers: HeaderMap, body: 
         let principal = api.tickets.account(token).await.inspect_err(log)?;
         api.tickets.budget(token, false).await.inspect_err(log)?;
         let characters = projected_characters(&api, principal, "characters").await?;
+        let details = match (
+            headers.get("x-oteryn-roster"),
+            authority,
+            api.projection.as_ref(),
+        ) {
+            (Some(value), Some(axum::Extension(authority)), Some(projection))
+                if value == "profile-v1" =>
+            {
+                let account = AccountId::parse(&principal.account_id.to_string())
+                    .map_err(|_| Error::Unauthorized)?;
+                projection
+                    .roster_details(account, &characters, &authority.0)
+                    .await
+            }
+            _ => Default::default(),
+        };
         recheck_owner(&api, token, principal)
             .await
             .inspect_err(log)?;
-        Ok(characters)
+        Ok((characters, details))
     }
     .await;
-    let characters = match result {
+    let (characters, details) = match result {
         Ok(characters) => characters,
         Err(error) => return failure(error),
     };
@@ -210,14 +244,20 @@ async fn characters(State(api): State<Api>, uri: Uri, headers: HeaderMap, body: 
         protocol_version: 2,
         characters: characters
             .into_iter()
-            .map(|item| Character {
-                character_id: item.character_id.to_string(),
-                world_id: item.world_id.to_string(),
-                name: item.name,
-                availability: match item.availability {
-                    Availability::Available => "AVAILABLE",
-                    Availability::Unavailable => "UNAVAILABLE",
-                },
+            .map(|item| {
+                let (level, vocation) =
+                    details.get(&item.character_id).copied().unwrap_or_default();
+                Character {
+                    level,
+                    vocation,
+                    character_id: item.character_id.to_string(),
+                    world_id: item.world_id.to_string(),
+                    name: item.name,
+                    availability: match item.availability {
+                        Availability::Available => "AVAILABLE",
+                        Availability::Unavailable => "UNAVAILABLE",
+                    },
+                }
             })
             .collect(),
     };

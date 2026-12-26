@@ -189,6 +189,8 @@ Platform stores a read model of the Game-owned projection `ListCharactersForAcco
 
 Empty list when the account has no snapshot. `503` (empty body) when the projection feed is `stale` (§5.2), the account's read model is `invalid`, or its snapshot is in an epoch below the highest seen (after an epoch raise, until its resync arrives). Never another account's data; never public. Rate limit §10.
 
+Clients may request the optional display fields by sending `X-Oteryn-Roster: profile-v1` on this GET. The default v2 response remains byte-compatible. An available character may include a positive integer `level` and a string `vocation` (the portal key `vocation-0` through `vocation-5`). Each field is optional. Only fresh profile data matching the account roster, character ID, world and name may be shown. Missing or expired data must be displayed as unknown. These fields do not affect admission. This extension does not change the device-session POST.
+
 The response bytes are pinned in `docs/contracts/fixtures/native-characters-v1/`.
 
 Alternative considered: a two-phase Gateway call (redeem, return characters and a one-time selection handle, then select). Rejected here because it adds a second bearer credential; the architect may choose it instead.

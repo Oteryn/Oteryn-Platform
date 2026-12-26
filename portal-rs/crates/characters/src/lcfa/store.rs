@@ -75,6 +75,47 @@ impl Projection {
             accounts,
         }
     }
+    /// Optional display metadata only. Never used to authorize a character.
+    /// The caller supplies the authenticated owner and their already checked roster.
+    pub async fn roster_details(
+        &self,
+        account: AccountId,
+        roster: &[super::CharacterSummary],
+        authority: &str,
+    ) -> std::collections::HashMap<super::CharacterId, (Option<u32>, Option<&'static str>)> {
+        use crate::overview::game;
+        if roster.is_empty()
+            || !self.settings.available()
+            || self.accounts.state(account).await != AccountState::Active
+        {
+            return Default::default();
+        }
+        let Ok(profiles) =
+            game::profiles(&self.pool, account.as_uuid(), &self.settings, authority).await
+        else {
+            return Default::default();
+        };
+        roster
+            .iter()
+            .filter_map(|row| {
+                let profile = profiles.get(&row.character_id.as_uuid())?;
+                if !profile.fresh
+                    || profile.name != row.name
+                    || profile.world_id != row.world_id.as_uuid()
+                    || row.availability != super::Availability::Available
+                {
+                    return None;
+                }
+                let level = profile
+                    .level
+                    .as_deref()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|v| *v > 0);
+                let vocation = profile.vocation.as_deref().and_then(game::vocation_key);
+                Some((row.character_id, (level, vocation)))
+            })
+            .collect()
+    }
     fn publication(&self, authority: &str, observed: i64, now: i64) -> Result<(), Error> {
         if !self.settings.available() {
             return Err(Error::Unavailable);

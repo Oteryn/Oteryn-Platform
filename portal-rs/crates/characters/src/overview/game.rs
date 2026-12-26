@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
-pub(super) struct Profile {
+pub(crate) struct Profile {
     pub character_id: Uuid,
     pub world_id: Uuid,
     pub name: String,
@@ -15,14 +15,14 @@ pub(super) struct Profile {
     pub fresh: bool,
 }
 
-pub(super) fn configured_profiles() -> Option<String> {
+pub fn configured_profiles() -> Option<String> {
     (std::env::var("PORTAL_PUBLIC_PROFILES_ENABLED").as_deref() == Ok("true"))
         .then(|| std::env::var("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY").ok())
         .flatten()
         .filter(|authority| !authority.is_empty())
 }
 
-pub(super) async fn profiles(
+pub(crate) async fn profiles(
     pool: &PgPool,
     account: Uuid,
     settings: &Settings,
@@ -91,7 +91,7 @@ pub(super) async fn world_names(
     Ok(rows.into_iter().collect())
 }
 
-pub(super) fn vocation_key(value: &str) -> Option<&'static str> {
+pub(crate) fn vocation_key(value: &str) -> Option<&'static str> {
     match value {
         "0" => Some("vocation-0"),
         "1" => Some("vocation-1"),
