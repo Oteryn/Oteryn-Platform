@@ -119,3 +119,4 @@ valuation-select-band = Wybierz przedział poziomów
 valuation-estimate = Oszacuj wartość
 valuation-bounds = Typowy przedział cen
 valuation-insufficient = Do wyceny potrzeba co najmniej pięciu pasujących sprzedaży.
+view-receipt = Zobacz potwierdzenie sprzedaży

@@ -2529,6 +2529,16 @@ async fn r3_item_only_sell_form_hides_character_options_in_both_locales()
 #[tokio::test]
 async fn review_browser_must_quote_and_reconfirm_listing_deposit()
 -> Result<(), Box<dyn std::error::Error>> {
+    browser_deposit_quotes(false).await
+}
+
+#[tokio::test]
+async fn postgres_concurrent_browser_quotes_and_insufficient_funds()
+-> Result<(), Box<dyn std::error::Error>> {
+    browser_deposit_quotes(true).await
+}
+
+async fn browser_deposit_quotes(concurrent: bool) -> Result<(), Box<dyn std::error::Error>> {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode},
@@ -2536,7 +2546,7 @@ async fn review_browser_must_quote_and_reconfirm_listing_deposit()
     use tower::ServiceExt;
 
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let db = fixture(100).await;
+    let db = fixture(if concurrent { 49 } else { 100 }).await;
     let seller = uid("11");
     let token = "a".repeat(64);
     let csrf = "c".repeat(64);
@@ -2600,6 +2610,25 @@ async fn review_browser_must_quote_and_reconfirm_listing_deposit()
     };
     let waived = read_quote().await;
     let stale = read_quote().await;
+    assert!(waived.contains("You receive at the starting price"));
+    if concurrent {
+        let (first, second) =
+            tokio::try_join!(submit(&waived, uid("61")), submit(&stale, uid("31")))?;
+        let (winner, loser, retry) = if first.status() == StatusCode::SEE_OTHER {
+            (first, second, uid("31"))
+        } else {
+            (second, first, uid("61"))
+        };
+        assert_eq!(winner.status(), StatusCode::SEE_OTHER);
+        assert_eq!(loser.status(), StatusCode::CONFLICT);
+        let quote = String::from_utf8(to_bytes(loser.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(quote.contains("50 Coins"));
+        assert_eq!(submit(&quote, retry).await?.status(), StatusCode::FORBIDDEN);
+        assert_eq!(character_count(&db).await, 1);
+        assert_eq!(portfolio(&db, seller).await, (49, 0));
+        db.end().await;
+        return Ok(());
+    }
     assert!(waived.contains("0 Coins"));
     assert_eq!(
         submit(&waived, uid("61")).await?.status(),
@@ -2921,4 +2950,113 @@ async fn legacy_coin_close_refuses_revoked_snapshot_after_projection_rebuild() {
         assert!(!detail.contains(&format!(r#"data-listing="{listing}""#)));
     }
     db.end().await;
+}
+
+#[tokio::test]
+async fn postgres_saved_draft_returns_once_after_grace() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = fixture(100).await;
+    let listing = create(&db, auction(uid("31"))).await?;
+    let hash = prepare_activation(&db, listing).await;
+    sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
+        .bind(uid("11"))
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE bazaar_listings SET ends_at=now()-interval '23 hours' WHERE id=$1")
+        .bind(listing)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        db.runtime.advance(listing).await,
+        Err(Error::Denied)
+    ));
+    let cancelling = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT cancel_requested FROM bazaar_authority_assets WHERE listing_id=$1",
+        )
+        .bind(listing)
+        .fetch_one(&db.pool)
+    };
+    assert!(!cancelling().await?);
+    sqlx::query("UPDATE bazaar_listings SET ends_at=now()-interval '25 hours' WHERE id=$1")
+        .bind(listing)
+        .execute(&db.pool)
+        .await?;
+    tokio::try_join!(db.runtime.advance(listing), db.runtime.advance(listing))?;
+    assert!(cancelling().await?);
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=now()+interval '10 minutes' WHERE account_id=$1",
+    )
+    .bind(uid("11"))
+    .execute(&db.pool)
+    .await?;
+    let (advance, resume) = tokio::join!(
+        db.runtime.advance(listing),
+        db.runtime
+            .control(uid("11"), [1; 32], listing, Uuid::now_v7(), "resume")
+    );
+    advance?;
+    assert!(matches!(resume, Err(Error::Denied)));
+    assert_eq!(listing_state(&db, listing).await, crate::State::Draft);
+    character_handoff(&db, listing, &hash, (uid("40"), uid("11")), "RETURNED", "3").await;
+    db.runtime.advance(listing).await?;
+    assert_eq!(listing_state(&db, listing).await, crate::State::Cancelled);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM bazaar_game_outbox
+        WHERE listing_id=$1 AND command='BindBazaarCharacterTransfer'
+          AND intent::jsonb->>'purpose'='BAZAAR_ESCROW_RETURN'"
+        )
+        .bind(listing)
+        .fetch_one(&db.pool)
+        .await?,
+        1
+    );
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_saved_draft_resume_and_return_choose_one_outcome()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = fixture(100).await;
+    let listing = create(&db, auction(uid("31"))).await?;
+    prepare_activation(&db, listing).await;
+    // The seller verified again in a different session.
+    sqlx::query("UPDATE web_sessions SET id_hash=$1 WHERE id_hash=$2")
+        .bind([2u8; 32].as_slice())
+        .bind([1u8; 32].as_slice())
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE bazaar_listings SET ends_at=now()-interval '25 hours' WHERE id=$1")
+        .bind(listing)
+        .execute(&db.pool)
+        .await?;
+    let (advance, resume) = tokio::join!(
+        db.runtime.advance(listing),
+        db.runtime
+            .control(uid("11"), [2; 32], listing, Uuid::now_v7(), "resume")
+    );
+    advance?;
+    db.runtime.advance(listing).await?;
+    let (cancelling, returning): (bool, bool) = sqlx::query_as(
+        "SELECT cancel_requested,
+        EXISTS(SELECT FROM bazaar_game_outbox WHERE listing_id=$1
+          AND intent::jsonb->>'purpose'='BAZAAR_ESCROW_RETURN')
+        FROM bazaar_authority_assets WHERE listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await?;
+    if resume.is_ok() {
+        assert_eq!(listing_state(&db, listing).await, crate::State::Active);
+        assert!(!cancelling && !returning);
+    } else {
+        assert!(matches!(resume, Err(Error::Denied)));
+        assert_eq!(listing_state(&db, listing).await, crate::State::Draft);
+        assert!(cancelling && returning);
+    }
+    db.end().await;
+    Ok(())
 }

@@ -8,6 +8,7 @@
 <body>
 <main class="op-stack">
   <h1>{{ self.text("title") }}</h1>
+  <a href="?bids=true">{{ self.text("bids") }}</a>
   <p role="status">{{ self.text("unavailable") }}</p>
   <p>{{ self.text("updated") }}
     {% if let Some(value) = latest %}
@@ -29,6 +30,13 @@
         <p>{{ self.text(&record.kind) }} · {{ self.text(&record.state) }}</p>
         <p>{{ self.text(section.amount) }} {{ record.amount }} {{ self.text(&record.currency) }}</p>
         <time datetime="{{ self.timestamp(&record.updated_at) }}">{{ self.timestamp(&record.updated_at) }}</time>
+        {% if record.section == 1 %}
+        {% if let Some(key) = record.payment %}<p>{{ self.text(key) }}</p>{% endif %}
+        <p>{{ self.text("bid-reference") }} <code>{{ record.reference }}</code></p>
+        {% if let Some(amount) = record.reserve %}<p>{{ self.text("bid-reserve") }}: {{ amount }} {{ self.text(&record.currency) }}</p>{% endif %}
+        {% else if record.state == "settlement_completed" %}
+        <p>{{ self.text("sale-reference") }} <code>{{ record.reference }}</code></p>
+        {% endif %}
         {% if let Some(standing) = &record.standing %}<p data-standing="{{ standing }}">{{ self.text(standing) }}</p>{% endif %}
       </li>
       {% endfor %}

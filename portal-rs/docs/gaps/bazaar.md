@@ -13,10 +13,10 @@
 | [BAZAAR-09](#bazaar-09) | Ad renewal and retirement of dead item paths | important | M | Owner | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:355` |
 | [BAZAAR-10](#bazaar-10) | Implemented · Full duration from publication | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:354` |
 | [BAZAAR-11](#bazaar-11) | Gold bid feedback and destination | important | M | Game (reason mapping) | `portal-rs/crates/bazaar/src/game/runtime/mod.rs:487` |
-| [BAZAAR-12](#bazaar-12) | Deposit quote and seller receipt | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:50` |
+| [BAZAAR-12](#bazaar-12) | Implemented · Deposit quote and seller receipt | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:50` |
 | [BAZAAR-13](#bazaar-13) | Deposit treatment on never-published Game-refused drafts | important | M | Owner | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:50` |
 | [BAZAAR-14](#bazaar-14) | Implemented · Winner payment and return details | important | M | No | `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:57` |
-| [BAZAAR-15](#bazaar-15) | Seller proceeds and commission breakdown | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:379` |
+| [BAZAAR-15](#bazaar-15) | Player flow implemented · Seller proceeds and commission breakdown | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:379` |
 | [BAZAAR-16](#bazaar-16) | Custody reconciliation work queue and escalation | blocker-for-launch | L | Game + owner | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:351` |
 | [BAZAAR-17](#bazaar-17) | Unused internal fallback and stale integration documentation | important | S | Owner (retirement) | `portal-rs/crates/internal-api/src/bazaar.rs:1` |
 | [BAZAAR-18](#bazaar-18) | Receipt rate and ingress conformance | important | M | Game | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:86` |
@@ -25,7 +25,7 @@
 | [BAZAAR-21](#bazaar-21) | Player-facing asset and destination selection | important | L | Game (item selection provenance) | `portal-rs/crates/bazaar/src/game/runtime/browser.rs:47` |
 | [BAZAAR-22](#bazaar-22) | Character cards and item details lack useful presentation | important | M | Game (catalogue metadata) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:403` |
 | [BAZAAR-23](#bazaar-23) | Implemented · Auction controls and refusal guidance | important | M | No | `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:362` |
-| [BAZAAR-24](#bazaar-24) | My bids, private proxy position and receipts | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:400` |
+| [BAZAAR-24](#bazaar-24) | Implemented · My bids, private proxy position and receipts | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:400` |
 | [BAZAAR-25](#bazaar-25) | Discovery facets, tabs and search capacity | important | L | Game (missing facets) + owner (rare-name policy) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:388` |
 | [BAZAAR-26](#bazaar-26) | Completed auctions and market statistics | important | L | Owner (public publication policy) | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:400` |
 | [BAZAAR-27](#bazaar-27) | Implemented · Item unit prices and price warnings | important | M | No | `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:360` |
@@ -145,11 +145,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-12
 
-**Deposit quote and seller receipt.** The configurable deposit, first listing waiver and lot-restoring refund exist. The seller sees neither the applicable charge before submission nor the charged, waived, retained or refunded amount afterwards. A concurrent first listing can change which submission incurs the fee.
-
-**Evidence** `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:50–52,58,91` · `portal-rs/crates/bazaar/src/game/runtime/config.rs:224–236` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:366–386` · `portal-rs/crates/bazaar/src/game/listing_deposit.rs:15–42,45–119` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:47,936–946,1128–1153`
-
-**Implementation** Quote the exact deposit and cancellation terms and bind seller confirmation to the quote or return a requote before debiting. Show the recorded disposition in the seller view. Test concurrent first listings, changed quotes and insufficient funds through mounted forms. Own portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/game/runtime/mod.rs, portal-rs/crates/bazaar/src/game/listing_deposit.rs and portal-rs/templates/bazaar.
+**Implemented.** The existing sell form quotes the character deposit and cancellation terms. The session quote is checked again under lock before charging. A changed waiver returns a new quote, and seller cards distinguish charged, waived, retained and refunded deposits. Mounted form tests in `crates/bazaar/src/game/listing_deposit_tests.rs` cover concurrent first listings, insufficient funds, reconfirmation and replay. Saved drafts retain their chosen duration on delayed publication. If listing permission is missing 24 hours after the provisional end, the worker records cancellation and uses the existing return process.
 
 ### BAZAAR-13
 
@@ -165,11 +161,9 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-15
 
-**Seller proceeds and commission breakdown.** Coin rounding and Gold round-up payout are already implemented. Seller auction/history shows gross and broad state without a receipt for commission, net, pending custody, transferable proceeds or inherited maturity dates. The staff fee form suggests editing rates which the service fixes to accepted values and does not display the configured deposit.
+**Player flow implemented.** The base already showed sellers the booked fee and net, plus transferable and pending Coin proceeds by date. The sell form now previews proceeds at the starting price with the fixed 10% Coin fee rounded down and 2.5% Gold fee rounded up. Both parties can reach the private receipt from My Bazaar or trade history. It reads gross, fee and net from the completed settlement and shows how much of this sale is still pending. Only the seller sees the maturity dates. See `crates/bazaar/src/game/runtime/browser.rs` and `templates/bazaar/auction_payment.html`.
 
-**Evidence** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:379–384` · `docs/contracts/OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md:91,101` · `portal-rs/crates/bazaar/src/repository.rs:672–693` · `portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs:354–366,445–455` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:283–302,371–400,1135–1151` · `portal-rs/crates/admin/src/bazaar.rs:287,486–494`
-
-**Implementation** Project exact settlement and seller lot state onto a private receipt and show the matching prelisting estimate. Label approved fixed rates and effective deposit terms accurately. Preserve historical booked fee and liability under current rounding. Own portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/history/, portal-rs/crates/wallet/src/bazaar_funding.rs, portal-rs/crates/admin/src/bazaar.rs and portal-rs/templates/bazaar.
+**Open staff follow-up.** Label fixed rates and display the configured character deposit separately from the listing fee in `crates/admin/src/bazaar.rs` (fee form at line 552).
 
 ### BAZAAR-16
 
@@ -233,11 +227,7 @@ The read-through started at the portal README and plan, then followed the binary
 
 ### BAZAAR-24
 
-**My bids, private proxy position and receipts.** The runtime stores accepted bids and destinations, but My Bazaar selects seller/payment-window parties and private history reads completed sales. Losing bids, bidder's own maximum and current reserve, and Gold or full-maximum wins in progress have no dedicated account view.
-
-**Evidence** `docs/architecture/OTERYN_PORTAL_RUST_PLAN.md:400–401` · `docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:366` · `portal-rs/crates/bazaar/src/game/runtime/browser.rs:887–912,1135–1153` · `portal-rs/crates/bazaar/src/game/runtime/mod.rs:550–575` · `portal-rs/crates/bazaar/src/repository.rs:238–249,303–316` · `portal-rs/crates/bazaar/src/history/sales.sql:6–14`
-
-**Implementation** Build paged private My Bids with current, winning, outbid, pending Gold, payment and terminal states. Derive each amount from the viewer's own bid/hold and show a private receipt reference with no other bidder maximum. Own portal-rs/crates/bazaar/src/game/runtime/browser.rs, portal-rs/crates/bazaar/src/repository.rs, portal-rs/crates/bazaar/src/game/runtime/gold_worker.rs, portal-rs/crates/bazaar/src/history/ and portal-rs/templates/bazaar.
+**Implemented.** Bazaar activity already paged the signed-in player's bids, maxima, Gold decisions, standings and settlement outcomes. Its My bids link now opens `/{lang}/account/bazaar/activity?bids=true` with bid references, the player's own recorded reserve and applicable payment status. The listing link opens the related activity. Completed sales have the same receipt reference as the private auction page. See `crates/bazaar/src/activity.sql`, `activity.rs` and `activity.html`. The activity flag remains independent of trading.
 
 ### BAZAAR-25
 
