@@ -22,7 +22,7 @@ RUN git init \
 FROM scratch AS world-bundle
 COPY --from=world-bundle-build /world-bundle/ /
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 ARG GAME_SOURCE_SHA=87f770c87ce17518ba69f5effdbd04725d8a7d06
 LABEL org.opencontainers.image.source="https://github.com/Oteryn/Oteryn-Game" \
     org.opencontainers.image.revision="${GAME_SOURCE_SHA}"
