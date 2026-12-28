@@ -49,7 +49,7 @@ services:
       - alertmanager:/alertmanager
 
   discord:
-    image: python:3.15.2-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
+    image: python:3.15.3-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
     user: '65534:65534'
     network_mode: host
     restart: unless-stopped
@@ -65,7 +65,7 @@ services:
           create_host_path: false
 
   grafana:
-    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
+    image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
     network_mode: host
     restart: unless-stopped
     environment:
