@@ -29,7 +29,7 @@ env:
   # Oteryn-Game commit under test. It tracks Game's `staging` branch and must name a commit whose
   # staging run published ghcr.io/oteryn/oteryn-full-stack-game:<sha>. Bump it by editing this one
   # line to the new full SHA.
-  GAME_SHA: 196000bba6fe241491b0ec3b72a7652309232338
+  GAME_SHA: 4cfe453c2b9c55fb8ea8a5e80d338b4bddfada35
   GAME_IMAGE: ghcr.io/oteryn/oteryn-full-stack-game
 
 concurrency:
