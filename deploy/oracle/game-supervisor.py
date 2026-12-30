@@ -24,11 +24,19 @@ import time
 import tomllib
 import uuid
 
-ROOT = Path('/opt/oteryn-oracle/state/game-controller')
-BASE = Path('/opt/oteryn-game')
+# Unset is the only node of a production host. '2' is the second node of a test host
+# (README, "A second Game node"), with its own state, files, container and unit.
+INSTANCE = os.environ.get('OTERYN_GAME_INSTANCE', '')
+SUFFIX = '-2' if INSTANCE == '2' else ''
+ROOT = Path('/opt/oteryn-oracle/state/game-controller' + SUFFIX)
+BASE = Path('/opt/oteryn-game' + SUFFIX)
 NODE = BASE / 'node/node.toml'
 COMPOSE = ['docker', 'compose', '-f', '/opt/oteryn-oracle/game-runtime.compose.yml']
-CONTAINER = 'oteryn-oracle-runtime-game-1'
+if SUFFIX:
+    # The overlay changes the project, so both nodes take the image from one file.
+    COMPOSE += ['-f', '/opt/oteryn-oracle/game-runtime-2.compose.yml']
+CONTAINER = f'oteryn-oracle-runtime{SUFFIX}-game-1'
+UNIT = f'oteryn-game{SUFFIX}.service'
 INSIDE = '/srv/oteryn/game'
 REPORT = '/srv/oteryn/game-ops/report.toml'
 STOP = False
@@ -39,7 +47,10 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 STEP_WAIT_ENV = 'OTERYN_STEP_WAIT_RECEIPTS'
 CERTIFICATE_PENDING = 'gameplay-tls-restart-pending'
 CERTIFICATES = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
-GAME_HOST = os.environ.get('OTERYN_EDGE_GAME_HOST', 'game.oteryn.com')
+# The second node has no default name: it must never take the certificate of the first.
+HOST_SETTING, HOST_DEFAULT = (('OTERYN_EDGE_GAME2_HOST', '') if SUFFIX
+                              else ('OTERYN_EDGE_GAME_HOST', 'game.oteryn.com'))
+GAME_HOST = os.environ.get(HOST_SETTING, HOST_DEFAULT)
 HOST_RE = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
 # Optional <IPv4 address>:<port> of the portal's mTLS listener. Unset means no check.
 PORTAL_LISTENER = os.environ.get('OTERYN_GAME_PORTAL_LISTENER', '')
@@ -731,9 +742,12 @@ def main():
     args = sys.argv[1:]
     if args not in ([], ['--refresh-certificate'], ['--ensure-stopped']):
         raise RuntimeError('invalid Game supervisor arguments')
+    # Without a known instance even a stop could reach the other node.
+    if INSTANCE not in ('', '2'):
+        raise RuntimeError('OTERYN_GAME_INSTANCE must be unset or 2')
     # Stopping must work even when the setting is wrong.
     if args != ['--ensure-stopped'] and not HOST_RE.fullmatch(GAME_HOST):
-        raise RuntimeError('OTERYN_EDGE_GAME_HOST must be a lower-case DNS name')
+        raise RuntimeError(HOST_SETTING + ' must be a lower-case DNS name')
     if not args and PORTAL_LISTENER:
         try:
             portal_address()
@@ -746,7 +760,7 @@ def main():
             pending = copy_certificate()
         # The new supervisor needs the certificate lock while launching Game.
         if pending is not None:
-            invoke(['systemctl', 'try-restart', 'oteryn-game.service'], timeout=300)
+            invoke(['systemctl', 'try-restart', UNIT], timeout=300)
         return
     if not args:
         signal.signal(signal.SIGTERM, request_stop)

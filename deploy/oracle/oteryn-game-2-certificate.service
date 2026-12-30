@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the second Oteryn Game node's public TLS certificate
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Environment=OTERYN_GAME_INSTANCE=2
+# Only a test host has this file, so the unit cannot start anywhere else.
+EnvironmentFile=/opt/oteryn-oracle/.env
+ExecStart=/usr/bin/python3 /opt/oteryn-oracle/game-supervisor.py --refresh-certificate

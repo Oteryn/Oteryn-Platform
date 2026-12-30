@@ -24,10 +24,11 @@ CADDYFILE = HERE / 'Caddyfile'
 GAME_HOST = 'game.oteryn.com'
 GAME_ALPN = 'oteryn-game/1'
 GAME_UPSTREAM = '172.18.0.11:7172'
+GAME2_UPSTREAM = '172.18.0.13:7172'
 NATIVE_UPSTREAM = '172.18.0.12:9444'
 
 
-PLACEHOLDER = re.compile(r'\{\$([A-Z_]+):([^{}]+)\}')
+PLACEHOLDER = re.compile(r'\{\$([A-Z0-9_]+):([^{}]+)\}')
 
 
 def served_text():
@@ -67,6 +68,7 @@ class StaticContract(unittest.TestCase):
             'OTERYN_EDGE_WWW_SITE': 'www.oteryn.com', 'OTERYN_EDGE_API_SITE': 'api.oteryn.com',
             'OTERYN_EDGE_LOGIN_HOST': 'login.oteryn.com', 'OTERYN_EDGE_GATEWAY_HOST': 'gateway.oteryn.com',
             'OTERYN_EDGE_GAME_HOST': 'game.oteryn.com', 'OTERYN_EDGE_NATIVE_HOST': 'native.invalid',
+            'OTERYN_EDGE_GAME2_HOST': 'game2.invalid',
         }
         text = CADDYFILE.read_text()
         self.assertEqual(set(PLACEHOLDER.findall(text)), set(defaults.items()))
@@ -78,8 +80,9 @@ class StaticContract(unittest.TestCase):
         self.assertNotIn('OTERYN_EDGE', (HERE / 'edge.compose.yml').read_text())
         overlay = (HERE / 'edge-test.compose.yml').read_text()
         # `:?` makes Compose refuse an unset or empty name before it creates anything.
-        names = {key for key in defaults if key.endswith('_HOST')} - {'OTERYN_EDGE_NATIVE_HOST'} | {'OTERYN_EDGE_API_HOST'}
+        names = {key for key in defaults if key.endswith('_HOST')} - {'OTERYN_EDGE_NATIVE_HOST', 'OTERYN_EDGE_GAME2_HOST'} | {'OTERYN_EDGE_API_HOST'}
         self.assertIn('\n      OTERYN_EDGE_NATIVE_HOST: ${OTERYN_EDGE_NATIVE_HOST:-native.invalid}\n', overlay)
+        self.assertIn('\n      OTERYN_EDGE_GAME2_HOST: ${OTERYN_EDGE_GAME2_HOST:-game2.invalid}\n', overlay)
         self.assertEqual(set(re.findall(r'(?m)^      ([A-Z_]+): \$\{\1:\?[^}]+\}$', overlay)), names)
         self.assertEqual(set(re.findall(r'(?m)^      (\w+_SITE): (\S+)\$\{(\w+):\?[^}]+\}$', overlay)), {
             ('OTERYN_EDGE_PORTAL_SITE', 'http://', 'OTERYN_EDGE_PORTAL_HOST'),
@@ -91,6 +94,8 @@ class StaticContract(unittest.TestCase):
         test = (HERE / 'edge-test.Caddyfile').read_text()
         lines = [line for line in test.splitlines() if line and not line.startswith('#')]
         self.assertEqual(lines, ['import /etc/caddy/Caddyfile',
+                                 '{$OTERYN_EDGE_GAME2_SITE:http://game2.invalid} {',
+                                 '\timport no_robots', '\trespond 404', '}',
                                  'http:// {', '\trespond 404', '}', 'https:// {', '\trespond 404', '}'])
         redirect = (HERE / 'edge-test-redirect.Caddyfile').read_text()
         lines = [line for line in redirect.splitlines() if line and not line.startswith('#')]
@@ -145,13 +150,15 @@ class StaticContract(unittest.TestCase):
                  for role in ('PORTAL', 'API', 'LOGIN', 'GATEWAY', 'GAME')}
         with tempfile.TemporaryDirectory() as temporary:
             caddy = Path(temporary) / 'caddy'
-            caddy.write_text('#!/bin/sh\necho "caddy $*"\necho "$OTERYN_EDGE_REDIRECT_SITES"\n')
+            caddy.write_text('#!/bin/sh\necho "caddy $*"\necho "$OTERYN_EDGE_REDIRECT_SITES"\n'
+                             'test -z "$OTERYN_EDGE_GAME2_SITE" || echo "game2 $OTERYN_EDGE_GAME2_SITE"\n')
             caddy.chmod(0o755)
 
             def start(changes):
                 return subprocess.run(['sh', '-ec', script], capture_output=True, text=True,
                                       env={'PATH': f'{temporary}:/usr/bin:/bin', 'OTERYN_EDGE_REDIRECT_HOSTS': '',
-                                           'OTERYN_EDGE_NATIVE_HOST': 'native.invalid', **names, **changes})
+                                           'OTERYN_EDGE_NATIVE_HOST': 'native.invalid',
+                                           'OTERYN_EDGE_GAME2_HOST': 'game2.invalid', **names, **changes})
 
             result = start({})
             self.assertEqual((result.returncode, result.stdout), (
@@ -170,6 +177,18 @@ class StaticContract(unittest.TestCase):
                 with self.subTest(redirect=value):
                     result = start({'OTERYN_EDGE_REDIRECT_HOSTS': value})
                     self.assertEqual((result.returncode, result.stdout), (78, ''))
+            # The second Game name gets its site, and is held to the rules of the others.
+            result = start({'OTERYN_EDGE_GAME2_HOST': 'test-game-pvp.oteryn.com'})
+            self.assertEqual((result.returncode, result.stdout.splitlines()[-1]),
+                             (0, 'game2 test-game-pvp.oteryn.com'), result.stderr)
+            for value in ('', 'game.oteryn.com', 'localhost', 'A.oteryn.com', 'a.oteryn.com b.oteryn.com',
+                          'www.test-portal.oteryn.com', *names.values()):
+                with self.subTest(game2=value):
+                    result = start({'OTERYN_EDGE_GAME2_HOST': value})
+                    self.assertEqual((result.returncode, result.stdout), (78, ''))
+            result = start({'OTERYN_EDGE_GAME2_HOST': 'test-game-pvp.oteryn.com',
+                            'OTERYN_EDGE_REDIRECT_HOSTS': 'test-game-pvp.oteryn.com'})
+            self.assertEqual((result.returncode, result.stdout), (78, ''))
             # Only the login name, whose certificate this edge keeps, can be relayed.
             self.assertEqual(start({'OTERYN_EDGE_NATIVE_HOST': names['OTERYN_EDGE_LOGIN_HOST']}).returncode, 0)
             for value in ('', names['OTERYN_EDGE_GATEWAY_HOST'], 'login.oteryn.com', 'other.oteryn.com'):
@@ -193,6 +212,9 @@ class StaticContract(unittest.TestCase):
         self.assertNotIn('ports:', game)
         self.assertNotIn('7172:7172', compose)
         self.assertIn('ipv4_address: ' + GAME_UPSTREAM.split(':')[0], game)
+        second = (HERE / 'game-runtime-2.compose.yml').read_text()
+        self.assertNotIn('ports:', second)
+        self.assertIn('ipv4_address: ' + GAME2_UPSTREAM.split(':')[0], second)
 
     def test_edge_image_is_built_from_pinned_inputs(self):
         dockerfile = (HERE / 'edge.Dockerfile').read_text()
@@ -315,12 +337,14 @@ class Passthrough(unittest.TestCase):
         threading.Thread(target=serve, daemon=True).start()
         self.https, self.http = free_port(), free_port()
         block = global_block(CADDYFILE.read_text()).replace(GAME_UPSTREAM, f'127.0.0.1:{upstream}')
+        block = block.replace(GAME2_UPSTREAM, f'127.0.0.1:{self.native_server(GAME_ALPN)}')
         block = block.replace(NATIVE_UPSTREAM, f'127.0.0.1:{self.native_server()}')
         block = block.replace('{\n', '{\n\tadmin off\n\tskip_install_trust\n\tlocal_certs\n'
                               f'\thttp_port {self.http}\n\thttps_port {self.https}\n', 1)
         config = self.directory / 'Caddyfile'
         config.write_text(block + '\n\nsite.oteryn.test {\n\ttls internal\n\trespond "http-app"\n}\n')
         environment = dict(os.environ, OTERYN_EDGE_NATIVE_HOST='site2.oteryn.test',
+                           OTERYN_EDGE_GAME2_HOST='game2.oteryn.test',
                            XDG_DATA_HOME=str(self.directory / 'data'),
                            XDG_CONFIG_HOME=str(self.directory / 'config'))
         self.caddy = subprocess.Popen([os.environ['OTERYN_EDGE_CADDY'], 'run', '--config', str(config),
@@ -344,11 +368,11 @@ class Passthrough(unittest.TestCase):
                     raise
                 time.sleep(0.1)
 
-    def native_server(self):
-        """A second TLS 1.3 server, for the name relayed to the portal's own listener."""
+    def native_server(self, alpn='http/1.1'):
+        """A second TLS 1.3 server, for a name relayed to another listener."""
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
-        context.set_alpn_protocols(['http/1.1'])
+        context.set_alpn_protocols([alpn])
         context.load_cert_chain(self.cert, self.key)
         listener = socket.create_server(('127.0.0.1', 0))
         self.addCleanup(listener.close)
@@ -382,6 +406,20 @@ class Passthrough(unittest.TestCase):
                 with self.connect(name, alpn, context) as tls:
                     tls.recv(6)
         self.assertEqual(self.seen_alpn, [])
+
+    def test_the_second_game_name_reaches_only_its_own_node(self):
+        context = ssl.create_default_context(cafile=str(self.cert))
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.check_hostname = False
+        with self.connect('game2.oteryn.test', [GAME_ALPN], context) as tls:
+            self.assertEqual(tls.recv(6), b'PORTAL')
+        self.assertEqual(self.seen_alpn, [])
+        with self.connect(GAME_HOST, [GAME_ALPN], context) as tls:
+            self.assertEqual(tls.recv(4), b'GAME')
+        for alpn in (['http/1.1'], ['acme-tls/1']):
+            with self.subTest(alpn=alpn), self.assertRaises((ssl.SSLError, OSError)):
+                with self.connect('game2.oteryn.test', alpn, context) as tls:
+                    tls.recv(6)
 
     def tearDown(self):
         self.caddy.terminate()
@@ -484,7 +522,8 @@ class TestHostEdge(unittest.TestCase):
                 for match in route.get('match', ()):
                     hosts.setdefault(tuple(server['listen']), set()).update(match.get('host', ()))
         self.assertEqual(hosts[':443',], {'test-login.oteryn.com', 'test-gateway.oteryn.com', 'test-game.oteryn.com'})
-        self.assertEqual(hosts[':80',], {'test.oteryn.com', 'www.test.oteryn.com', 'test-api.oteryn.com'})
+        self.assertEqual(hosts[':80',], {'test.oteryn.com', 'www.test.oteryn.com', 'test-api.oteryn.com',
+                                         'game2.invalid'})
         for server in adapted['apps']['http']['servers'].values():
             if server['listen'] in ([':80'], [':443']):
                 last = server['routes'][-1]
@@ -496,6 +535,20 @@ class TestHostEdge(unittest.TestCase):
         # No automation policy means Caddy's default issuer, Let's Encrypt, for every name.
         self.assertNotIn('issuers', text)
         self.assertNotIn('policies', json.dumps(adapted['apps'].get('tls')))
+
+    def test_a_second_game_name_gets_a_certificate_site_only_when_it_is_set(self):
+        name = 'test-game-pvp.oteryn.com'
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self.config(Path(temporary), CADDYFILE.read_text())
+            adapted = json.loads(subprocess.run(
+                [os.environ['OTERYN_EDGE_CADDY'], 'adapt', '--config', str(config), '--adapter', 'caddyfile'],
+                env={**os.environ, **self.NAMES, 'OTERYN_EDGE_GAME2_HOST': name, 'OTERYN_EDGE_GAME2_SITE': name},
+                check=True, capture_output=True, text=True).stdout)
+        server, = (server for server in adapted['apps']['http']['servers'].values() if server['listen'] == [':443'])
+        self.assertIn(name, {host for route in server['routes'] for match in route.get('match', ())
+                             for host in match.get('host', ())})
+        self.assertIn(GAME2_UPSTREAM, json.dumps(server['listener_wrappers']))
+        self.assertNotIn('game2.invalid', json.dumps(adapted))
 
     def test_other_names_get_404_or_no_handshake_and_never_reach_a_backend(self):
         self.foreign_names('edge-test.Caddyfile', ())

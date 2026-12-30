@@ -954,6 +954,95 @@ class CustodyTests(unittest.TestCase):
                     self.assertEqual(module.exit_status(), 0)
                 stop.assert_called_once_with()
 
+    def test_the_second_node_shares_nothing_with_the_first(self):
+        def load(**environment):
+            inherited = {key: value for key, value in os.environ.items() if not key.startswith('OTERYN_')}
+            spec = importlib.util.spec_from_file_location('second_supervisor', SUP.__file__)
+            module = importlib.util.module_from_spec(spec)
+            with patch.dict(os.environ, inherited | environment, clear=True):
+                spec.loader.exec_module(module)
+            return module
+
+        first = load()
+        self.assertEqual(
+            (str(first.ROOT), str(first.BASE), str(first.NODE), first.CONTAINER, first.UNIT, first.COMPOSE),
+            ('/opt/oteryn-oracle/state/game-controller', '/opt/oteryn-game', '/opt/oteryn-game/node/node.toml',
+             'oteryn-oracle-runtime-game-1', 'oteryn-game.service',
+             ['docker', 'compose', '-f', '/opt/oteryn-oracle/game-runtime.compose.yml']))
+        names = dict(OTERYN_EDGE_GAME_HOST='test-game.oteryn.com', OTERYN_EDGE_GAME2_HOST='test-game-pvp.oteryn.com')
+        second = load(OTERYN_GAME_INSTANCE='2', **names)
+        self.assertEqual(
+            (str(second.ROOT), str(second.BASE), str(second.NODE), second.CONTAINER, second.UNIT, second.GAME_HOST),
+            ('/opt/oteryn-oracle/state/game-controller-2', '/opt/oteryn-game-2', '/opt/oteryn-game-2/node/node.toml',
+             'oteryn-oracle-runtime-2-game-1', 'oteryn-game-2.service', 'test-game-pvp.oteryn.com'))
+        self.assertEqual(second.COMPOSE, first.COMPOSE + ['-f', '/opt/oteryn-oracle/game-runtime-2.compose.yml'])
+        self.assertEqual(load(**names).GAME_HOST, 'test-game.oteryn.com')
+        with patch.object(second.os, 'geteuid', return_value=0), patch.object(second.os, 'umask'), \
+                patch.object(second, 'ROOT', self.root / 'second'), \
+                patch.object(second, 'copy_certificate', return_value='generation'), \
+                patch.object(second, 'invoke') as invoke, \
+                patch.object(second.sys, 'argv', ['game-supervisor.py', '--refresh-certificate']):
+            second.main()
+        invoke.assert_called_once_with(['systemctl', 'try-restart', 'oteryn-game-2.service'], timeout=300)
+
+        # Neither an unknown instance nor a second node without its own name touches a node.
+        for environment, arguments in (
+                (dict(OTERYN_GAME_INSTANCE='3', **names), ([], ['--refresh-certificate'], ['--ensure-stopped'])),
+                (dict(OTERYN_GAME_INSTANCE='2', OTERYN_EDGE_GAME_HOST='test-game.oteryn.com'),
+                 ([], ['--refresh-certificate']))):
+            module = load(**environment)
+            for argument in arguments:
+                with self.subTest(environment=environment, argument=argument), \
+                        patch.object(module.os, 'geteuid', return_value=0), \
+                        patch.object(module, 'ROOT', self.root / 'refused'), \
+                        patch.object(module, 'supervise') as supervise, patch.object(module, 'stop_game') as stop, \
+                        patch.object(module, 'copy_certificate') as copy, \
+                        patch.object(module.sys, 'argv', ['game-supervisor.py', *argument]), \
+                        patch('sys.stderr', new=io.StringIO()):
+                    self.assertEqual(module.exit_status(), 78)
+                    supervise.assert_not_called()
+                    stop.assert_not_called()
+                    copy.assert_not_called()
+
+    def test_the_second_node_overlay_keeps_the_image_and_separates_the_rest(self):
+        here = Path(__file__).parent
+        clean = {key: value for key, value in os.environ.items() if not key.startswith('OTERYN_')}
+
+        def config(*files):
+            command = ['docker', 'compose']
+            for file in files:
+                command += ['-f', str(here / file)]
+            return json.loads(subprocess.run([*command, '--profile', '*', 'config', '--format', 'json'],
+                                             env=clean, check=True, capture_output=True, text=True).stdout)
+
+        first = config('game-runtime.compose.yml')
+        second = config('game-runtime.compose.yml', 'game-runtime-2.compose.yml')
+        self.assertEqual((first['name'], second['name']), ('oteryn-oracle-runtime', 'oteryn-oracle-runtime-2'))
+        self.assertEqual(int(second['services']['game']['mem_limit']), 6 << 30)
+        self.assertNotIn('image:', (here / 'game-runtime-2.compose.yml').read_text())
+        for service, one in first['services'].items():
+            two = second['services'][service]
+            changed = {key for key in one.keys() | two.keys() if one.get(key) != two.get(key)}
+            self.assertEqual(changed, {'volumes', 'networks', 'mem_limit'} if service == 'game' else {'volumes'})
+            sources = [{volume['source'] for volume in side['volumes']} for side in (one, two)]
+            self.assertFalse(sources[0] & sources[1])
+            self.assertEqual([volume['target'] for volume in one['volumes']],
+                             [volume['target'] for volume in two['volumes']])
+        for network in ('platform_private', 'game_private'):
+            self.assertNotEqual(first['services']['game']['networks'][network],
+                                second['services']['game']['networks'][network])
+
+    def test_the_second_node_units_differ_only_in_the_instance_and_the_host_file(self):
+        here = Path(__file__).parent
+        added = {'Environment=OTERYN_GAME_INSTANCE=2', 'EnvironmentFile=/opt/oteryn-oracle/.env'}
+        for name in ('.service', '-certificate.service', '-certificate.timer'):
+            one, two = ([line for line in (here / (prefix + name)).read_text().splitlines()
+                         if line and not line.startswith(('#', 'Description='))]
+                        for prefix in ('oteryn-game', 'oteryn-game-2'))
+            with self.subTest(name=name):
+                self.assertEqual([line for line in two if line not in added], one)
+                self.assertEqual(set(two) - set(one), added if name.endswith('.service') else set())
+
     def test_atomic_never_follows_destination_symlink(self):
         protected = self.root / 'protected'
         protected.write_bytes(b'retained')
