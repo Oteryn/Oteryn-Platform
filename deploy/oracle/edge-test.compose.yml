@@ -23,6 +23,8 @@ services:
       OTERYN_EDGE_LOGIN_HOST: ${OTERYN_EDGE_LOGIN_HOST:?set the login host name}
       OTERYN_EDGE_GATEWAY_HOST: ${OTERYN_EDGE_GATEWAY_HOST:?set the gateway host name}
       OTERYN_EDGE_GAME_HOST: ${OTERYN_EDGE_GAME_HOST:?set the Game host name}
+      # Optional: the name of the second Game node.
+      OTERYN_EDGE_GAME2_HOST: ${OTERYN_EDGE_GAME2_HOST:-game2.invalid}
       # Optional: the login host name again, to relay it raw to the portal's listener.
       OTERYN_EDGE_NATIVE_HOST: ${OTERYN_EDGE_NATIVE_HOST:-native.invalid}
       # Optional, separated by commas: names answered with a redirect to the portal.
@@ -39,8 +41,13 @@ services:
           esac
         }
         used=" www.$$OTERYN_EDGE_PORTAL_HOST "
-        for name in "$$OTERYN_EDGE_PORTAL_HOST" "$$OTERYN_EDGE_API_HOST" "$$OTERYN_EDGE_LOGIN_HOST" \
-            "$$OTERYN_EDGE_GATEWAY_HOST" "$$OTERYN_EDGE_GAME_HOST"; do
+        set -- "$$OTERYN_EDGE_PORTAL_HOST" "$$OTERYN_EDGE_API_HOST" "$$OTERYN_EDGE_LOGIN_HOST" \
+            "$$OTERYN_EDGE_GATEWAY_HOST" "$$OTERYN_EDGE_GAME_HOST"
+        if [ "$$OTERYN_EDGE_GAME2_HOST" != game2.invalid ]; then
+          set -- "$$@" "$$OTERYN_EDGE_GAME2_HOST"
+          export OTERYN_EDGE_GAME2_SITE="$$OTERYN_EDGE_GAME2_HOST"
+        fi
+        for name in "$$@"; do
           case "$$name" in
             oteryn.com|www.oteryn.com|api.oteryn.com|login.oteryn.com|gateway.oteryn.com|game.oteryn.com) refuse ;;
           esac

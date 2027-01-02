@@ -3,6 +3,13 @@
 # and from DNS records. This edge serves the test names and nothing else.
 import /etc/caddy/Caddyfile
 
+# Keeps the certificate of the second Game node. edge-test.compose.yml sets the site
+# only together with its name; the default is plain HTTP and requests no certificate.
+{$OTERYN_EDGE_GAME2_SITE:http://game2.invalid} {
+	import no_robots
+	respond 404
+}
+
 # Any other name, no Host header, or a bare address.
 http:// {
 	respond 404

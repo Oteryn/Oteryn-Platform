@@ -1824,6 +1824,67 @@ portal reads its copy only at start: copy the renewed files and deploy before th
 expires. All clients of this name share one source address in the portal's request
 limits. Without the line the login name serves the gateway, as before.
 
+### A second Game node
+
+A test host can run a second Game node, for a second channel of the same World. Both
+nodes use the same Game database and the same image: `game-runtime-2.compose.yml` is an
+overlay that names no image. Everything else is separate:
+
+| | First node | Second node |
+| --- | --- | --- |
+| Unit | `oteryn-game.service` | `oteryn-game-2.service` |
+| Certificate check | `oteryn-game-certificate.timer` | `oteryn-game-2-certificate.timer` |
+| Node files | `/opt/oteryn-game` | `/opt/oteryn-game-2` |
+| Operations files | `/opt/oteryn-game-ops` | `/opt/oteryn-game-ops-2` |
+| Supervisor state | `state/game-controller` | `state/game-controller-2` |
+| Premium settings | `game-premium.env` | `game-premium-2.env` |
+| Name in `.env` | `OTERYN_EDGE_GAME_HOST` | `OTERYN_EDGE_GAME2_HOST`, no default |
+| Memory limit in `.env` | `OTERYN_GAME_MEMORY`, else none | `OTERYN_GAME2_MEMORY`, else 6g |
+| Addresses | 172.18.0.11, 172.30.84.11 | 172.18.0.13, 172.30.84.13 |
+
+Inside the container the paths are the same for both, so a node file names
+`/srv/oteryn/game/...` as before. Which publishers the second node may run, its holder
+slot and its database access come from the Game coordinator.
+
+1. Point the new name at the host with a DNS-only A record.
+2. Repeat the certificate command of step 4 with `node-2.test.oteryn.internal` added.
+   In `character-services.env`, give that name the scope of the new channel in
+   `GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES`, add the same scope to
+   `game-ops.test.oteryn.internal` in `GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES`,
+   and deploy.
+3. Add `OTERYN_EDGE_GAME2_HOST=<name>` to `/opt/oteryn-oracle/.env`. Install the new
+   `Caddyfile` and `edge-test.Caddyfile`, create the edge Compose file again and start
+   it, as in steps 5 and 6. This restarts the edge and ends every game connection.
+4. Register the channel with its own host name, without native login.
+5. Install the overlay and the units. The current `game-supervisor.py` serves both
+   nodes; the running one keeps the old code until its next start.
+
+   ```sh
+   install -m 0600 deploy/oracle/game-runtime-2.compose.yml /opt/oteryn-oracle/
+   install -m 0700 deploy/oracle/game-supervisor.py /opt/oteryn-oracle/
+   install -m 0644 deploy/oracle/oteryn-game-2.service \
+     deploy/oracle/oteryn-game-2-certificate.service \
+     deploy/oracle/oteryn-game-2-certificate.timer /etc/systemd/system/
+   systemctl daemon-reload
+   ```
+
+6. Prepare the node files and the first assignment with the Game coordinator. The
+   supervisor replaces an earlier incarnation, so it needs
+   `/opt/oteryn-oracle/state/game-controller-2/migration-baseline.json` with
+   `previous` (the node id of the first registration), `world_id`, `channel_id` and
+   `node_identity`.
+7. Start it, wait for `oracle_game_ready` in its journal, then turn on native login for
+   the channel:
+
+   ```sh
+   systemctl enable --now oteryn-game-2.service oteryn-game-2-certificate.timer
+   ```
+
+For every later release stop `oteryn-game-2.service` before the first node, and start
+it after the first node is ready. Both World pins and content revisions change with it.
+To take the second node away, turn off native login for its channel, then disable both
+units.
+
 ### The tunnel of the host
 
 `"tunnel": "host"` in `host.json` is for a host whose own `cloudflared` process serves

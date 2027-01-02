@@ -1,0 +1,24 @@
+[Unit]
+Description=second Oteryn Game node, durable Docker supervisor
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+UMask=0077
+Environment=OTERYN_GAME_INSTANCE=2
+# Only a test host has this file, so the unit cannot start anywhere else.
+EnvironmentFile=/opt/oteryn-oracle/.env
+ExecStart=/usr/bin/python3 /opt/oteryn-oracle/game-supervisor.py
+ExecStopPost=/usr/bin/python3 /opt/oteryn-oracle/game-supervisor.py --ensure-stopped
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=78
+# Let an in-flight Compose command return before the supervisor stops Game.
+KillMode=mixed
+TimeoutStopSec=280
+
+[Install]
+WantedBy=multi-user.target

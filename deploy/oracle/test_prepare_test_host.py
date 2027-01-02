@@ -413,6 +413,7 @@ class PrepareTestHost(unittest.TestCase):
         names = {f'OTERYN_EDGE_{role}_HOST': f'test-{role.lower()}.oteryn.com'
                  for role in ('PORTAL', 'API', 'LOGIN', 'GATEWAY', 'GAME')}
         for files in (('edge.compose.yml', 'edge-test.compose.yml'), ('game-runtime.compose.yml',),
+                      ('game-runtime.compose.yml', 'game-runtime-2.compose.yml'),
                       ('game-db.compose.yml',)):
             command = ['docker', 'compose']
             for file in files:
@@ -467,7 +468,8 @@ class PrepareTestHost(unittest.TestCase):
         self.assertEqual({key: value for key, value in service['environment'].items() if key.endswith('_HOST')}, {
             'OTERYN_EDGE_PORTAL_HOST': 'test.oteryn.com', 'OTERYN_EDGE_API_HOST': 'test-api.oteryn.com',
             'OTERYN_EDGE_LOGIN_HOST': 'test-login.oteryn.com', 'OTERYN_EDGE_GATEWAY_HOST': 'test-gateway.oteryn.com',
-            'OTERYN_EDGE_GAME_HOST': 'test-game.oteryn.com', 'OTERYN_EDGE_NATIVE_HOST': 'native.invalid'})
+            'OTERYN_EDGE_GAME_HOST': 'test-game.oteryn.com', 'OTERYN_EDGE_NATIVE_HOST': 'native.invalid',
+            'OTERYN_EDGE_GAME2_HOST': 'game2.invalid'})
         overlay = (HERE / 'edge-test.compose.yml').read_text().split('      - |\n', 1)[1]
         script = ''.join(line[8:] or '\n' for line in overlay.splitlines(True))
         self.assertEqual(service['command'], [script])

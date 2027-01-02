@@ -1,0 +1,24 @@
+# Overlay for the second Game node of a test host; never used on the production host.
+# game-supervisor.py merges it with game-runtime.compose.yml, which keeps the one image
+# of both nodes. Inside the container every path is the same as on the first node.
+name: oteryn-oracle-runtime-2
+
+services:
+  game:
+    # Never without a limit: this node shares the host with the first one.
+    mem_limit: ${OTERYN_GAME2_MEMORY:-6g}
+    env_file: !override
+      - path: /opt/oteryn-oracle/game-premium-2.env
+        format: raw
+        required: false
+    volumes: !override
+      - /opt/oteryn-game-2:/srv/oteryn/game
+    networks:
+      platform_private:
+        ipv4_address: 172.18.0.13
+      game_private:
+        ipv4_address: 172.30.84.13
+  ops:
+    volumes: !override
+      - /opt/oteryn-game-2:/srv/oteryn/game
+      - /opt/oteryn-game-ops-2:/srv/oteryn/game-ops
